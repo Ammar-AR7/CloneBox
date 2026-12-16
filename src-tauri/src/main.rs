@@ -1,0 +1,286 @@
+// Prevents additional console window on Windows in release, DO NOT REMOVE!!
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use clonebox_lib::models::JobRegistry;
+use clonebox_lib::{archive, desktop, discovery, mover, process_guard, vault};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager};
+use tauri_plugin_autostart::MacosLauncher;
+
+const SINGLE_INSTANCE_PORT: u16 = 47839;
+
+static PENDING_OPEN_PACKAGE: Mutex<Option<String>> = Mutex::new(None);
+
+fn find_clonebox_arg() -> Option<String> {
+    std::env::args().skip(1).find(|arg| {
+        let lower = arg.trim().to_ascii_lowercase();
+        lower.ends_with(".clonebox")
+    })
+}
+
+fn set_pending_open_package(path: String) {
+    let mut guard = match PENDING_OPEN_PACKAGE.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    *guard = Some(path);
+}
+
+#[tauri::command]
+fn get_pending_open_package() -> Result<Option<String>, String> {
+    let mut guard = match PENDING_OPEN_PACKAGE.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    Ok(guard.take())
+}
+
+#[tauri::command]
+fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    desktop::reveal_and_focus_main_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_to_tray(app: tauri::AppHandle) -> Result<(), String> {
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_clone.get_webview_window("main") {
+            let _ = window.hide();
+        }
+    });
+    Ok(())
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let log_path = std::env::temp_dir().join("clonebox_crash.log");
+        let _ = std::fs::write(log_path, format!("PANIC: {:?}\n", info));
+    }));
+
+    #[cfg(target_os = "windows")]
+    unsafe {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn SetCurrentProcessExplicitAppUserModelID(AppID: *const u16) -> i32;
+        }
+
+        let app_id: Vec<u16> = "com.clonebox.desktop\0".encode_utf16().collect();
+        let _ = SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
+    }
+
+    let startup_package = find_clonebox_arg();
+
+    let single_instance_listener = match TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
+        Ok(listener) => Some(listener),
+        Err(_) => {
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
+                let msg = if let Some(ref pkg) = startup_package {
+                    format!("OPEN:{}\n", pkg)
+                } else {
+                    "FOCUS\n".to_string()
+                };
+                let _ = stream.write_all(msg.as_bytes());
+                let _ = stream.flush();
+                return;
+            }
+            None
+        }
+    };
+
+    if let Some(pkg) = startup_package {
+        set_pending_open_package(pkg);
+    }
+
+    let job_registry = JobRegistry::new();
+    let job_registry_setup = job_registry.clone();
+    let job_registry_run = job_registry.clone();
+
+    let builder = tauri::Builder::default()
+        .manage(job_registry)
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_os::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .invoke_handler(tauri::generate_handler![
+            discovery::scan_installed_apps,
+            discovery::scan_dev_stacks,
+            discovery::inspect_app_footprint,
+            archive::pack_bundle,
+            archive::inspect_package,
+            archive::verify_package_integrity,
+            archive::export_sfx_exe,
+            archive::preflight_restore,
+            archive::restore_bundle,
+            archive::health_check_stack,
+            archive::cancel_job,
+            mover::move_local_app,
+            mover::purge_app,
+            process_guard::check_locking_processes,
+            process_guard::terminate_processes,
+            vault::list_vault_packages,
+            vault::delete_vault_package,
+            vault::get_activity_logs,
+            vault::export_activity_logs,
+            vault::get_app_settings,
+            vault::save_app_settings,
+            desktop::get_system_drives,
+            desktop::get_uac_status,
+            desktop::restart_as_admin,
+            desktop::get_file_association_status,
+            desktop::set_file_association,
+            desktop::send_desktop_notification,
+            desktop::open_in_explorer,
+            get_pending_open_package,
+            show_main_window,
+            hide_to_tray
+        ])
+        .setup(move |app| {
+            #[cfg(target_os = "windows")]
+            let _ = desktop::get_cached_app_icon_path();
+
+            // Single-instance IPC listener thread
+            if let Some(listener) = single_instance_listener {
+                let app_handle_ipc = app.handle().clone();
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        if let Ok(stream) = stream {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut reader = BufReader::new(stream);
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).is_ok() {
+                                let trimmed = line.trim();
+                                if let Some(pkg_path) = trimmed.strip_prefix("OPEN:") {
+                                    let pkg = pkg_path.trim().to_string();
+                                    if !pkg.is_empty() {
+                                        set_pending_open_package(pkg.clone());
+                                        let _ =
+                                            app_handle_ipc.emit("clonebox://open-package", pkg);
+                                    }
+                                }
+                            }
+                            desktop::reveal_and_focus_main_window(&app_handle_ipc);
+                        }
+                    }
+                });
+            }
+
+            let is_minimized = std::env::args().any(|arg| arg == "--minimized");
+
+            if let Some(win) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                if let Ok(hwnd) = win.hwnd() {
+                    desktop::set_main_window_hwnd(hwnd.0 as isize);
+                }
+
+                if is_minimized {
+                    let _ = win.hide();
+                } else {
+                    desktop::reveal_and_focus_main_window_now(app.handle());
+                }
+
+                let window_clone = win.clone();
+                let app_handle_close = app.handle().clone();
+                let jobs_close = job_registry_setup.clone();
+                win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if desktop::IS_QUITTING.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let should_hide_to_tray = jobs_close.has_active_jobs()
+                            || vault::load_settings_sync(&app_handle_close).close_to_tray;
+                        if should_hide_to_tray {
+                            api.prevent_close();
+                            let _ = window_clone.hide();
+                        } else {
+                            desktop::IS_QUITTING.store(true, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+
+            // Build System Tray Menu
+            let open_item =
+                MenuItem::with_id(app, "open_app", "فتح CloneBox", true, None::<&str>)?;
+            let status_item = MenuItem::with_id(
+                app,
+                "status_item",
+                "CloneBox: جاهز في الخلفية",
+                false,
+                None::<&str>,
+            )?;
+            let quit_item =
+                MenuItem::with_id(app, "quit_app", "إغلاق نهائي", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&open_item, &status_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main_tray")
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .tooltip("CloneBox — مدير تغليف ونقل البرامج")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open_app" => {
+                        desktop::reveal_and_focus_main_window(app);
+                    }
+                    "quit_app" => {
+                        desktop::IS_QUITTING.store(true, Ordering::SeqCst);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        desktop::reveal_and_focus_main_window(tray.app_handle());
+                    }
+                });
+
+            if let Some(default_icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(default_icon.clone());
+            } else if let Ok(icon) = tauri::image::Image::from_app_icon_resource(32) {
+                tray_builder = tray_builder.icon(icon);
+            }
+
+            if let Err(e) = tray_builder.build(app) {
+                let _ = std::fs::write(
+                    std::env::temp_dir().join("clonebox_tray_err.log"),
+                    format!("Tray build error: {:?}", e),
+                );
+            }
+
+            Ok(())
+        });
+
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(e) => {
+            let _ = std::fs::write(
+                std::env::temp_dir().join("clonebox_build_err.log"),
+                format!("App build error: {:?}", e),
+            );
+            return;
+        }
+    };
+
+    app.run(move |_app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+            if !desktop::IS_QUITTING.load(Ordering::SeqCst) && job_registry_run.has_active_jobs() {
+                api.prevent_exit();
+            }
+        }
+    });
+}

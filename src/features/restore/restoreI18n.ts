@@ -1,0 +1,493 @@
+import type { SupportedLanguage } from '@/core/store/useUIStore';
+import type { EnvVarEntry, HeavyDirInfo } from '@/types/clonebox';
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const val = bytes / Math.pow(1024, exp);
+  return `${val >= 100 || exp === 0 ? Math.round(val) : val.toFixed(val >= 10 ? 1 : 2)} ${units[exp]}`;
+}
+
+export function formatDuration(ms: number, lang: SupportedLanguage): string {
+  if (!Number.isFinite(ms) || ms <= 0) return lang === 'ar' ? '0 ث' : '0s';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const totalSec = Math.round(ms / 1000);
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (min === 0) return lang === 'ar' ? `${sec} ث` : `${sec}s`;
+  return lang === 'ar' ? `${min} د ${sec} ث` : `${min}m ${sec}s`;
+}
+
+export function formatDateTime(iso: string, lang: SupportedLanguage): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(lang === 'ar' ? 'ar-EG' : 'en-US', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+}
+
+export function isPasswordErrorMessage(message: string): boolean {
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('password') ||
+    lower.includes('decrypt') ||
+    lower.includes('cipher') ||
+    lower.includes('encrypted') ||
+    lower.includes('كلمة المرور') ||
+    lower.includes('تشفير')
+  );
+}
+
+export function extractDriveLetter(path: string): string {
+  const match = path.trim().match(/^([A-Za-z]:)/);
+  return match ? `${match[1].toUpperCase()}\\` : '';
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Computes a preview of how an environment variable value changes
+ * when heavy directory overrides or install root overrides are applied.
+ */
+export function computeRemappedEnvValue(
+  env: EnvVarEntry,
+  heavyDirs: HeavyDirInfo[],
+  heavyDirOverrides: Record<string, string>,
+  installRootOverrides: Record<string, string>
+): { remapped: string; changed: boolean } {
+  let nextValue = env.value;
+
+  // 1. Direct envVarName match from heavyDirs
+  for (const dir of heavyDirs) {
+    const override = heavyDirOverrides[dir.id]?.trim();
+    if (!override || override === dir.path) continue;
+
+    if (dir.envVarName && dir.envVarName.toUpperCase() === env.name.toUpperCase()) {
+      if (!env.isPathList) {
+        nextValue = override;
+      } else {
+        const re = new RegExp(escapeRegExp(dir.path), 'gi');
+        nextValue = nextValue.replace(re, override);
+      }
+    } else if (dir.path) {
+      const re = new RegExp(escapeRegExp(dir.path), 'gi');
+      nextValue = nextValue.replace(re, override);
+    }
+  }
+
+  // 2. Replace any matched token path prefixes if install root overrides exist
+  const rootEntries = Object.values(installRootOverrides).filter((v) => Boolean(v?.trim()));
+  if (rootEntries.length > 0 && env.matchedTokens.length > 0) {
+    for (const token of env.matchedTokens) {
+      const matchingOverride = heavyDirs.find(
+        (d) =>
+          heavyDirOverrides[d.id]?.trim() &&
+          (d.path.toLowerCase() === token.toLowerCase() ||
+            token.toLowerCase().includes(d.path.toLowerCase()))
+      );
+      if (matchingOverride && heavyDirOverrides[matchingOverride.id]) {
+        const re = new RegExp(escapeRegExp(token), 'gi');
+        nextValue = nextValue.replace(re, heavyDirOverrides[matchingOverride.id].trim());
+      }
+    }
+  }
+
+  return {
+    remapped: nextValue,
+    changed: nextValue !== env.value,
+  };
+}
+
+export const restoreTexts = {
+  ar: {
+    steps: [
+      { id: 1, title: 'معاينة الحزمة ووضع الاستعادة', short: 'المعاينة والوضع' },
+      { id: 2, title: 'مسارات "نكست نكست" والبيئة', short: 'المسارات الثقيلة' },
+      { id: 3, title: 'فحص التوافق والتعارضات', short: 'فحص الجاهزية' },
+      { id: 4, title: 'التنفيذ وفحص الجاهزية', short: 'التنفيذ والفحص' },
+    ],
+    picker: {
+      title: 'اختر حزمة .clonebox للاستعادة',
+      subtitle: 'اسحب ملف .clonebox وأفلته هنا، أو استعرض جهازك، أو أدخل المسار مباشرة.',
+      dropActive: 'أفلت الحزمة هنا لفتحها فوراً',
+      browseBtn: 'استعراض ملف .clonebox',
+      loadBtn: 'فحص الحزمة',
+      pathPlaceholder: 'مثال: D:\\CloneBoxVault\\flutter-dev-stack.clonebox',
+      changePackage: 'تغيير الحزمة',
+      inspecting: 'جاري قراءة فهرس الحزمة...',
+      vaultShortcut: 'أو اختر من خزنة الحزم',
+      encryptedBadge: 'مشفّرة AES-256',
+      plainBadge: 'غير مشفّرة',
+      handoffLoaded: 'تم تحميل الحزمة المطلوبة بنجاح',
+    },
+    passwordModal: {
+      title: 'حزمة محمية بكلمة مرور',
+      description: 'هذه الحزمة مشفّرة. أدخل كلمة المرور لفك فهرس الطبقات والبدء بالاستعادة.',
+      label: 'كلمة المرور',
+      placeholder: 'أدخل كلمة مرور الحزمة...',
+      unlock: 'فتح الحزمة',
+      wrongPassword: 'كلمة المرور غير صحيحة أو تعذر فك التشفير. حاول مرة أخرى.',
+      required: 'يرجى إدخال كلمة المرور أولاً.',
+    },
+    step1: {
+      manifestTitle: 'بيانات الحزمة والبيئة المصدر',
+      machine: 'الجهاز المصدر',
+      arch: 'المعمارية',
+      createdAt: 'تاريخ الإنشاء',
+      formatVersion: 'إصدار الصيغة',
+      fileSize: 'حجم الملف',
+      totalUncompressed: 'الحجم الأصلي',
+      appsIncluded: 'البرامج المضمّنة',
+      layerBreakdown: 'توزيع الطبقات والكتل',
+      compressed: 'مضغوط',
+      uncompressed: 'أصلي',
+      blocksCount: 'كتلة',
+      runtimeSnapshot: 'لقطة مديري الحزم المرفقة',
+      modeTitle: 'اختر وضع الاستعادة',
+      modes: {
+        full: {
+          title: 'تثبيت كامل',
+          desc: 'استعادة البرامج، ملفات التشغيل، الذاكرة، الكاش، الريجستري، متغيرات البيئة، والاختصارات.',
+        },
+        custom: {
+          title: 'فك مخصص',
+          desc: 'تحكم دقيق في البرامج المطلوبة، تضمين ملفات التشغيل أو الكاش، واختيار مفاتيح الذاكرة الفرعية.',
+        },
+        memory_only: {
+          title: 'استعادة الذاكرة فقط',
+          desc: 'استعادة الإعدادات وملفات المستخدم والريجستري ومتغيرات البيئة فقط دون نسخ ملفات البرامج الثقيلة.',
+        },
+        cache_merge: {
+          title: 'دمج الكاش فقط (Smart Cache Merge)',
+          desc: 'دمج ذكي لمجلدات الكاش والحزم (مثل pub-cache وGradle وnpm) مع البيئة الحالية دون استبدال البرامج.',
+        },
+      },
+      customOptionsTitle: 'تخصيص محتويات الفك المخصص',
+      selectApps: 'البرامج المختارة للاستعادة',
+      includeRuntime: 'تضمين ملفات التشغيل الأساسية (Runtime)',
+      includeRuntimeDesc: 'استعادة المجلدات التنفيذية للبرامج والأدوات.',
+      includeCache: 'تضمين مجلدات الكاش الثقيلة (Cache)',
+      includeCacheDesc: 'استعادة كاش الحزم والمكتبات لتفادي إعادة التحميل.',
+      memorySubkeysTitle: 'مفاتيح الذاكرة الفرعية لكل برنامج',
+      noMemorySubkeys: 'لا توجد مفاتيح ذاكرة فرعية مفصّلة لهذه البرامج.',
+      selectAll: 'تحديد الكل',
+      deselectAll: 'إلغاء الكل',
+      noAppsSelectedError: 'يجب اختيار برنامج واحد على الأقل للاستعادة.',
+    },
+    step2: {
+      title: 'معالج "نكست نكست" للمسارات الثقيلة وإعادة التوجيه',
+      subtitle: 'وجّه المجلدات الثقيلة وجذور التثبيت إلى أقراص ذات مساحة أكبر مع تحديث تلقائي لمتغيرات البيئة.',
+      drivesFreeTitle: 'مساحة الأقراص المتاحة',
+      freeLabel: 'متاح',
+      heavyDirsTitle: 'المجلدات الثقيلة في الحزمة',
+      noHeavyDirs: 'لا توجد مجلدات ثقيلة مسجلة في هذه الحزمة.',
+      safetyGroups: {
+        relocatable: {
+          badge: '🟢 آمن للنقل (Relocatable)',
+          hint: 'يمكن نقله لأي قرص بحرية تامة دون كسر البرنامج.',
+        },
+        relocatable_with_remap: {
+          badge: '🟡 نقل مع إعادة توجيه (Remap)',
+          hint: 'ينقل بأمان مع تحديث متغيرات البيئة أو الروابط تلقائياً.',
+        },
+        pinned: {
+          badge: '🔴 مثبّت في مساره (Pinned)',
+          hint: 'يُفضّل إبقاؤه في المسار الأصلي لتفادي تعطل الريجستري أو النظام.',
+        },
+      },
+      originalPath: 'المسار الأصلي',
+      targetPath: 'المسار الهدف',
+      resetPath: 'إعادة للأصلي',
+      installRootsTitle: 'تخصيص جذور التثبيت للبرامج (اختياري)',
+      installRootPlaceholder: 'اتركه فارغاً للاستعادة في المسار الأصلي...',
+      envPreviewTitle: 'معاينة حية لمتغيرات البيئة (ENV Preview)',
+      envScope: 'النطاق',
+      envName: 'المتغير',
+      envOriginal: 'القيمة الأصلية',
+      envRemapped: 'القيمة بعد التوجيه',
+      envUpdated: 'محدّث',
+      envUnchanged: 'بدون تغيير',
+      noEnvVars: 'لا توجد متغيرات بيئة مسجلة في هذه الحزمة.',
+      optionsTitle: 'خيارات تكامل النظام',
+      updateEnv: 'تحديث متغيرات البيئة (ENV) تلقائياً',
+      updateEnvDesc: 'تحديث متغيرات مثل PUB_CACHE وANDROID_HOME وPATH بالمسارات الجديدة.',
+      rebuildShortcuts: 'إعادة بناء الاختصارات (Shortcuts)',
+      rebuildShortcutsDesc: 'إنشاء اختصارات سطح المكتب وقائمة ابدأ وتوجيهها للمسارات المستعادة.',
+    },
+    step3: {
+      title: 'فحص التوافق والتعارضات (Preflight Guard)',
+      subtitle: 'نتحقق من المعمارية، المساحة الحرة، حزم التشغيل، صلاحيات المسؤول، والعمليات القافلة قبل لمس القرص.',
+      rerunBtn: 'إعادة الفحص',
+      runningPreflight: 'جاري فحص النظام والملفات المتعارضة...',
+      archCheck: 'فحص المعمارية',
+      sourceArch: 'معمارية الحزمة',
+      targetArch: 'معمارية الجهاز',
+      compatible: 'متوافقة',
+      incompatible: 'غير متوافقة',
+      uacTitle: 'مطلوب صلاحيات المسؤول (UAC)',
+      uacDesc: 'تتضمن هذه الاستعادة كتابة في مفاتيح HKLM أو Program Files. أعد التشغيل كمسؤول لتفادي فشل الصلاحيات.',
+      elevateBtn: 'إعادة التشغيل بصلاحيات المسؤول',
+      drivesTitle: 'فحص المساحة المطلوبة على الأقراص',
+      required: 'المطلوب',
+      available: 'المتاح',
+      sufficient: 'كافٍ',
+      insufficient: 'غير كافٍ',
+      runtimesTitle: 'حزم التشغيل الأساسية (Runtimes)',
+      installed: 'مثبّت',
+      missing: 'غير مثبّت',
+      lockingTitle: 'عمليات قافلة للملفات (Process Guard)',
+      lockingDesc: 'هذه البرامج تعمل حالياً وقد تمنع استبدال الملفات المستهدفة:',
+      killProcessesBtn: 'إغلاق العمليات بأمان',
+      noLocking: 'لا توجد عمليات قافلة للمسارات المستهدفة.',
+      conflictsTitle: 'شجرة التعارضات (Dry-Run Conflict Tree)',
+      noConflicts: 'لم يتم رصد أي تعارضات حالية على القرص أو الريجستري.',
+      conflictPolicyTitle: 'سياسة حل التعارضات',
+      policies: {
+        skip: {
+          title: 'تخطي الموجود (Skip)',
+          desc: 'الاحتفاظ بالملفات الموجودة حالياً واستعادة المفقود فقط.',
+        },
+        overwrite_with_backup: {
+          title: 'استبدال مع نسخة احتياطية (Overwrite + Backup)',
+          desc: 'حفظ نسخة احتياطية من الملفات المتعارضة قبل استبدالها.',
+        },
+        merge_newer: {
+          title: 'دمج الأحدث (Merge Newer)',
+          desc: 'استبدال الملفات فقط إذا كانت نسخة الحزمة أحدث (مثالي لدمج الكاش).',
+        },
+      },
+      warningsTitle: 'تحذيرات النظام',
+      canProceedBadge: 'جاهز للتنفيذ',
+      blockedBadge: 'توجد عوائق يجب معالجتها',
+      startRestoreBtn: 'بدء التنفيذ والاستعادة',
+    },
+    step4: {
+      title: 'تنفيذ الاستعادة وفحص الجاهزية',
+      runningTitle: 'جاري تنفيذ الاستعادة...',
+      safeCancel: 'إلغاء آمن',
+      cancelling: 'جاري الإلغاء الآمن والتراجع...',
+      stageLabel: 'المرحلة الحالية',
+      blockLabel: 'الكتلة',
+      itemLabel: 'العنصر',
+      speedLabel: 'السرعة',
+      etaLabel: 'الوقت المتبقي',
+      completedSuccess: 'تمت الاستعادة بنجاح',
+      completedFailed: 'تعذّر إكمال الاستعادة',
+      rollbackTitle: 'تم تفعيل التراجع التلقائي (Rollback)',
+      rollbackDesc: 'أعاد CloneBox النظام لحالته السابقة بأمان لحماية ملفاتك من التلف.',
+      filesRestored: 'ملفات مستعادة',
+      registryRestored: 'مفاتيح ريجستري',
+      envUpdated: 'متغيرات بيئة',
+      duration: 'المدة الزمنية',
+      healthTitle: 'فحص الجاهزية بعد الاستعادة (Post-Restore Health Check)',
+      healthSubtitle: 'تحقق من أن الأدوات والأوامر تعمل بشكل سليم بعد الاستعادة أو إعادة التوجيه.',
+      runChecksBtn: 'تشغيل فحص الجاهزية',
+      customCmdLabel: 'تشغيل أمر فحص سريع مخصص',
+      customCmdPlaceholder: 'مثال: flutter --version أو node -v',
+      runCustomBtn: 'تنفيذ الأمر',
+      passed: 'ناجح',
+      failed: 'فشل',
+      noHealthChecks: 'اضغط "تشغيل فحص الجاهزية" أو اختر أمراً سريعاً لاختبار البيئة.',
+      restoreAnother: 'استعادة حزمة أخرى',
+      goToVault: 'فتح خزنة الحزم',
+    },
+  },
+  en: {
+    steps: [
+      { id: 1, title: 'Package Preview & Restore Mode', short: 'Preview & Mode' },
+      { id: 2, title: 'Next-Next Heavy Paths & ENV', short: 'Heavy Paths' },
+      { id: 3, title: 'Compatibility & Conflict Preflight', short: 'Preflight Guard' },
+      { id: 4, title: 'Execution, Rollback & Health Check', short: 'Execute & Verify' },
+    ],
+    picker: {
+      title: 'Select a .clonebox Package to Restore',
+      subtitle: 'Drag & drop a .clonebox archive here, browse from disk, or paste its path.',
+      dropActive: 'Drop the .clonebox package here to inspect',
+      browseBtn: 'Browse .clonebox File',
+      loadBtn: 'Inspect Package',
+      pathPlaceholder: 'e.g. D:\\CloneBoxVault\\flutter-dev-stack.clonebox',
+      changePackage: 'Change Package',
+      inspecting: 'Inspecting package index...',
+      vaultShortcut: 'Or pick from Box Vault',
+      encryptedBadge: 'AES-256 Encrypted',
+      plainBadge: 'Unencrypted',
+      handoffLoaded: 'Target package loaded automatically',
+    },
+    passwordModal: {
+      title: 'Encrypted Package',
+      description: 'This .clonebox bundle is password-protected. Enter the password to unlock its manifest and layers.',
+      label: 'Package Password',
+      placeholder: 'Enter decryption password...',
+      unlock: 'Unlock Package',
+      wrongPassword: 'Incorrect password or failed to decrypt package. Please try again.',
+      required: 'Please enter a password first.',
+    },
+    step1: {
+      manifestTitle: 'Package Manifest & Source Info',
+      machine: 'Source Machine',
+      arch: 'OS Arch',
+      createdAt: 'Created At',
+      formatVersion: 'Format',
+      fileSize: 'Archive Size',
+      totalUncompressed: 'Original Size',
+      appsIncluded: 'Bundled Apps',
+      layerBreakdown: 'Layer & Block Breakdown',
+      compressed: 'Compressed',
+      uncompressed: 'Original',
+      blocksCount: 'blocks',
+      runtimeSnapshot: 'Attached Package Manager Snapshot',
+      modeTitle: 'Choose Restore Mode',
+      modes: {
+        full: {
+          title: 'Full Install',
+          desc: 'Restore runtimes, user memory, cache, registry keys, environment variables, and shortcuts.',
+        },
+        custom: {
+          title: 'Custom Unpack',
+          desc: 'Granularly choose specific apps, runtime/cache layers, and per-app memory subkeys.',
+        },
+        memory_only: {
+          title: 'Memory Only',
+          desc: 'Restore user configs, app memory, registry, and ENV without heavy binaries or caches.',
+        },
+        cache_merge: {
+          title: 'Smart Cache Merge',
+          desc: 'Intelligently merge portable caches (pub-cache, Gradle, npm, pip) without overwriting apps.',
+        },
+      },
+      customOptionsTitle: 'Custom Unpack Selection',
+      selectApps: 'Selected Apps to Restore',
+      includeRuntime: 'Include Application Runtimes',
+      includeRuntimeDesc: 'Restore executable directories and core application binaries.',
+      includeCache: 'Include Heavy Cache Directories',
+      includeCacheDesc: 'Restore package & dependency caches to avoid re-downloading.',
+      memorySubkeysTitle: 'Per-App Memory Subkeys',
+      noMemorySubkeys: 'No granular memory subkeys found for the selected apps.',
+      selectAll: 'Select All',
+      deselectAll: 'Clear All',
+      noAppsSelectedError: 'Please select at least one app to continue.',
+    },
+    step2: {
+      title: 'Next-Next Wizard for Heavy Directories & Remapping',
+      subtitle: 'Redirect heavy directories and install roots to drives with free space while auto-updating ENV.',
+      drivesFreeTitle: 'Available Drive Free Space',
+      freeLabel: 'free',
+      heavyDirsTitle: 'Heavy Directories in Package',
+      noHeavyDirs: 'No heavy directories registered in this package.',
+      safetyGroups: {
+        relocatable: {
+          badge: '🟢 Relocatable',
+          hint: 'Safely movable to any drive without breaking app functionality.',
+        },
+        relocatable_with_remap: {
+          badge: '🟡 RelocatableWithRemap',
+          hint: 'Movable with automatic ENV variable or path remapping.',
+        },
+        pinned: {
+          badge: '🔴 Pinned',
+          hint: 'Recommended to keep at its original path to avoid registry/system issues.',
+        },
+      },
+      originalPath: 'Original Path',
+      targetPath: 'Target Override Path',
+      resetPath: 'Reset',
+      installRootsTitle: 'App Install Root Overrides (Optional)',
+      installRootPlaceholder: 'Leave empty to restore to original install location...',
+      envPreviewTitle: 'Live ENV Preview',
+      envScope: 'Scope',
+      envName: 'Variable',
+      envOriginal: 'Original Value',
+      envRemapped: 'Remapped Value',
+      envUpdated: 'Remapped',
+      envUnchanged: 'Unchanged',
+      noEnvVars: 'No environment variables recorded in this package.',
+      optionsTitle: 'System Integration Options',
+      updateEnv: 'Automatically Update Environment Variables',
+      updateEnvDesc: 'Updates variables such as PUB_CACHE, ANDROID_HOME, and PATH to match new locations.',
+      rebuildShortcuts: 'Rebuild Desktop & Start Menu Shortcuts',
+      rebuildShortcutsDesc: 'Re-creates .lnk shortcuts pointing to restored executable targets.',
+    },
+    step3: {
+      title: 'Compatibility & Conflict Preflight Guard',
+      subtitle: 'Checks OS architecture, drive space, runtimes, UAC privileges, and locking processes before touching disk.',
+      rerunBtn: 'Re-run Preflight',
+      runningPreflight: 'Running preflight checks and dry-run conflict analysis...',
+      archCheck: 'Architecture Check',
+      sourceArch: 'Package Arch',
+      targetArch: 'Target OS Arch',
+      compatible: 'Compatible',
+      incompatible: 'Incompatible',
+      uacTitle: 'Administrator Privileges Required (UAC)',
+      uacDesc: 'This restore writes to HKLM registry keys or Program Files. Restart as Administrator to prevent access errors.',
+      elevateBtn: 'Restart as Administrator',
+      drivesTitle: 'Per-Drive Free Space Check',
+      required: 'Required',
+      available: 'Free',
+      sufficient: 'Sufficient',
+      insufficient: 'Insufficient Space',
+      runtimesTitle: 'Required System Runtimes',
+      installed: 'Installed',
+      missing: 'Missing',
+      lockingTitle: 'Running Process Guard',
+      lockingDesc: 'These running processes currently lock target files and may block restoration:',
+      killProcessesBtn: 'Safely Close Processes',
+      noLocking: 'No running processes are locking the target paths.',
+      conflictsTitle: 'Dry-Run Conflict Tree',
+      noConflicts: 'No file, registry, or ENV conflicts detected.',
+      conflictPolicyTitle: 'Conflict Resolution Policy',
+      policies: {
+        skip: {
+          title: 'Skip Existing',
+          desc: 'Preserve existing files/keys on disk and restore only missing items.',
+        },
+        overwrite_with_backup: {
+          title: 'Overwrite with Backup',
+          desc: 'Snapshot conflicting targets into a backup before overwriting.',
+        },
+        merge_newer: {
+          title: 'Merge Newer',
+          desc: 'Replace targets only when the packaged copy is newer (ideal for caches).',
+        },
+      },
+      warningsTitle: 'Preflight Warnings',
+      canProceedBadge: 'Ready to Restore',
+      blockedBadge: 'Action Required Before Proceed',
+      startRestoreBtn: 'Start Restore Execution',
+    },
+    step4: {
+      title: 'Restore Execution & Post-Restore Health Check',
+      runningTitle: 'Restoring package...',
+      safeCancel: 'Safe Cancel',
+      cancelling: 'Safely cancelling & rolling back...',
+      stageLabel: 'Stage',
+      blockLabel: 'Block',
+      itemLabel: 'Item',
+      speedLabel: 'Speed',
+      etaLabel: 'ETA',
+      completedSuccess: 'Restore Completed Successfully',
+      completedFailed: 'Restore Did Not Complete',
+      rollbackTitle: 'Automatic Rollback Triggered',
+      rollbackDesc: 'CloneBox safely reverted changes to protect your system state.',
+      filesRestored: 'Files Restored',
+      registryRestored: 'Registry Keys',
+      envUpdated: 'ENV Updated',
+      duration: 'Duration',
+      healthTitle: 'Post-Restore Health Check',
+      healthSubtitle: 'Verify that restored tools and remapped paths respond cleanly.',
+      runChecksBtn: 'Run Stack Health Checks',
+      customCmdLabel: 'Run Custom Quick Verification Command',
+      customCmdPlaceholder: 'e.g. flutter --version or node -v',
+      runCustomBtn: 'Run Command',
+      passed: 'Passed',
+      failed: 'Failed',
+      noHealthChecks: 'Click "Run Stack Health Checks" or execute a quick command below.',
+      restoreAnother: 'Restore Another Package',
+      goToVault: 'Open Box Vault',
+    },
+  },
+} as const;

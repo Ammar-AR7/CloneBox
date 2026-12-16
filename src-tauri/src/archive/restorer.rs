@@ -1,0 +1,1344 @@
+use crate::archive::format::{
+    self, ArchiveIndex, BlockRootMeta, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE, ENTRY_TYPE_META,
+    ROOTS_META_PATH,
+};
+use crate::archive::tokens::{
+    build_detokenize_replacements, detokenize_config_bytes, detokenize_standard_only,
+    detokenize_string, TokenContext,
+};
+use crate::archive::verifier::inspect_package_sync;
+use crate::desktop::{get_system_drives, is_running_as_admin};
+use crate::discovery::footprint::create_windows_shortcut;
+use crate::discovery::registry::{
+    broadcast_env_change, delete_registry_subtree, export_registry_subtree,
+    import_registry_subtree, read_env_vars, remove_env_var, write_env_var, RegistryKeyDump,
+};
+use crate::models::{
+    emit_job_progress, ConflictItem, ConflictPolicy, DriveCheck, EnvVarEntry, HealthCheckItem,
+    HealthCheckResult, JobProgressEvent, PackageBlockInfo, PackageManifest, PreflightReport,
+    RestoreConfig, RestoreMode, RestoreResult, RuntimeCheck, ShortcutEntry,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+fn should_select_block(blk: &PackageBlockInfo, config: &RestoreConfig) -> bool {
+    if blk.layer == "manifest" || blk.layer == "icon" {
+        return false;
+    }
+
+    match config.mode {
+        RestoreMode::CacheMerge => {
+            if blk.layer != "cache" {
+                return false;
+            }
+            if !config.selected_app_ids.is_empty() {
+                return config.selected_app_ids.iter().any(|id| id == &blk.app_id)
+                    || blk.app_id == "extra";
+            }
+            true
+        }
+        RestoreMode::MemoryOnly => {
+            if !matches!(
+                blk.layer.as_str(),
+                "memory" | "registry" | "env" | "shortcuts"
+            ) {
+                return false;
+            }
+            if blk.layer == "env" && !config.update_env {
+                return false;
+            }
+            if blk.layer == "shortcuts" && !config.rebuild_shortcuts {
+                return false;
+            }
+            if !config.selected_app_ids.is_empty() {
+                return config.selected_app_ids.iter().any(|id| id == &blk.app_id)
+                    || blk.app_id == "extra";
+            }
+            true
+        }
+        RestoreMode::Full => {
+            if blk.layer == "runtime" && !config.include_runtime {
+                // Full defaults to include_runtime=true in UI, still honor explicit false if set
+                return false;
+            }
+            if blk.layer == "cache" && !config.include_cache {
+                return false;
+            }
+            if blk.layer == "env" && !config.update_env {
+                return false;
+            }
+            if blk.layer == "shortcuts" && !config.rebuild_shortcuts {
+                return false;
+            }
+            if !config.selected_app_ids.is_empty() {
+                return config.selected_app_ids.iter().any(|id| id == &blk.app_id)
+                    || blk.app_id == "extra";
+            }
+            true
+        }
+        RestoreMode::Custom => {
+            if !config.selected_app_ids.is_empty()
+                && !config.selected_app_ids.iter().any(|id| id == &blk.app_id)
+                && blk.app_id != "extra"
+            {
+                return false;
+            }
+            match blk.layer.as_str() {
+                "runtime" => config.include_runtime,
+                "cache" => config.include_cache,
+                "env" => config.update_env,
+                "shortcuts" => config.rebuild_shortcuts,
+                "memory" => {
+                    if let Some(selected) = config.selected_memory_subkeys.get(&blk.app_id) {
+                        blk.subkey
+                            .as_ref()
+                            .map(|s| selected.iter().any(|k| k == s))
+                            .unwrap_or(true)
+                    } else {
+                        true
+                    }
+                }
+                "registry" => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+fn build_restore_token_context(
+    manifest: &PackageManifest,
+    config: &RestoreConfig,
+) -> TokenContext {
+    let base_ctx = TokenContext::from_current_env(
+        &[],
+        &config.install_root_overrides,
+        &config.heavy_dir_overrides,
+    );
+
+    let mut heavy_dirs = HashMap::new();
+    for hd in &manifest.heavy_dirs {
+        if let Some(ov) = config.heavy_dir_overrides.get(&hd.id) {
+            if !ov.trim().is_empty() {
+                heavy_dirs.insert(hd.id.clone(), ov.trim().to_string());
+                continue;
+            }
+        }
+        let resolved = detokenize_standard_only(&hd.path, &base_ctx);
+        if !resolved.is_empty() {
+            heavy_dirs.insert(hd.id.clone(), resolved);
+        }
+    }
+    for (dir_id, ov) in &config.heavy_dir_overrides {
+        if !ov.trim().is_empty() {
+            heavy_dirs.insert(dir_id.clone(), ov.trim().to_string());
+        }
+    }
+
+    let mut standard_env = HashMap::new();
+    for key in [
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            standard_env.insert(key.to_string(), val);
+        }
+    }
+    if !standard_env.contains_key("USERPROFILE") {
+        if let Ok(home) = std::env::var("HOME") {
+            standard_env.insert("USERPROFILE".to_string(), home);
+        }
+    }
+    if let Some(up) = standard_env.get("USERPROFILE").cloned() {
+        standard_env
+            .entry("APPDATA".to_string())
+            .or_insert_with(|| format!("{}\\AppData\\Roaming", up));
+        standard_env
+            .entry("LOCALAPPDATA".to_string())
+            .or_insert_with(|| format!("{}\\AppData\\Local", up));
+    }
+    standard_env
+        .entry("PROGRAMDATA".to_string())
+        .or_insert_with(|| "C:\\ProgramData".to_string());
+    standard_env
+        .entry("ProgramFiles".to_string())
+        .or_insert_with(|| "C:\\Program Files".to_string());
+    standard_env
+        .entry("ProgramFiles(x86)".to_string())
+        .or_insert_with(|| "C:\\Program Files (x86)".to_string());
+
+    TokenContext::with_roots(&standard_env, &config.install_root_overrides, &heavy_dirs)
+}
+
+fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
+    let mut out = PathBuf::new();
+    for comp in Path::new(&rel.replace('\\', "/")).components() {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("Unsafe archive relative path rejected: '{}'", rel));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_root_destination(meta: &BlockRootMeta, ctx: &TokenContext) -> Result<PathBuf, String> {
+    let resolved = detokenize_string(&meta.tokenized_root, ctx, false);
+    if resolved.contains("{{INSTALL_ROOT:") {
+        let fallback = ctx
+            .pairs
+            .iter()
+            .find(|(t, _)| t == "{{PROGRAM_FILES}}")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("C:\\Program Files");
+        let app_name = meta.app_id.as_deref().unwrap_or("CloneBoxApp");
+        return Ok(PathBuf::from(fallback).join(app_name));
+    }
+    if resolved.contains("{{") && resolved.contains("}}") {
+        return Err(format!(
+            "Unresolved path token in archive root '{}'",
+            resolved
+        ));
+    }
+    Ok(PathBuf::from(resolved))
+}
+
+fn extract_drive_letter(path: &str) -> String {
+    let trimmed = path.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{}:", (bytes[0] as char).to_ascii_uppercase());
+    }
+    "C:".to_string()
+}
+
+fn check_windows_runtimes() -> Vec<RuntimeCheck> {
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+
+        // 1. VC++ Redistributable (x64)
+        let vc_version = hklm
+            .open_subkey(r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64")
+            .and_then(|k| k.get_value::<String, _>("Version"))
+            .ok();
+        let vc_dll_exists = std::env::var("SystemRoot")
+            .map(|sr| PathBuf::from(sr).join("System32").join("vcruntime140.dll").is_file())
+            .unwrap_or(false);
+        let vc_check = RuntimeCheck {
+            name: "Visual C++ 2015-2022 Redistributable (x64)".to_string(),
+            installed: vc_version.is_some() || vc_dll_exists,
+            version: vc_version,
+        };
+
+        // 2. WebView2 Runtime
+        let wv2_guid = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+        let wv2_ver = hklm
+            .open_subkey(format!(
+                r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{}",
+                wv2_guid
+            ))
+            .and_then(|k| k.get_value::<String, _>("pv"))
+            .or_else(|_| {
+                hklm.open_subkey(format!(
+                    r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{}",
+                    wv2_guid
+                ))
+                .and_then(|k| k.get_value::<String, _>("pv"))
+            })
+            .or_else(|_| {
+                hkcu.open_subkey(format!(
+                    r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{}",
+                    wv2_guid
+                ))
+                .and_then(|k| k.get_value::<String, _>("pv"))
+            })
+            .ok();
+        let wv2_check = RuntimeCheck {
+            name: "Microsoft Edge WebView2 Runtime".to_string(),
+            installed: wv2_ver.is_some(),
+            version: wv2_ver,
+        };
+
+        // 3. .NET Runtime
+        let dotnet_ver = hklm
+            .open_subkey(r"SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedhost")
+            .and_then(|k| k.get_value::<String, _>("Version"))
+            .ok()
+            .or_else(|| {
+                let base = PathBuf::from(
+                    std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into()),
+                )
+                .join("dotnet")
+                .join("shared")
+                .join("Microsoft.NETCore.App");
+                fs::read_dir(base).ok().and_then(|mut rd| {
+                    rd.find_map(|e| e.ok().map(|d| d.file_name().to_string_lossy().to_string()))
+                })
+            });
+        let dotnet_check = RuntimeCheck {
+            name: ".NET Desktop / Shared Runtime".to_string(),
+            installed: dotnet_ver.is_some(),
+            version: dotnet_ver,
+        };
+
+        vec![vc_check, wv2_check, dotnet_check]
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn collect_preflight_target_paths(
+    config: &RestoreConfig,
+    manifest: &PackageManifest,
+) -> Vec<String> {
+    let ctx = build_restore_token_context(manifest, config);
+    let mut paths = Vec::new();
+    for hd in &manifest.heavy_dirs {
+        let p = detokenize_string(&hd.path, &ctx, false);
+        if !p.contains("{{") {
+            paths.push(p);
+        }
+    }
+    for ov in config.install_root_overrides.values() {
+        if !ov.trim().is_empty() {
+            paths.push(ov.trim().to_string());
+        }
+    }
+    for ov in config.heavy_dir_overrides.values() {
+        if !ov.trim().is_empty() {
+            paths.push(ov.trim().to_string());
+        }
+    }
+    paths
+}
+
+pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport, String> {
+    let inspection = inspect_package_sync(&config.package_path, config.password.as_deref())?;
+    if inspection.requires_password {
+        return Err("Encrypted package requires a valid password before preflight".to_string());
+    }
+    let manifest = inspection
+        .manifest
+        .as_ref()
+        .ok_or_else(|| "Package does not contain a valid manifest.json".to_string())?;
+
+    let target_arch = std::env::consts::ARCH.to_string();
+    let os_arch = manifest.os_arch.clone();
+    let arch_compatible =
+        os_arch == target_arch || (os_arch == "x86" && target_arch == "x86_64");
+
+    let ctx = build_restore_token_context(manifest, config);
+    let selected_blocks: Vec<(usize, &PackageBlockInfo)> = inspection
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| should_select_block(b, config))
+        .collect();
+
+    // Estimate required bytes per drive & detect requiresAdmin + conflicts
+    let mut drive_required: BTreeMap<String, u64> = BTreeMap::new();
+    let mut requires_admin = false;
+    let mut conflicts: Vec<ConflictItem> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    if !arch_compatible {
+        warnings.push(format!(
+            "Archive architecture '{}' differs from host architecture '{}'",
+            os_arch, target_arch
+        ));
+    }
+
+    let file = File::open(&config.package_path)
+        .map_err(|e| format!("Failed to open package '{}': {}", config.package_path, e))?;
+    let mut reader = BufReader::new(file);
+    let (header, _) = format::read_archive_metadata(&mut reader)?;
+    let key = if header.is_encrypted() {
+        let pw = config.password.as_deref().unwrap_or("");
+        let salt = header
+            .salt
+            .as_ref()
+            .ok_or_else(|| "Encrypted archive missing salt".to_string())?;
+        Some(format::derive_key(salt, pw))
+    } else {
+        None
+    };
+
+    const MAX_CONFLICTS: usize = 200;
+
+    // Group drive requirement estimates from heavy_dirs & install_root_overrides
+    for (idx, blk) in &selected_blocks {
+        match blk.layer.as_str() {
+            "runtime" => {
+                let target_root = config
+                    .install_root_overrides
+                    .get(&blk.app_id)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "C:\\Program Files".to_string());
+                let lower = target_root.to_ascii_lowercase();
+                if lower.contains("\\program files") || lower.contains("\\programdata") {
+                    requires_admin = true;
+                }
+                let drv = extract_drive_letter(&target_root);
+                *drive_required.entry(drv).or_insert(0) += blk.uncompressed_size;
+            }
+            "cache" => {
+                let mut mapped = false;
+                for hd in &manifest.heavy_dirs {
+                    let resolved = detokenize_string(
+                        &format!("{{{{HEAVY_DIR:{}}}}}", hd.id),
+                        &ctx,
+                        false,
+                    );
+                    if !resolved.contains("{{") {
+                        let drv = extract_drive_letter(&resolved);
+                        *drive_required.entry(drv).or_insert(0) +=
+                            blk.uncompressed_size / (manifest.heavy_dirs.len().max(1) as u64);
+                        mapped = true;
+                    }
+                }
+                if !mapped {
+                    *drive_required.entry("C:".to_string()).or_insert(0) += blk.uncompressed_size;
+                }
+            }
+            "memory" => {
+                let default_drive = std::env::var("USERPROFILE")
+                    .map(|p| extract_drive_letter(&p))
+                    .unwrap_or_else(|_| "C:".to_string());
+                *drive_required.entry(default_drive).or_insert(0) += blk.uncompressed_size;
+            }
+            "registry" => {
+                if let Ok(bytes) =
+                    format::read_block_verified(&mut reader, &header, *idx, blk, key.as_deref())
+                {
+                    if let Ok(dumps) = serde_json::from_slice::<Vec<RegistryKeyDump>>(&bytes) {
+                        for d in dumps {
+                            if d.hive.eq_ignore_ascii_case("HKLM") {
+                                requires_admin = true;
+                            }
+                            if conflicts.len() < MAX_CONFLICTS
+                                && export_registry_subtree(&d.hive, &d.key_path).is_ok()
+                            {
+                                conflicts.push(ConflictItem {
+                                    path_or_key: format!("{}\\{}", d.hive, d.key_path),
+                                    kind: "registry".to_string(),
+                                    reason: "Registry key already exists on target machine"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "env" => {
+                if let Ok(bytes) =
+                    format::read_block_verified(&mut reader, &header, *idx, blk, key.as_deref())
+                {
+                    if let Ok(envs) = serde_json::from_slice::<Vec<EnvVarEntry>>(&bytes) {
+                        let existing_envs = read_env_vars();
+                        for e in envs {
+                            if e.scope.eq_ignore_ascii_case("system") {
+                                requires_admin = true;
+                            }
+                            if conflicts.len() < MAX_CONFLICTS
+                                && existing_envs.iter().any(|cur| {
+                                    cur.scope.eq_ignore_ascii_case(&e.scope)
+                                        && cur.name.eq_ignore_ascii_case(&e.name)
+                                })
+                            {
+                                conflicts.push(ConflictItem {
+                                    path_or_key: format!("{} ({})", e.name, e.scope),
+                                    kind: "env".to_string(),
+                                    reason: "Environment variable already defined".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Check heavy_dir file conflicts quickly (without unpacking huge runtime blocks)
+    for hd in &manifest.heavy_dirs {
+        if conflicts.len() >= MAX_CONFLICTS {
+            break;
+        }
+        let resolved = detokenize_string(&format!("{{{{HEAVY_DIR:{}}}}}", hd.id), &ctx, false);
+        if !resolved.contains("{{") && Path::new(&resolved).exists() {
+            conflicts.push(ConflictItem {
+                path_or_key: resolved,
+                kind: "file".to_string(),
+                reason: "Target directory already exists on disk".to_string(),
+            });
+        }
+    }
+    for (app_id, ov) in &config.install_root_overrides {
+        if conflicts.len() >= MAX_CONFLICTS {
+            break;
+        }
+        let trimmed = ov.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+            conflicts.push(ConflictItem {
+                path_or_key: trimmed.to_string(),
+                kind: "file".to_string(),
+                reason: format!("Install override target for '{}' already exists", app_id),
+            });
+        }
+    }
+
+    // Drive free space checks
+    let system_drives = get_system_drives().unwrap_or_default();
+    let mut drive_checks = Vec::new();
+    for (drv, req) in drive_required {
+        let free = system_drives
+            .iter()
+            .find(|d| d.letter.eq_ignore_ascii_case(&drv))
+            .map(|d| d.free_bytes)
+            .unwrap_or_else(|| query_drive_free_bytes(&drv).unwrap_or(u64::MAX));
+        let sufficient = free >= req;
+        if !sufficient {
+            warnings.push(format!(
+                "Insufficient free space on drive {}: need {} bytes, available {} bytes",
+                drv, req, free
+            ));
+        }
+        drive_checks.push(DriveCheck {
+            drive: drv,
+            required_bytes: req,
+            free_bytes: free,
+            sufficient,
+        });
+    }
+
+    let is_admin = is_running_as_admin();
+    if requires_admin && !is_admin {
+        warnings.push(
+            "Administrator privileges are recommended for HKLM registry, system ENV, or Program Files restoration"
+                .to_string(),
+        );
+    }
+
+    let runtimes = check_windows_runtimes();
+    let can_proceed = arch_compatible && drive_checks.iter().all(|d| d.sufficient);
+
+    Ok(PreflightReport {
+        os_arch,
+        target_arch,
+        arch_compatible,
+        requires_admin,
+        is_admin,
+        drive_checks,
+        runtimes,
+        locking_processes: Vec::new(),
+        conflicts,
+        warnings,
+        can_proceed,
+    })
+}
+
+fn query_drive_free_bytes(drive_letter: &str) -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let root = if drive_letter.ends_with('\\') {
+            drive_letter.to_string()
+        } else {
+            format!("{}\\", drive_letter)
+        };
+        let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut free_avail = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_avail), None, None).is_ok()
+        };
+        if ok {
+            Some(free_avail)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = drive_letter;
+        None
+    }
+}
+
+struct RollbackState {
+    backup_root: PathBuf,
+    backed_up_files: Vec<(PathBuf, PathBuf)>,
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    env_backups: Vec<(String, String, Option<String>)>,
+    registry_backups: Vec<(String, String, Option<RegistryKeyDump>)>,
+    backup_seq: u64,
+}
+
+impl RollbackState {
+    fn new() -> Result<Self, String> {
+        let backup_root =
+            std::env::temp_dir().join(format!("clonebox_rb_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&backup_root)
+            .map_err(|e| format!("Failed to create rollback directory: {}", e))?;
+        Ok(Self {
+            backup_root,
+            backed_up_files: Vec::new(),
+            created_files: Vec::new(),
+            created_dirs: Vec::new(),
+            env_backups: Vec::new(),
+            registry_backups: Vec::new(),
+            backup_seq: 0,
+        })
+    }
+
+    fn ensure_dir_tracked(&mut self, dir: &Path) -> Result<(), String> {
+        if dir.exists() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        let mut cur = Some(dir);
+        while let Some(p) = cur {
+            if p.exists() {
+                break;
+            }
+            missing.push(p.to_path_buf());
+            cur = p.parent();
+        }
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create directory '{}': {}", dir.display(), e))?;
+        missing.reverse();
+        for d in missing {
+            self.created_dirs.push(d);
+        }
+        Ok(())
+    }
+
+    fn backup_existing_file(&mut self, dest: &Path) -> Result<(), String> {
+        if !dest.exists() {
+            return Ok(());
+        }
+        self.backup_seq += 1;
+        let bak_path = self.backup_root.join(format!("bak_{}", self.backup_seq));
+        fs::copy(dest, &bak_path).map_err(|e| {
+            format!(
+                "Failed to back up '{}' before overwrite: {}",
+                dest.display(),
+                e
+            )
+        })?;
+        self.backed_up_files.push((bak_path, dest.to_path_buf()));
+        Ok(())
+    }
+
+    fn record_created_file(&mut self, dest: &Path) {
+        self.created_files.push(dest.to_path_buf());
+    }
+
+    fn rollback(&mut self) -> String {
+        let mut restored_files = 0usize;
+        let mut removed_files = 0usize;
+        let mut restored_reg = 0usize;
+        let mut restored_env = 0usize;
+
+        for (bak, orig) in self.backed_up_files.iter().rev() {
+            if let Some(parent) = orig.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::copy(bak, orig).is_ok() {
+                restored_files += 1;
+            }
+        }
+        for created in self.created_files.iter().rev() {
+            if created.exists() && fs::remove_file(created).is_ok() {
+                removed_files += 1;
+            }
+        }
+        for dir in self.created_dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+        for (scope, name, prev_opt) in self.env_backups.iter().rev() {
+            match prev_opt {
+                Some(prev) => {
+                    if write_env_var(scope, name, prev).is_ok() {
+                        restored_env += 1;
+                    }
+                }
+                None => {
+                    if remove_env_var(scope, name).is_ok() {
+                        restored_env += 1;
+                    }
+                }
+            }
+        }
+        if !self.env_backups.is_empty() {
+            broadcast_env_change();
+        }
+        for (hive, key_path, prev_dump) in self.registry_backups.iter().rev() {
+            let _ = delete_registry_subtree(hive, key_path);
+            if let Some(dump) = prev_dump {
+                if import_registry_subtree(dump, &[]).is_ok() {
+                    restored_reg += 1;
+                }
+            } else {
+                restored_reg += 1;
+            }
+        }
+
+        let _ = fs::remove_dir_all(&self.backup_root);
+        format!(
+            "Rolled back {} overwritten file(s), removed {} new file(s), reverted {} registry key(s) and {} ENV var(s)",
+            restored_files, removed_files, restored_reg, restored_env
+        )
+    }
+
+    fn commit(self) {
+        let _ = fs::remove_dir_all(&self.backup_root);
+    }
+}
+
+fn file_mtime_secs(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+}
+
+fn layer_order(layer: &str) -> u8 {
+    match layer {
+        "runtime" => 0,
+        "memory" => 1,
+        "cache" => 2,
+        "registry" => 3,
+        "env" => 4,
+        "shortcuts" => 5,
+        _ => 6,
+    }
+}
+
+pub fn restore_bundle_with_hook(
+    config: &RestoreConfig,
+    app: Option<&tauri::AppHandle>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    job_id: &str,
+    post_files_hook: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<RestoreResult, String> {
+    let start = Instant::now();
+
+    let inspection = inspect_package_sync(&config.package_path, config.password.as_deref())?;
+    if inspection.requires_password {
+        return Err("Encrypted package requires a password to restore".to_string());
+    }
+    let manifest = inspection
+        .manifest
+        .as_ref()
+        .ok_or_else(|| "Archive missing manifest.json".to_string())?;
+
+    let file = File::open(&config.package_path)
+        .map_err(|e| format!("Failed to open package '{}': {}", config.package_path, e))?;
+    let mut reader = BufReader::new(file);
+    let (header, index) = format::read_archive_metadata(&mut reader)?;
+
+    let key = if header.is_encrypted() {
+        let pw = config
+            .password
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| "Encrypted package requires a password".to_string())?;
+        let salt = header
+            .salt
+            .as_ref()
+            .ok_or_else(|| "Encrypted archive missing salt".to_string())?;
+        Some(format::derive_key(salt, pw))
+    } else {
+        None
+    };
+
+    let ctx = build_restore_token_context(manifest, config);
+    let token_replacements = build_detokenize_replacements(&ctx);
+
+    let mut selected_indices: Vec<usize> = index
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| should_select_block(b, config))
+        .map(|(i, _)| i)
+        .collect();
+
+    // Order by layer priority and dependency order
+    let dep_pos: HashMap<&str, usize> = manifest
+        .dependency_order
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    selected_indices.sort_by_key(|&i| {
+        let b = &index.blocks[i];
+        (
+            layer_order(&b.layer),
+            dep_pos.get(b.app_id.as_str()).copied().unwrap_or(usize::MAX),
+            i,
+        )
+    });
+
+    let total_bytes: u64 = selected_blocks_bytes(&index, &selected_indices);
+    let mut processed_bytes = 0u64;
+
+    let mut rollback = RollbackState::new()?;
+    let mut restored_files_count = 0u64;
+    let mut restored_registry_count = 0u64;
+    let mut updated_env_count = 0u64;
+    let mut env_changed = false;
+    let mut seen_env_snapshot: HashSet<(String, String)> = HashSet::new();
+    let mut seen_reg_snapshot: HashSet<(String, String)> = HashSet::new();
+    let mut file_hook_ran = false;
+
+    let exec_result: Result<(), String> = (|| {
+        for &idx in &selected_indices {
+            if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                return Err("Restore cancelled by user".to_string());
+            }
+
+            let blk = &index.blocks[idx];
+            if !file_hook_ran
+                && matches!(blk.layer.as_str(), "registry" | "env" | "shortcuts")
+            {
+                file_hook_ran = true;
+                if let Some(hook) = post_files_hook {
+                    hook()?;
+                }
+            }
+
+            if let Some(handle) = app {
+                let pct = if total_bytes > 0 {
+                    (processed_bytes as f64 / total_bytes as f64) * 95.0
+                } else {
+                    10.0
+                };
+                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                let speed_mbps = (processed_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                emit_job_progress(
+                    handle,
+                    JobProgressEvent {
+                        job_id: job_id.to_string(),
+                        job_type: if config.mode == RestoreMode::CacheMerge {
+                            "cache_merge".to_string()
+                        } else {
+                            "restore".to_string()
+                        },
+                        stage: format!("Restoring {}", blk.key),
+                        current_block: Some(blk.key.clone()),
+                        current_item: None,
+                        percent: pct.min(95.0),
+                        processed_bytes,
+                        total_bytes,
+                        speed_mbps,
+                        compression_ratio: None,
+                        eta_seconds: None,
+                        done: false,
+                        cancelled: false,
+                        error: None,
+                    },
+                );
+            }
+
+            let plain =
+                format::read_block_verified(&mut reader, &header, idx, blk, key.as_deref())?;
+
+            match blk.layer.as_str() {
+                "runtime" | "memory" | "cache" => {
+                    let entries = format::decode_entries(&plain)?;
+                    let roots_meta: Vec<BlockRootMeta> = entries
+                        .iter()
+                        .find(|e| e.entry_type == ENTRY_TYPE_META && e.rel_path == ROOTS_META_PATH)
+                        .map(|e| {
+                            serde_json::from_slice(&e.data).map_err(|err| {
+                                format!("Invalid root metadata in block '{}': {}", blk.key, err)
+                            })
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+
+                    let multi_root = roots_meta.len() > 1;
+                    let mut root_map: HashMap<String, PathBuf> = HashMap::new();
+                    for rm in &roots_meta {
+                        let dest_root = resolve_root_destination(rm, &ctx)?;
+                        root_map.insert(rm.id.clone(), dest_root);
+                    }
+
+                    for entry in entries {
+                        if entry.entry_type == ENTRY_TYPE_META {
+                            continue;
+                        }
+                        if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                            return Err("Restore cancelled by user".to_string());
+                        }
+
+                        let (root_dir, sub_rel_str) = if multi_root {
+                            let normalized = entry.rel_path.replace('\\', "/");
+                            let (id_part, rest) = normalized.split_once('/').ok_or_else(|| {
+                                format!(
+                                    "Multi-root entry '{}' missing root id prefix",
+                                    entry.rel_path
+                                )
+                            })?;
+                            let r = root_map.get(id_part).ok_or_else(|| {
+                                format!("Unknown root id '{}' in block '{}'", id_part, blk.key)
+                            })?;
+                            (r.clone(), rest.to_string())
+                        } else {
+                            let r = roots_meta
+                                .first()
+                                .and_then(|rm| root_map.get(&rm.id))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    format!("Missing root path in block '{}'", blk.key)
+                                })?;
+                            (r, entry.rel_path.clone())
+                        };
+
+                        let safe_rel = sanitize_rel_path(&sub_rel_str)?;
+                        let dest_path = root_dir.join(&safe_rel);
+
+                        if entry.entry_type == ENTRY_TYPE_DIR {
+                            rollback.ensure_dir_tracked(&dest_path)?;
+                        } else if entry.entry_type == ENTRY_TYPE_FILE {
+                            if let Some(parent) = dest_path.parent() {
+                                rollback.ensure_dir_tracked(parent)?;
+                            }
+
+                            let exists = dest_path.exists();
+                            if exists {
+                                let should_write = match config.mode {
+                                    RestoreMode::CacheMerge => {
+                                        let existing_mtime = file_mtime_secs(&dest_path).unwrap_or(0);
+                                        entry.mtime_secs > existing_mtime
+                                    }
+                                    _ => match config.conflict_policy {
+                                        ConflictPolicy::Skip => false,
+                                        ConflictPolicy::OverwriteWithBackup => true,
+                                        ConflictPolicy::MergeNewer => {
+                                            let existing_mtime =
+                                                file_mtime_secs(&dest_path).unwrap_or(0);
+                                            entry.mtime_secs > existing_mtime
+                                        }
+                                    },
+                                };
+
+                                if !should_write {
+                                    continue;
+                                }
+                                rollback.backup_existing_file(&dest_path)?;
+                            } else {
+                                rollback.record_created_file(&dest_path);
+                            }
+
+                            let final_bytes =
+                                detokenize_config_bytes(&sub_rel_str, &entry.data, &ctx);
+                            let mut out_file = File::create(&dest_path).map_err(|e| {
+                                format!("Failed to write file '{}': {}", dest_path.display(), e)
+                            })?;
+                            std::io::Write::write_all(&mut out_file, &final_bytes).map_err(|e| {
+                                format!("Failed writing data to '{}': {}", dest_path.display(), e)
+                            })?;
+                            if entry.mtime_secs > 0 {
+                                let _ = out_file.set_modified(
+                                    UNIX_EPOCH + Duration::from_secs(entry.mtime_secs),
+                                );
+                            }
+                            restored_files_count += 1;
+                        }
+                    }
+                }
+                "registry" => {
+                    let dumps: Vec<RegistryKeyDump> = serde_json::from_slice(&plain).map_err(|e| {
+                        format!("Failed to parse registry block '{}': {}", blk.key, e)
+                    })?;
+                    for dump in dumps {
+                        let key_id =
+                            (dump.hive.to_ascii_uppercase(), dump.key_path.to_ascii_lowercase());
+                        if seen_reg_snapshot.insert(key_id) {
+                            let prev = export_registry_subtree(&dump.hive, &dump.key_path).ok();
+                            rollback.registry_backups.push((
+                                dump.hive.clone(),
+                                dump.key_path.clone(),
+                                prev,
+                            ));
+                        }
+                        let count = import_registry_subtree(&dump, &token_replacements)?;
+                        restored_registry_count += count as u64;
+                    }
+                }
+                "env" => {
+                    if config.update_env {
+                        let envs: Vec<EnvVarEntry> =
+                            serde_json::from_slice(&plain).map_err(|e| {
+                                format!("Failed to parse env block '{}': {}", blk.key, e)
+                            })?;
+                        let existing_envs = read_env_vars();
+                        for env in envs {
+                            let env_id = (
+                                env.scope.to_ascii_lowercase(),
+                                env.name.to_ascii_uppercase(),
+                            );
+                            if seen_env_snapshot.insert(env_id) {
+                                let prev = existing_envs
+                                    .iter()
+                                    .find(|cur| {
+                                        cur.scope.eq_ignore_ascii_case(&env.scope)
+                                            && cur.name.eq_ignore_ascii_case(&env.name)
+                                    })
+                                    .map(|cur| cur.value.clone());
+                                rollback.env_backups.push((
+                                    env.scope.clone(),
+                                    env.name.clone(),
+                                    prev,
+                                ));
+                            }
+                            let resolved_val = detokenize_string(&env.value, &ctx, false);
+                            write_env_var(&env.scope, &env.name, &resolved_val)?;
+                            updated_env_count += 1;
+                            env_changed = true;
+                        }
+                    }
+                }
+                "shortcuts" => {
+                    if config.rebuild_shortcuts {
+                        let shortcuts: Vec<ShortcutEntry> =
+                            serde_json::from_slice(&plain).map_err(|e| {
+                                format!("Failed to parse shortcuts block '{}': {}", blk.key, e)
+                            })?;
+                        for sc in shortcuts {
+                            let lnk = detokenize_string(&sc.lnk_path, &ctx, false);
+                            let target = detokenize_string(&sc.target_path, &ctx, false);
+                            let args = sc
+                                .arguments
+                                .as_ref()
+                                .map(|a| detokenize_string(a, &ctx, false));
+                            let icon = sc
+                                .icon_path
+                                .as_ref()
+                                .map(|i| detokenize_string(i, &ctx, false));
+                            if let Some(parent) = Path::new(&lnk).parent() {
+                                rollback.ensure_dir_tracked(parent)?;
+                            }
+                            let lnk_path = Path::new(&lnk);
+                            if lnk_path.exists() {
+                                rollback.backup_existing_file(lnk_path)?;
+                            } else {
+                                rollback.record_created_file(lnk_path);
+                            }
+                            create_windows_shortcut(
+                                lnk_path,
+                                &target,
+                                args.as_deref(),
+                                icon.as_deref(),
+                            )?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            processed_bytes = processed_bytes.saturating_add(blk.uncompressed_size);
+        }
+
+        if !file_hook_ran {
+            if let Some(hook) = post_files_hook {
+                hook()?;
+            }
+        }
+
+        Ok(())
+    })();
+
+    if let Err(err_msg) = exec_result {
+        let rb_msg = rollback.rollback();
+        let cancelled = cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false);
+        if let Some(handle) = app {
+            emit_job_progress(
+                handle,
+                JobProgressEvent {
+                    job_id: job_id.to_string(),
+                    job_type: if config.mode == RestoreMode::CacheMerge {
+                        "cache_merge".to_string()
+                    } else {
+                        "restore".to_string()
+                    },
+                    stage: "Rolled back after failure".to_string(),
+                    current_block: None,
+                    current_item: None,
+                    percent: 0.0,
+                    processed_bytes: 0,
+                    total_bytes,
+                    speed_mbps: 0.0,
+                    compression_ratio: None,
+                    eta_seconds: None,
+                    done: true,
+                    cancelled,
+                    error: Some(err_msg.clone()),
+                },
+            );
+        }
+        return Ok(RestoreResult {
+            success: false,
+            restored_files_count: 0,
+            restored_registry_count: 0,
+            updated_env_count: 0,
+            rolled_back: true,
+            rollback_message: Some(rb_msg),
+            error: Some(err_msg),
+            duration_ms: start.elapsed().as_millis() as u64,
+            health_checks: Vec::new(),
+        });
+    }
+
+    if env_changed {
+        broadcast_env_change();
+    }
+    rollback.commit();
+
+    let health_checks = if config.run_health_checks {
+        let suggested = default_checks_for_manifest(manifest);
+        health_check_stack_sync(&suggested)
+    } else {
+        Vec::new()
+    };
+
+    if let Some(handle) = app {
+        let elapsed = start.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+        emit_job_progress(
+            handle,
+            JobProgressEvent {
+                job_id: job_id.to_string(),
+                job_type: if config.mode == RestoreMode::CacheMerge {
+                    "cache_merge".to_string()
+                } else {
+                    "restore".to_string()
+                },
+                stage: "Restore completed".to_string(),
+                current_block: None,
+                current_item: None,
+                percent: 100.0,
+                processed_bytes: total_bytes,
+                total_bytes,
+                speed_mbps,
+                compression_ratio: None,
+                eta_seconds: Some(0),
+                done: true,
+                cancelled: false,
+                error: None,
+            },
+        );
+    }
+
+    Ok(RestoreResult {
+        success: true,
+        restored_files_count,
+        restored_registry_count,
+        updated_env_count,
+        rolled_back: false,
+        rollback_message: None,
+        error: None,
+        duration_ms: start.elapsed().as_millis() as u64,
+        health_checks,
+    })
+}
+
+pub fn restore_bundle_sync(
+    config: &RestoreConfig,
+    app: Option<&tauri::AppHandle>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Result<RestoreResult, String> {
+    let job_id = format!("restore-{}", uuid::Uuid::new_v4());
+    restore_bundle_with_hook(config, app, cancel_flag, &job_id, None)
+}
+
+fn selected_blocks_bytes(index: &ArchiveIndex, selected_indices: &[usize]) -> u64 {
+    selected_indices
+        .iter()
+        .map(|&i| index.blocks[i].uncompressed_size)
+        .sum()
+}
+
+fn default_checks_for_manifest(manifest: &PackageManifest) -> Vec<HealthCheckItem> {
+    let text = manifest
+        .apps
+        .iter()
+        .map(|a| format!("{} {} {}", a.id, a.name, a.recipe_id.as_deref().unwrap_or("")))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+
+    let mut checks = Vec::new();
+    if text.contains("flutter") || text.contains("dart") {
+        checks.push(HealthCheckItem {
+            label: "Flutter SDK".to_string(),
+            command: "flutter".to_string(),
+            args: vec!["--version".to_string()],
+        });
+    }
+    if text.contains("node") || text.contains("npm") {
+        checks.push(HealthCheckItem {
+            label: "Node.js".to_string(),
+            command: "node".to_string(),
+            args: vec!["-v".to_string()],
+        });
+    }
+    if text.contains("python") || text.contains("pip") {
+        checks.push(HealthCheckItem {
+            label: "Python".to_string(),
+            command: "python".to_string(),
+            args: vec!["--version".to_string()],
+        });
+    }
+    if text.contains("rust") || text.contains("cargo") {
+        checks.push(HealthCheckItem {
+            label: "Rust / Cargo".to_string(),
+            command: "cargo".to_string(),
+            args: vec!["--version".to_string()],
+        });
+    }
+    checks
+}
+
+pub fn health_check_stack_sync(checks: &[HealthCheckItem]) -> Vec<HealthCheckResult> {
+    checks.iter().map(run_single_health_check).collect()
+}
+
+fn run_single_health_check(item: &HealthCheckItem) -> HealthCheckResult {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "windows")]
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let spawn_direct = || {
+        let mut cmd = Command::new(&item.command);
+        cmd.args(&item.args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
+    };
+
+    let child_res = match spawn_direct() {
+        Ok(c) => Ok(c),
+        Err(e) if cfg!(target_os = "windows") && e.kind() == std::io::ErrorKind::NotFound => {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C")
+                .arg(&item.command)
+                .args(&item.args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.spawn()
+        }
+        Err(e) => Err(e),
+    };
+
+    let mut child = match child_res {
+        Ok(c) => c,
+        Err(e) => {
+            return HealthCheckResult {
+                label: item.label.clone(),
+                command: format!("{} {}", item.command, item.args.join(" ")).trim().to_string(),
+                passed: false,
+                output: format!("Failed to execute '{}': {}", item.command, e),
+                exit_code: None,
+            };
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return HealthCheckResult {
+                        label: item.label.clone(),
+                        command: format!("{} {}", item.command, item.args.join(" "))
+                            .trim()
+                            .to_string(),
+                        passed: false,
+                        output: "Health check timed out after 10s".to_string(),
+                        exit_code: None,
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                return HealthCheckResult {
+                    label: item.label.clone(),
+                    command: format!("{} {}", item.command, item.args.join(" "))
+                        .trim()
+                        .to_string(),
+                    passed: false,
+                    output: format!("Failed waiting for command: {}", e),
+                    exit_code: None,
+                };
+            }
+        }
+    }
+
+    match child.wait_with_output() {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let combined = match (stdout.is_empty(), stderr.is_empty()) {
+                (false, true) => stdout,
+                (true, false) => stderr,
+                (false, false) => format!("{}\n{}", stdout, stderr),
+                (true, true) => String::new(),
+            };
+            HealthCheckResult {
+                label: item.label.clone(),
+                command: format!("{} {}", item.command, item.args.join(" "))
+                    .trim()
+                    .to_string(),
+                passed: output.status.success(),
+                output: combined,
+                exit_code: output.status.code(),
+            }
+        }
+        Err(e) => HealthCheckResult {
+            label: item.label.clone(),
+            command: format!("{} {}", item.command, item.args.join(" ")).trim().to_string(),
+            passed: false,
+            output: format!("Failed reading command output: {}", e),
+            exit_code: None,
+        },
+    }
+}

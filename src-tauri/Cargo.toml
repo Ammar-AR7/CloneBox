@@ -1,0 +1,75 @@
+[package]
+name = "clonebox"
+version = "0.1.0"
+description = "CloneBox — Modular Windows App & Dev-Stack Packager, Migrator, and Restorer"
+authors = ["CloneBox Team"]
+edition = "2021"
+default-run = "clonebox"
+
+[lib]
+name = "clonebox_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "clonebox"
+path = "src/main.rs"
+
+[[bin]]
+name = "clonebox-sfx-stub"
+path = "src/bin/clonebox_sfx_stub.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-shell = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-os = "2"
+tauri-plugin-notification = "2.7.0"
+tauri-plugin-autostart = "2.7.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process"] }
+walkdir = "2"
+flate2 = "1.1"
+brotli = "9.0"
+ring = "0.17"
+sha2 = "0.10"
+hex = "0.4"
+zeroize = "1.9"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+glob = "0.3"
+png = "0.17"
+ico = "0.5"
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56.0"
+windows = { version = "0.62", features = [
+  "Foundation",
+  "Data_Xml_Dom",
+  "UI_Notifications",
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_Storage_EnhancedStorage",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_RestartManager",
+  "Win32_Security",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+] }

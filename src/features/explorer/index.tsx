@@ -1,0 +1,405 @@
+import React, { useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useNavigate } from '@tanstack/react-router';
+import {
+  Boxes,
+  CheckSquare,
+  Database,
+  Layers,
+  PackagePlus,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react';
+import { Badge, Button, Card, Input } from '@/shared/ui';
+import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
+import { useUIStore } from '@/core/store/useUIStore';
+import { getTranslations } from '@/core/i18n/translations';
+import type { AppCategory, DevStack, InstalledApp } from '@/types/clonebox';
+import { InstalledAppsTable } from './InstalledAppsTable';
+import { DevStacksGrid } from './DevStacksGrid';
+import { FootprintInspectorModal, type InspectTarget } from './FootprintInspectorModal';
+import { getExplorerCopy, writeMoverHandoff, writePackHandoff } from './utils';
+
+type ExplorerTab = 'apps' | 'stacks';
+type SortOption = 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc';
+type CategoryFilter = 'all' | AppCategory;
+type StackFilter = 'all' | 'detected' | 'not_detected';
+
+export const ExplorerPage: React.FC = () => {
+  const language = useUIStore((s) => s.language);
+  const t = getTranslations(language);
+  const copy = getExplorerCopy(language);
+  const navigate = useNavigate();
+  const isDesktopRuntime = isTauriRuntime();
+
+  const [activeTab, setActiveTab] = useState<ExplorerTab>('apps');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+  const [stackFilter, setStackFilter] = useState<StackFilter>('all');
+  const [sortOption, setSortOption] = useState<SortOption>('size_desc');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
+
+  const appsQuery = useQuery({
+    queryKey: ['explorer', 'installed-apps'],
+    queryFn: () => cloneboxApi.scanInstalledApps(),
+  });
+
+  const stacksQuery = useQuery({
+    queryKey: ['explorer', 'dev-stacks'],
+    queryFn: () => cloneboxApi.scanDevStacks(),
+  });
+
+  const apps = appsQuery.data ?? [];
+  const stacks = stacksQuery.data ?? [];
+
+  const appNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const app of apps) {
+      map.set(app.id, app.name);
+    }
+    for (const stack of stacks) {
+      if (!map.has(stack.id)) {
+        map.set(stack.id, stack.name);
+      }
+    }
+    return map;
+  }, [apps, stacks]);
+
+  const filteredApps = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = apps.filter((app) => {
+      if (categoryFilter !== 'all' && app.category !== categoryFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        app.name.toLowerCase().includes(q) ||
+        app.publisher.toLowerCase().includes(q) ||
+        app.installLocation.toLowerCase().includes(q) ||
+        app.id.toLowerCase().includes(q)
+      );
+    });
+
+    return [...filtered].sort((a, b) => {
+      switch (sortOption) {
+        case 'name_asc':
+          return a.name.localeCompare(b.name);
+        case 'name_desc':
+          return b.name.localeCompare(a.name);
+        case 'size_asc':
+          return (a.estimatedSizeBytes || 0) - (b.estimatedSizeBytes || 0);
+        case 'size_desc':
+        default:
+          return (b.estimatedSizeBytes || 0) - (a.estimatedSizeBytes || 0);
+      }
+    });
+  }, [apps, searchQuery, categoryFilter, sortOption]);
+
+  const filteredStacks = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return stacks.filter((stack) => {
+      if (stackFilter === 'detected' && !stack.detected) return false;
+      if (stackFilter === 'not_detected' && stack.detected) return false;
+      if (!q) return true;
+      return (
+        stack.name.toLowerCase().includes(q) ||
+        stack.description.toLowerCase().includes(q) ||
+        (stack.rootPath ?? '').toLowerCase().includes(q) ||
+        stack.recipeId.toLowerCase().includes(q)
+      );
+    });
+  }, [stacks, searchQuery, stackFilter]);
+
+  const handleToggleSelect = (appId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(appId)) {
+        next.delete(appId);
+      } else {
+        next.add(appId);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleSelectAllFiltered = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      const allSelected =
+        filteredApps.length > 0 && filteredApps.every((a) => next.has(a.id));
+      if (allSelected) {
+        for (const a of filteredApps) {
+          next.delete(a.id);
+        }
+      } else {
+        for (const a of filteredApps) {
+          next.add(a.id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handlePackApps = (appIds: string[], mode: 'full' | 'memory_only') => {
+    if (appIds.length === 0) return;
+    writePackHandoff({ appIds, mode });
+    void navigate({ to: '/pack' });
+  };
+
+  const handleMoveDrive = (app: InstalledApp) => {
+    writeMoverHandoff({
+      appId: app.id,
+      sourcePath: app.installLocation || '',
+      registryKeys: app.registryKey ? [app.registryKey] : [],
+      envVarNames: [],
+    });
+    void navigate({ to: '/mover' });
+  };
+
+  const handlePackStack = (stack: DevStack) => {
+    writePackHandoff({ appIds: [stack.id], mode: 'full' });
+    void navigate({ to: '/pack' });
+  };
+
+  const handleRefresh = () => {
+    if (activeTab === 'apps') {
+      void appsQuery.refetch();
+    } else {
+      void stacksQuery.refetch();
+    }
+  };
+
+  const isRefreshing =
+    activeTab === 'apps' ? appsQuery.isFetching : stacksQuery.isFetching;
+
+  const selectedArray = useMemo(() => Array.from(selectedIds), [selectedIds]);
+  const detectedStacksCount = useMemo(
+    () => stacks.filter((s) => s.detected).length,
+    [stacks]
+  );
+
+  return (
+    <div className="space-y-4 pb-20 min-w-0">
+      {/* Page Header + Tabs */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-lg sm:text-xl font-extrabold text-[var(--color-title,#0E284D)] truncate">
+            {t.pages.explorer.title}
+          </h1>
+          <p className="text-xs sm:text-sm text-[var(--color-muted,#475E7A)] mt-1">
+            {t.pages.explorer.subtitle}
+          </p>
+        </div>
+
+        {/* Tab Switcher */}
+        <div className="inline-flex items-center p-1 rounded-2xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] self-start sm:self-auto shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('apps')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
+              activeTab === 'apps'
+                ? 'bg-[var(--color-primary,#00A0FF)] text-[var(--color-primary-foreground,#FFFFFF)] shadow-sm'
+                : 'text-[var(--color-muted,#475E7A)] hover:text-[var(--color-title,#0E284D)]'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 shrink-0" />
+            <span>{copy.tabs.installedApps}</span>
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-black/10 dark:bg-white/10 tabular-nums">
+              {apps.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('stacks')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
+              activeTab === 'stacks'
+                ? 'bg-[var(--color-primary,#00A0FF)] text-[var(--color-primary-foreground,#FFFFFF)] shadow-sm'
+                : 'text-[var(--color-muted,#475E7A)] hover:text-[var(--color-title,#0E284D)]'
+            }`}
+          >
+            <Boxes className="w-3.5 h-3.5 shrink-0" />
+            <span>{copy.tabs.devStacks}</span>
+            <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-black/10 dark:bg-white/10 tabular-nums">
+              {detectedStacksCount}/{stacks.length}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {/* Filter & Search Toolbar */}
+      <Card className="p-3 sm:p-4">
+        <div className="flex flex-col lg:flex-row lg:items-center gap-2.5">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-4 h-4 text-[var(--color-muted,#475E7A)] absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
+            <Input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={
+                activeTab === 'apps'
+                  ? copy.toolbar.searchApps
+                  : copy.toolbar.searchStacks
+              }
+              className="ps-9 pe-8 h-9 text-xs sm:text-sm"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear search"
+                className="absolute top-1/2 -translate-y-1/2 end-2.5 p-1 rounded text-[var(--color-muted,#475E7A)] hover:text-[var(--color-title,#0E284D)]"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {activeTab === 'apps' ? (
+              <>
+                <select
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value as CategoryFilter)}
+                  className="h-9 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/70 px-3 text-xs font-semibold text-[var(--color-title,#0E284D)] focus:border-[var(--color-primary,#00A0FF)] focus:outline-none"
+                >
+                  <option value="all">{copy.toolbar.allCategories}</option>
+                  <option value="app">{copy.toolbar.catApp}</option>
+                  <option value="dev_stack">{copy.toolbar.catDevStack}</option>
+                  <option value="portable">{copy.toolbar.catPortable}</option>
+                </select>
+
+                <select
+                  value={sortOption}
+                  onChange={(e) => setSortOption(e.target.value as SortOption)}
+                  className="h-9 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/70 px-3 text-xs font-semibold text-[var(--color-title,#0E284D)] focus:border-[var(--color-primary,#00A0FF)] focus:outline-none"
+                >
+                  <option value="size_desc">{copy.toolbar.sortSizeDesc}</option>
+                  <option value="size_asc">{copy.toolbar.sortSizeAsc}</option>
+                  <option value="name_asc">{copy.toolbar.sortNameAsc}</option>
+                  <option value="name_desc">{copy.toolbar.sortNameDesc}</option>
+                </select>
+
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleToggleSelectAllFiltered}
+                  disabled={filteredApps.length === 0}
+                >
+                  <CheckSquare className="w-3.5 h-3.5" />
+                  <span>{copy.toolbar.selectAllFiltered}</span>
+                </Button>
+              </>
+            ) : (
+              <select
+                value={stackFilter}
+                onChange={(e) => setStackFilter(e.target.value as StackFilter)}
+                className="h-9 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/70 px-3 text-xs font-semibold text-[var(--color-title,#0E284D)] focus:border-[var(--color-primary,#00A0FF)] focus:outline-none"
+              >
+                <option value="all">{copy.toolbar.allStacks}</option>
+                <option value="detected">{copy.toolbar.detectedOnly}</option>
+                <option value="not_detected">{copy.toolbar.notDetectedOnly}</option>
+              </select>
+            )}
+
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleRefresh}
+              loading={isRefreshing}
+            >
+              {!isRefreshing && <RefreshCw className="w-3.5 h-3.5" />}
+              <span>{copy.toolbar.refresh}</span>
+            </Button>
+
+            <Badge variant="neutral" className="py-1">
+              {activeTab === 'apps'
+                ? copy.toolbar.showingCount(filteredApps.length, apps.length)
+                : copy.toolbar.showingCount(filteredStacks.length, stacks.length)}
+            </Badge>
+          </div>
+        </div>
+      </Card>
+
+      {/* Main Content Tab */}
+      {activeTab === 'apps' ? (
+        <InstalledAppsTable
+          apps={filteredApps}
+          selectedIds={selectedIds}
+          appNameById={appNameById}
+          isLoading={appsQuery.isPending}
+          isError={appsQuery.isError}
+          error={appsQuery.error}
+          isDesktopRuntime={isDesktopRuntime}
+          onRetry={() => void appsQuery.refetch()}
+          onToggleSelect={handleToggleSelect}
+          onToggleSelectAllFiltered={handleToggleSelectAllFiltered}
+          onPackFull={(app) => handlePackApps([app.id], 'full')}
+          onPackMemory={(app) => handlePackApps([app.id], 'memory_only')}
+          onMoveDrive={handleMoveDrive}
+          onInspect={(target) => setInspectTarget(target)}
+        />
+      ) : (
+        <DevStacksGrid
+          stacks={filteredStacks}
+          isLoading={stacksQuery.isPending}
+          isError={stacksQuery.isError}
+          error={stacksQuery.error}
+          isDesktopRuntime={isDesktopRuntime}
+          onRetry={() => void stacksQuery.refetch()}
+          onPackStack={handlePackStack}
+          onInspectStack={(target) => setInspectTarget(target)}
+        />
+      )}
+
+      {/* Floating Bottom Action Bar for Multi-select */}
+      {selectedArray.length > 0 && (
+        <div className="fixed bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-1.5rem)] max-w-2xl">
+          <div className="rounded-2xl border border-[var(--color-primary,#00A0FF)]/40 bg-[var(--surface-card,#FFFFFF)]/95 backdrop-blur-xl shadow-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Badge variant="primary" className="tabular-nums">
+                {selectedArray.length}
+              </Badge>
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set())}
+                className="text-xs font-semibold text-[var(--color-muted,#475E7A)] hover:text-[var(--color-title,#0E284D)] transition-colors"
+              >
+                {copy.actions.clearSelection}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => handlePackApps(selectedArray, 'memory_only')}
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>{copy.actions.memorySelected(selectedArray.length)}</span>
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => handlePackApps(selectedArray, 'full')}
+              >
+                <PackagePlus className="w-3.5 h-3.5" />
+                <span>{copy.actions.bundleSelected(selectedArray.length)}</span>
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Deep Footprint Inspector Modal */}
+      <FootprintInspectorModal
+        target={inspectTarget}
+        onClose={() => setInspectTarget(null)}
+        appNameById={appNameById}
+      />
+    </div>
+  );
+};
+
+export default ExplorerPage;

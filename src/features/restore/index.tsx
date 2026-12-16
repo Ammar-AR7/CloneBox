@@ -1,0 +1,884 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from '@tanstack/react-router';
+import { useQuery } from '@tanstack/react-query';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import {
+  Archive,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  FileArchive,
+  FolderSearch,
+  Loader2,
+  Lock,
+  Play,
+  UploadCloud,
+} from 'lucide-react';
+import { Badge, Button, Card, Input, cn } from '@/shared/ui';
+import { useUIStore } from '@/core/store/useUIStore';
+import { useJobStore } from '@/core/store/useJobStore';
+import { getTranslations } from '@/core/i18n/translations';
+import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
+import type {
+  ConflictPolicy,
+  HealthCheckItem,
+  HealthCheckResult,
+  PackageInspection,
+  PreflightReport,
+  RestoreConfig,
+  RestoreMode,
+  RestoreResult,
+} from '@/types/clonebox';
+import { isPasswordErrorMessage, restoreTexts } from './restoreI18n';
+import { PasswordModal } from './components/PasswordModal';
+import { Step1PackageMode } from './components/Step1PackageMode';
+import { Step2HeavyPaths } from './components/Step2HeavyPaths';
+import { Step3Preflight } from './components/Step3Preflight';
+import { Step4Execution } from './components/Step4Execution';
+
+const RESTORE_HANDOFF_KEY = 'clonebox:restore-handoff';
+
+interface RestoreHandoffPayload {
+  path: string;
+  mode?: RestoreMode;
+}
+
+export const RestorePage: React.FC = () => {
+  const language = useUIStore((s) => s.language);
+  const t = getTranslations(language);
+  const txt = restoreTexts[language];
+  const isRtl = language === 'ar';
+  const navigate = useNavigate();
+
+  const activeJob = useJobStore((s) => s.activeJob);
+  const pendingPackagePath = useJobStore((s) => s.pendingPackagePath);
+  const setPendingPackagePath = useJobStore((s) => s.setPendingPackagePath);
+  const addToast = useJobStore((s) => s.addToast);
+
+  // Package & inspection state
+  const [pathInput, setPathInput] = useState('');
+  const [packagePath, setPackagePath] = useState('');
+  const [packagePassword, setPackagePassword] = useState<string>('');
+  const [inspection, setInspection] = useState<PackageInspection | null>(null);
+  const [inspecting, setInspecting] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+
+  // Password modal state
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
+  const [pendingAuthPath, setPendingAuthPath] = useState('');
+  const [pendingAuthMode, setPendingAuthMode] = useState<RestoreMode | undefined>(undefined);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [unlocking, setUnlocking] = useState(false);
+
+  // Wizard step & RestoreConfig state
+  const [currentStep, setCurrentStep] = useState<1 | 2 | 3 | 4>(1);
+  const [mode, setMode] = useState<RestoreMode>('full');
+  const [selectedAppIds, setSelectedAppIds] = useState<string[]>([]);
+  const [includeRuntime, setIncludeRuntime] = useState(true);
+  const [includeCache, setIncludeCache] = useState(true);
+  const [selectedMemorySubkeys, setSelectedMemorySubkeys] = useState<Record<string, string[]>>({});
+  const [heavyDirOverrides, setHeavyDirOverrides] = useState<Record<string, string>>({});
+  const [installRootOverrides, setInstallRootOverrides] = useState<Record<string, string>>({});
+  const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('overwrite_with_backup');
+  const [updateEnv, setUpdateEnv] = useState(true);
+  const [rebuildShortcuts, setRebuildShortcuts] = useState(true);
+
+  // Step 3 Preflight state
+  const [preflightReport, setPreflightReport] = useState<PreflightReport | null>(null);
+  const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflightError, setPreflightError] = useState<string | null>(null);
+  const [elevating, setElevating] = useState(false);
+  const [terminating, setTerminating] = useState(false);
+
+  // Step 4 Execution & Health Checks state
+  const [restoring, setRestoring] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [restoreResult, setRestoreResult] = useState<RestoreResult | null>(null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [healthCheckResults, setHealthCheckResults] = useState<HealthCheckResult[]>([]);
+  const [runningHealthChecks, setRunningHealthChecks] = useState(false);
+
+  const handoffConsumedRef = useRef(false);
+
+  const drivesQuery = useQuery({
+    queryKey: ['clonebox-system-drives'],
+    queryFn: () => cloneboxApi.getSystemDrives(),
+    enabled: Boolean(inspection?.manifest),
+    retry: false,
+    staleTime: 30_000,
+  });
+
+  const applyModeDefaults = useCallback((nextMode: RestoreMode) => {
+    setMode(nextMode);
+    if (nextMode === 'full') {
+      setIncludeRuntime(true);
+      setIncludeCache(true);
+    } else if (nextMode === 'memory_only') {
+      setIncludeRuntime(false);
+      setIncludeCache(false);
+    } else if (nextMode === 'cache_merge') {
+      setIncludeRuntime(false);
+      setIncludeCache(true);
+    }
+  }, []);
+
+  const hydrateFromInspection = useCallback(
+    (data: PackageInspection, passwordUsed: string, preferredMode?: RestoreMode) => {
+      setInspection(data);
+      setPackagePath(data.path);
+      setPathInput(data.path);
+      setPackagePassword(passwordUsed);
+      setInspectError(null);
+      setCurrentStep(1);
+      setPreflightReport(null);
+      setPreflightError(null);
+      setRestoreResult(null);
+      setRestoreError(null);
+      setHealthCheckResults([]);
+      setHeavyDirOverrides({});
+      setInstallRootOverrides({});
+      setUpdateEnv(true);
+      setRebuildShortcuts(true);
+
+      const manifest = data.manifest;
+      if (manifest) {
+        setSelectedAppIds(manifest.apps.map((a) => a.id));
+
+        const memMap: Record<string, string[]> = {};
+        for (const blk of data.blocks) {
+          if (blk.layer === 'memory' && blk.subkey) {
+            if (!memMap[blk.appId]) memMap[blk.appId] = [];
+            if (!memMap[blk.appId].includes(blk.subkey)) {
+              memMap[blk.appId].push(blk.subkey);
+            }
+          }
+        }
+        setSelectedMemorySubkeys(memMap);
+      } else {
+        setSelectedAppIds([]);
+        setSelectedMemorySubkeys({});
+      }
+
+      const initialMode: RestoreMode = preferredMode ?? 'full';
+      applyModeDefaults(initialMode);
+      if (initialMode === 'cache_merge') {
+        setConflictPolicy('merge_newer');
+      } else {
+        setConflictPolicy('overwrite_with_backup');
+      }
+    },
+    [applyModeDefaults]
+  );
+
+  const loadAndInspectPackage = useCallback(
+    async (targetPath: string, password?: string, preferredMode?: RestoreMode) => {
+      const cleanPath = targetPath.trim();
+      if (!cleanPath) return;
+
+      const isPasswordAttempt = password !== undefined;
+      if (isPasswordAttempt) {
+        setUnlocking(true);
+      } else {
+        setInspecting(true);
+        setInspectError(null);
+      }
+
+      try {
+        const res = await cloneboxApi.inspectPackage({
+          path: cleanPath,
+          password: password || undefined,
+        });
+
+        if (res.requiresPassword || !res.manifest) {
+          setPendingAuthPath(cleanPath);
+          setPendingAuthMode(preferredMode);
+          setPasswordError(isPasswordAttempt ? txt.passwordModal.wrongPassword : null);
+          setPasswordModalOpen(true);
+          return;
+        }
+
+        setPasswordModalOpen(false);
+        setPasswordError(null);
+        hydrateFromInspection(res, password ?? '', preferredMode);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isPasswordErrorMessage(msg)) {
+          setPendingAuthPath(cleanPath);
+          setPendingAuthMode(preferredMode);
+          setPasswordError(isPasswordAttempt ? txt.passwordModal.wrongPassword : null);
+          setPasswordModalOpen(true);
+        } else {
+          setInspectError(msg);
+          addToast({
+            title: t.common.error,
+            description: msg,
+            variant: 'danger',
+          });
+        }
+      } finally {
+        setInspecting(false);
+        setUnlocking(false);
+      }
+    },
+    [addToast, hydrateFromInspection, t.common.error, txt.passwordModal.wrongPassword]
+  );
+
+  // Consume sessionStorage handoff on mount
+  useEffect(() => {
+    if (handoffConsumedRef.current) return;
+    handoffConsumedRef.current = true;
+
+    try {
+      const raw = sessionStorage.getItem(RESTORE_HANDOFF_KEY);
+      if (raw) {
+        sessionStorage.removeItem(RESTORE_HANDOFF_KEY);
+        const parsed = JSON.parse(raw) as RestoreHandoffPayload;
+        if (parsed?.path) {
+          setPathInput(parsed.path);
+          void loadAndInspectPackage(parsed.path, undefined, parsed.mode);
+        }
+      }
+    } catch {
+      // Ignore malformed sessionStorage payload
+    }
+  }, [loadAndInspectPackage]);
+
+  // Consume useJobStore.pendingPackagePath (from double-clicking .clonebox or IPC event)
+  useEffect(() => {
+    if (!pendingPackagePath) return;
+    const target = pendingPackagePath;
+    setPendingPackagePath(null);
+    setPathInput(target);
+    void loadAndInspectPackage(target);
+  }, [pendingPackagePath, setPendingPackagePath, loadAndInspectPackage]);
+
+  // Listen to Tauri native drag-drop events when available
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    let active = true;
+
+    const attach = async () => {
+      try {
+        const webview = getCurrentWebviewWindow();
+        const unsub = await webview.onDragDropEvent((event) => {
+          if (!active) return;
+          if (event.payload.type === 'enter' || event.payload.type === 'over') {
+            setIsDraggingOver(true);
+          } else if (event.payload.type === 'leave') {
+            setIsDraggingOver(false);
+          } else if (event.payload.type === 'drop') {
+            setIsDraggingOver(false);
+            const paths = event.payload.paths ?? [];
+            const cloneboxFile =
+              paths.find((p) => p.toLowerCase().endsWith('.clonebox')) ?? paths[0];
+            if (cloneboxFile) {
+              setPathInput(cloneboxFile);
+              void loadAndInspectPackage(cloneboxFile);
+            }
+          }
+        });
+        if (active) {
+          unlisten = unsub;
+        } else {
+          unsub();
+        }
+      } catch {
+        // Optional Tauri listener; HTML5 drop zone remains active
+      }
+    };
+
+    void attach();
+    return () => {
+      active = false;
+      try {
+        unlisten?.();
+      } catch {
+        // Ignore cleanup errors
+      }
+    };
+  }, [loadAndInspectPackage]);
+
+  const buildRestoreConfig = useCallback((): RestoreConfig => {
+    const cleanHeavy: Record<string, string> = {};
+    for (const [k, v] of Object.entries(heavyDirOverrides)) {
+      if (v.trim()) cleanHeavy[k] = v.trim();
+    }
+
+    const cleanRoots: Record<string, string> = {};
+    for (const [k, v] of Object.entries(installRootOverrides)) {
+      if (v.trim()) cleanRoots[k] = v.trim();
+    }
+
+    return {
+      packagePath,
+      password: packagePassword || undefined,
+      mode,
+      selectedAppIds:
+        mode === 'custom' ? selectedAppIds : inspection?.manifest?.appIds ?? selectedAppIds,
+      includeRuntime: mode === 'full' ? true : mode === 'custom' ? includeRuntime : false,
+      selectedMemorySubkeys,
+      includeCache:
+        mode === 'full' || mode === 'cache_merge'
+          ? true
+          : mode === 'custom'
+            ? includeCache
+            : false,
+      heavyDirOverrides: cleanHeavy,
+      installRootOverrides: cleanRoots,
+      conflictPolicy,
+      updateEnv,
+      rebuildShortcuts,
+      runHealthChecks: true,
+    };
+  }, [
+    conflictPolicy,
+    heavyDirOverrides,
+    includeCache,
+    includeRuntime,
+    inspection?.manifest?.appIds,
+    installRootOverrides,
+    mode,
+    packagePassword,
+    packagePath,
+    rebuildShortcuts,
+    selectedAppIds,
+    selectedMemorySubkeys,
+    updateEnv,
+  ]);
+
+  const runPreflight = useCallback(async () => {
+    setPreflightLoading(true);
+    setPreflightError(null);
+    try {
+      const config = buildRestoreConfig();
+      const report = await cloneboxApi.preflightRestore({ config });
+      setPreflightReport(report);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPreflightError(msg);
+      addToast({
+        title: t.common.error,
+        description: msg,
+        variant: 'danger',
+      });
+    } finally {
+      setPreflightLoading(false);
+    }
+  }, [addToast, buildRestoreConfig, t.common.error]);
+
+  const executeRestore = useCallback(async () => {
+    setRestoring(true);
+    setCancelling(false);
+    setRestoreResult(null);
+    setRestoreError(null);
+    setHealthCheckResults([]);
+
+    try {
+      const config = buildRestoreConfig();
+      const res = await cloneboxApi.restoreBundle({ config });
+      setRestoreResult(res);
+      setHealthCheckResults(res.healthChecks ?? []);
+      if (res.success) {
+        addToast({
+          title: txt.step4.completedSuccess,
+          description: `${res.restoredFilesCount} ${txt.step4.filesRestored}`,
+          variant: 'success',
+        });
+      } else {
+        addToast({
+          title: txt.step4.completedFailed,
+          description: res.rollbackMessage || res.error,
+          variant: res.rolledBack ? 'warning' : 'danger',
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRestoreError(msg);
+      addToast({
+        title: t.common.error,
+        description: msg,
+        variant: 'danger',
+      });
+    } finally {
+      setRestoring(false);
+      setCancelling(false);
+    }
+  }, [
+    addToast,
+    buildRestoreConfig,
+    t.common.error,
+    txt.step4.completedFailed,
+    txt.step4.completedSuccess,
+    txt.step4.filesRestored,
+  ]);
+
+  const handleBrowsePackage = async () => {
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'CloneBox Package', extensions: ['clonebox'] }],
+      });
+      if (typeof picked === 'string' && picked.trim()) {
+        setPathInput(picked);
+        void loadAndInspectPackage(picked);
+      }
+    } catch (err) {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    }
+  };
+
+  const handleHtmlDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingOver(false);
+
+    const file = e.dataTransfer?.files?.[0] as (File & { path?: string }) | undefined;
+    if (file?.path) {
+      setPathInput(file.path);
+      void loadAndInspectPackage(file.path);
+    } else if (file?.name) {
+      setPathInput(file.name);
+      if (isTauriRuntime()) {
+        void loadAndInspectPackage(file.name);
+      }
+    }
+  };
+
+  const handleElevateAdmin = async () => {
+    setElevating(true);
+    try {
+      await cloneboxApi.restartAsAdmin({ args: packagePath ? [packagePath] : [] });
+    } catch (err) {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'warning',
+      });
+    } finally {
+      setElevating(false);
+    }
+  };
+
+  const handleKillLockingProcesses = async (pids: number[]) => {
+    if (pids.length === 0) return;
+    setTerminating(true);
+    try {
+      await cloneboxApi.terminateProcesses({ pids });
+      await runPreflight();
+    } catch (err) {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setTerminating(false);
+    }
+  };
+
+  const handleSafeCancel = async () => {
+    if (!activeJob?.jobId) return;
+    setCancelling(true);
+    try {
+      await cloneboxApi.cancelJob({ jobId: activeJob.jobId });
+    } catch (err) {
+      setCancelling(false);
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    }
+  };
+
+  const handleRunHealthChecks = async (checks: HealthCheckItem[]) => {
+    setRunningHealthChecks(true);
+    try {
+      const results = await cloneboxApi.healthCheckStack({ checks });
+      setHealthCheckResults((prev) => {
+        const merged = [...results];
+        for (const existing of prev) {
+          if (!merged.some((r) => r.command === existing.command && r.label === existing.label)) {
+            merged.push(existing);
+          }
+        }
+        return merged;
+      });
+    } catch (err) {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setRunningHealthChecks(false);
+    }
+  };
+
+  const handleToggleApp = (appId: string) => {
+    setSelectedAppIds((prev) =>
+      prev.includes(appId) ? prev.filter((id) => id !== appId) : [...prev, appId]
+    );
+  };
+
+  const handleSelectAllApps = (selectAll: boolean) => {
+    if (!inspection?.manifest) return;
+    setSelectedAppIds(selectAll ? inspection.manifest.apps.map((a) => a.id) : []);
+  };
+
+  const handleToggleMemorySubkey = (appId: string, subkey: string) => {
+    setSelectedMemorySubkeys((prev) => {
+      const current = prev[appId] ?? [];
+      const next = current.includes(subkey)
+        ? current.filter((k) => k !== subkey)
+        : [...current, subkey];
+      return { ...prev, [appId]: next };
+    });
+  };
+
+  const canProceedFromStep1 = useMemo(() => {
+    if (!inspection?.manifest) return false;
+    if (mode === 'custom' && selectedAppIds.length === 0) return false;
+    return true;
+  }, [inspection?.manifest, mode, selectedAppIds.length]);
+
+  const handleNextStep = () => {
+    if (currentStep === 1) {
+      if (!canProceedFromStep1) return;
+      setCurrentStep(2);
+    } else if (currentStep === 2) {
+      setCurrentStep(3);
+      void runPreflight();
+    } else if (currentStep === 3) {
+      setCurrentStep(4);
+      void executeRestore();
+    }
+  };
+
+  const handlePrevStep = () => {
+    if (restoring) return;
+    if (currentStep === 2) setCurrentStep(1);
+    else if (currentStep === 3) setCurrentStep(2);
+    else if (currentStep === 4) setCurrentStep(3);
+  };
+
+  const resetPackageSelection = () => {
+    if (restoring) return;
+    setInspection(null);
+    setPackagePath('');
+    setPackagePassword('');
+    setInspectError(null);
+    setCurrentStep(1);
+    setPreflightReport(null);
+    setRestoreResult(null);
+    setRestoreError(null);
+  };
+
+  const NextArrow = isRtl ? ArrowLeft : ArrowRight;
+  const BackArrow = isRtl ? ArrowRight : ArrowLeft;
+
+  return (
+    <div className="space-y-5 min-w-0">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-lg sm:text-xl font-extrabold text-[var(--color-title,#0E284D)]">
+            {t.pages.restore.title}
+          </h1>
+          <p className="text-xs sm:text-sm text-[var(--color-muted,#475E7A)] mt-1">
+            {t.pages.restore.subtitle}
+          </p>
+        </div>
+
+        {inspection?.manifest && !restoring && (
+          <Button size="sm" variant="outline" onClick={resetPackageSelection}>
+            <FolderSearch className="w-3.5 h-3.5" />
+            {txt.picker.changePackage}
+          </Button>
+        )}
+      </div>
+
+      {/* Package Picker & Drag-Drop Zone (shown when no manifest loaded yet) */}
+      {!inspection?.manifest && (
+        <Card className="space-y-4">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDraggingOver(true);
+            }}
+            onDragLeave={() => setIsDraggingOver(false)}
+            onDrop={handleHtmlDrop}
+            className={cn(
+              'rounded-2xl border-2 border-dashed p-6 sm:p-8 text-center transition-all flex flex-col items-center justify-center gap-3',
+              isDraggingOver
+                ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/10 scale-[0.995]'
+                : 'border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/40'
+            )}
+          >
+            <div className="w-14 h-14 rounded-2xl bg-[#00A0FF]/12 border border-[#00A0FF]/25 flex items-center justify-center text-[var(--color-primary,#00A0FF)]">
+              {inspecting ? (
+                <Loader2 className="w-7 h-7 animate-spin" />
+              ) : (
+                <UploadCloud className="w-7 h-7" />
+              )}
+            </div>
+
+            <div className="space-y-1 max-w-lg">
+              <h2 className="text-sm sm:text-base font-extrabold text-[var(--color-title,#0E284D)]">
+                {inspecting
+                  ? txt.picker.inspecting
+                  : isDraggingOver
+                    ? txt.picker.dropActive
+                    : txt.picker.title}
+              </h2>
+              <p className="text-xs text-[var(--color-muted,#475E7A)] leading-relaxed">
+                {txt.picker.subtitle}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <Button variant="primary" onClick={handleBrowsePackage} loading={inspecting}>
+                <FileArchive className="w-4 h-4" />
+                {txt.picker.browseBtn}
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => void navigate({ to: '/vault' })}
+                disabled={inspecting}
+              >
+                <Archive className="w-4 h-4" />
+                {txt.picker.vaultShortcut}
+              </Button>
+            </div>
+          </div>
+
+          {/* Direct Path Input */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void loadAndInspectPackage(pathInput);
+            }}
+            className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2"
+          >
+            <div className="flex-1 min-w-0">
+              <Input
+                value={pathInput}
+                onChange={(e) => setPathInput(e.target.value)}
+                placeholder={txt.picker.pathPlaceholder}
+                dir="ltr"
+                className="font-mono text-xs"
+              />
+            </div>
+            <Button
+              type="submit"
+              variant="secondary"
+              loading={inspecting}
+              disabled={!pathInput.trim()}
+            >
+              {txt.picker.loadBtn}
+            </Button>
+          </form>
+
+          {inspectError && (
+            <div className="p-3 rounded-xl border border-rose-500/35 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300 break-words">
+              {inspectError}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* 4-Step Wizard Content */}
+      {inspection?.manifest && (
+        <>
+          {/* Stepper Bar */}
+          <Card className="p-3 sm:p-4">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+              {txt.steps.map((step) => {
+                const isActive = currentStep === step.id;
+                const isCompleted = currentStep > step.id;
+                const clickable = !restoring && step.id < currentStep;
+                return (
+                  <button
+                    key={step.id}
+                    type="button"
+                    disabled={!clickable && !isActive}
+                    onClick={() => {
+                      if (clickable) setCurrentStep(step.id as 1 | 2 | 3 | 4);
+                    }}
+                    className={cn(
+                      'flex items-center gap-2.5 px-3 py-2 rounded-xl border text-start transition-all min-w-0',
+                      isActive
+                        ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/12 text-[var(--color-title,#0E284D)]'
+                        : isCompleted
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/15'
+                          : 'border-[var(--surface-border,#DDE7F3)] bg-transparent text-[var(--color-muted,#475E7A)] opacity-75'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'w-6 h-6 rounded-lg text-xs font-black flex items-center justify-center shrink-0',
+                        isActive
+                          ? 'bg-[var(--color-primary,#00A0FF)] text-white'
+                          : isCompleted
+                            ? 'bg-emerald-500 text-white'
+                            : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      )}
+                    >
+                      {isCompleted ? <Check className="w-3.5 h-3.5" /> : step.id}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <span className="block text-xs font-bold truncate">{step.short}</span>
+                    </div>
+                    {packagePassword && step.id === 1 && (
+                      <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </Card>
+
+          {/* Active Step Body */}
+          {currentStep === 1 && (
+            <Step1PackageMode
+              language={language}
+              inspection={inspection}
+              mode={mode}
+              selectedAppIds={selectedAppIds}
+              includeRuntime={includeRuntime}
+              includeCache={includeCache}
+              selectedMemorySubkeys={selectedMemorySubkeys}
+              onModeChange={applyModeDefaults}
+              onToggleApp={handleToggleApp}
+              onSelectAllApps={handleSelectAllApps}
+              onIncludeRuntimeChange={setIncludeRuntime}
+              onIncludeCacheChange={setIncludeCache}
+              onToggleMemorySubkey={handleToggleMemorySubkey}
+            />
+          )}
+
+          {currentStep === 2 && (
+            <Step2HeavyPaths
+              language={language}
+              inspection={inspection}
+              drives={drivesQuery.data ?? []}
+              selectedAppIds={
+                mode === 'custom' ? selectedAppIds : inspection.manifest.apps.map((a) => a.id)
+              }
+              heavyDirOverrides={heavyDirOverrides}
+              installRootOverrides={installRootOverrides}
+              updateEnv={updateEnv}
+              rebuildShortcuts={rebuildShortcuts}
+              onHeavyDirOverrideChange={(dirId, val) =>
+                setHeavyDirOverrides((prev) => ({ ...prev, [dirId]: val }))
+              }
+              onInstallRootOverrideChange={(appId, val) =>
+                setInstallRootOverrides((prev) => ({ ...prev, [appId]: val }))
+              }
+              onUpdateEnvChange={setUpdateEnv}
+              onRebuildShortcutsChange={setRebuildShortcuts}
+            />
+          )}
+
+          {currentStep === 3 && (
+            <Step3Preflight
+              language={language}
+              report={preflightReport}
+              loading={preflightLoading}
+              error={preflightError}
+              elevating={elevating}
+              terminating={terminating}
+              conflictPolicy={conflictPolicy}
+              onConflictPolicyChange={setConflictPolicy}
+              onRerunPreflight={() => void runPreflight()}
+              onElevateAdmin={() => void handleElevateAdmin()}
+              onKillLockingProcesses={(pids) => void handleKillLockingProcesses(pids)}
+            />
+          )}
+
+          {currentStep === 4 && (
+            <Step4Execution
+              language={language}
+              manifest={inspection.manifest}
+              running={restoring}
+              cancelling={cancelling}
+              activeJob={activeJob}
+              result={restoreResult}
+              error={restoreError}
+              healthCheckResults={healthCheckResults}
+              runningHealthChecks={runningHealthChecks}
+              onSafeCancel={() => void handleSafeCancel()}
+              onRunHealthChecks={(checks) => void handleRunHealthChecks(checks)}
+              onRestoreAnother={resetPackageSelection}
+              onGoToVault={() => void navigate({ to: '/vault' })}
+            />
+          )}
+
+          {/* Wizard Footer Navigation */}
+          {currentStep < 4 && (
+            <Card className="p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                {currentStep > 1 && (
+                  <Button variant="outline" onClick={handlePrevStep}>
+                    <BackArrow className="w-4 h-4" />
+                    {t.common.back}
+                  </Button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {currentStep === 3 && preflightReport && !preflightReport.canProceed && (
+                  <Badge variant="warning">{txt.step3.blockedBadge}</Badge>
+                )}
+
+                {currentStep < 3 ? (
+                  <Button
+                    variant="primary"
+                    disabled={currentStep === 1 && !canProceedFromStep1}
+                    onClick={handleNextStep}
+                  >
+                    {t.common.next}
+                    <NextArrow className="w-4 h-4" />
+                  </Button>
+                ) : (
+                  <Button
+                    variant="primary"
+                    disabled={preflightLoading}
+                    onClick={handleNextStep}
+                  >
+                    <Play className="w-4 h-4" />
+                    {txt.step3.startRestoreBtn}
+                  </Button>
+                )}
+              </div>
+            </Card>
+          )}
+        </>
+      )}
+
+      {/* Password Unlock Modal */}
+      <PasswordModal
+        open={passwordModalOpen}
+        language={language}
+        packagePath={pendingAuthPath}
+        loading={unlocking}
+        error={passwordError}
+        onSubmit={(pwd) => void loadAndInspectPackage(pendingAuthPath, pwd, pendingAuthMode)}
+        onClose={() => {
+          setPasswordModalOpen(false);
+          setPasswordError(null);
+        }}
+      />
+    </div>
+  );
+};
+
+export default RestorePage;

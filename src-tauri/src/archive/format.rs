@@ -1,0 +1,638 @@
+use crate::models::PackageBlockInfo;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use ring::pbkdf2;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU32;
+use zeroize::Zeroizing;
+
+pub const MAGIC: &[u8; 8] = b"CLONEBX1";
+pub const FORMAT_VERSION: u32 = 1;
+pub const HEADER_SIZE: usize = 32;
+pub const FLAG_ENCRYPTED: u32 = 1 << 0;
+pub const SALT_LEN: usize = 16;
+pub const NONCE_LEN: usize = 12;
+pub const ENCRYPTION_HEADER_SIZE: usize = SALT_LEN + NONCE_LEN;
+pub const PBKDF2_ITERATIONS: u32 = 100_000;
+
+pub const CODEC_FLATE2: u8 = 1;
+pub const CODEC_BROTLI: u8 = 2;
+
+pub const ENTRY_MAGIC: &[u8; 4] = b"CBXE";
+pub const ENTRY_TYPE_FILE: u8 = 0;
+pub const ENTRY_TYPE_DIR: u8 = 1;
+pub const ENTRY_TYPE_META: u8 = 2;
+pub const ROOTS_META_PATH: &str = "__cbx_roots__.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveIndex {
+    pub version: u32,
+    pub encrypted: bool,
+    pub blocks: Vec<PackageBlockInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveHeader {
+    pub version: u32,
+    pub flags: u32,
+    pub index_offset: u64,
+    pub index_length: u64,
+    pub salt: Option<[u8; SALT_LEN]>,
+    pub base_nonce: Option<[u8; NONCE_LEN]>,
+}
+
+impl ArchiveHeader {
+    pub fn is_encrypted(&self) -> bool {
+        (self.flags & FLAG_ENCRYPTED) != 0
+    }
+
+    pub fn data_start_offset(&self) -> u64 {
+        if self.is_encrypted() {
+            (HEADER_SIZE + ENCRYPTION_HEADER_SIZE) as u64
+        } else {
+            HEADER_SIZE as u64
+        }
+    }
+
+    pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
+        let mut buf = [0u8; HEADER_SIZE];
+        buf[0..8].copy_from_slice(MAGIC);
+        buf[8..12].copy_from_slice(&self.version.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.index_offset.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.index_length.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8; HEADER_SIZE]) -> Result<Self, String> {
+        if &buf[0..8] != MAGIC {
+            return Err("Invalid .clonebox archive magic header".to_string());
+        }
+        let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        if version != FORMAT_VERSION {
+            return Err(format!("Unsupported .clonebox format version: {}", version));
+        }
+        let flags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
+        let index_offset = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        let index_length = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+
+        Ok(Self {
+            version,
+            flags,
+            index_offset,
+            index_length,
+            salt: None,
+            base_nonce: None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveEntry {
+    pub entry_type: u8,
+    pub mtime_secs: u64,
+    pub rel_path: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockRootMeta {
+    pub id: String,
+    pub tokenized_root: String,
+    pub dir_id: Option<String>,
+    pub app_id: Option<String>,
+    pub is_single_file: bool,
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+pub fn generate_salt_and_nonce() -> Result<([u8; SALT_LEN], [u8; NONCE_LEN]), String> {
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; SALT_LEN];
+    let mut base_nonce = [0u8; NONCE_LEN];
+    rng.fill(&mut salt)
+        .map_err(|_| "Failed to generate cryptographic salt".to_string())?;
+    rng.fill(&mut base_nonce)
+        .map_err(|_| "Failed to generate cryptographic nonce".to_string())?;
+    Ok((salt, base_nonce))
+}
+
+pub fn derive_key(salt: &[u8; SALT_LEN], password: &str) -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    let iterations = NonZeroU32::new(PBKDF2_ITERATIONS).expect("non-zero iterations");
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iterations,
+        salt,
+        password.as_bytes(),
+        &mut *key,
+    );
+    key
+}
+
+pub fn compute_block_nonce(base_nonce: &[u8; NONCE_LEN], block_index: u64) -> [u8; NONCE_LEN] {
+    let mut nonce = *base_nonce;
+    let idx_bytes = block_index.to_le_bytes();
+    for i in 0..8 {
+        nonce[4 + i] ^= idx_bytes[i];
+    }
+    nonce
+}
+
+pub fn encrypt_block(
+    key: &[u8; 32],
+    base_nonce: &[u8; NONCE_LEN],
+    block_index: u64,
+    block_key: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| "Failed to initialize AES-256-GCM encryption key".to_string())?;
+    let less_safe = LessSafeKey::new(unbound);
+    let nonce_bytes = compute_block_nonce(base_nonce, block_index);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut in_out = plaintext.to_vec();
+    less_safe
+        .seal_in_place_append_tag(nonce, Aad::from(block_key.as_bytes()), &mut in_out)
+        .map_err(|_| "AES-256-GCM block encryption failed".to_string())?;
+    Ok(in_out)
+}
+
+pub fn decrypt_block(
+    key: &[u8; 32],
+    base_nonce: &[u8; NONCE_LEN],
+    block_index: u64,
+    block_key: &str,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| "Failed to initialize AES-256-GCM decryption key".to_string())?;
+    let less_safe = LessSafeKey::new(unbound);
+    let nonce_bytes = compute_block_nonce(base_nonce, block_index);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let mut in_out = ciphertext.to_vec();
+    let plain_len = less_safe
+        .open_in_place(nonce, Aad::from(block_key.as_bytes()), &mut in_out)
+        .map_err(|_| {
+            format!(
+                "Decryption failed for block '{}': invalid password or corrupted ciphertext",
+                block_key
+            )
+        })?
+        .len();
+    in_out.truncate(plain_len);
+    Ok(in_out)
+}
+
+pub fn compress_payload(data: &[u8], level: i32) -> Result<Vec<u8>, String> {
+    let lvl = level.clamp(1, 19);
+    if lvl <= 9 {
+        let out = vec![CODEC_FLATE2];
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(out, flate2::Compression::new(lvl as u32));
+        encoder
+            .write_all(data)
+            .map_err(|e| format!("Flate2 compression write failed: {}", e))?;
+        encoder
+            .finish()
+            .map_err(|e| format!("Flate2 compression finish failed: {}", e))
+    } else {
+        let quality = (lvl - 6).clamp(4, 11) as u32;
+        let mut out = vec![CODEC_BROTLI];
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut out, 4096, quality, 22);
+            writer
+                .write_all(data)
+                .map_err(|e| format!("Brotli compression write failed: {}", e))?;
+            writer
+                .flush()
+                .map_err(|e| format!("Brotli compression flush failed: {}", e))?;
+        }
+        Ok(out)
+    }
+}
+
+pub fn decompress_payload(encoded: &[u8]) -> Result<Vec<u8>, String> {
+    if encoded.is_empty() {
+        return Err("Empty compressed block payload".to_string());
+    }
+    match encoded[0] {
+        CODEC_FLATE2 => {
+            let mut decoder = flate2::read::ZlibDecoder::new(&encoded[1..]);
+            let mut out = Vec::new();
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|e| format!("Flate2 decompression failed: {}", e))?;
+            Ok(out)
+        }
+        CODEC_BROTLI => {
+            let mut decoder = brotli::Decompressor::new(&encoded[1..], 4096);
+            let mut out = Vec::new();
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|e| format!("Brotli decompression failed: {}", e))?;
+            Ok(out)
+        }
+        other => Err(format!("Unknown compression codec byte: {}", other)),
+    }
+}
+
+pub fn encode_entries(entries: &[ArchiveEntry]) -> Result<Vec<u8>, String> {
+    let total_hint: usize = entries
+        .iter()
+        .map(|e| 25 + e.rel_path.len() + e.data.len())
+        .sum();
+    let mut out = Vec::with_capacity(total_hint);
+    for entry in entries {
+        let path_bytes = entry.rel_path.as_bytes();
+        let path_len = u32::try_from(path_bytes.len())
+            .map_err(|_| format!("Entry path too long: {}", entry.rel_path))?;
+        let data_len = u64::try_from(entry.data.len())
+            .map_err(|_| format!("Entry data too large: {}", entry.rel_path))?;
+
+        out.extend_from_slice(ENTRY_MAGIC);
+        out.push(entry.entry_type);
+        out.extend_from_slice(&entry.mtime_secs.to_le_bytes());
+        out.extend_from_slice(&path_len.to_le_bytes());
+        out.extend_from_slice(path_bytes);
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&entry.data);
+    }
+    Ok(out)
+}
+
+pub fn decode_entries(buf: &[u8]) -> Result<Vec<ArchiveEntry>, String> {
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        if pos + 25 > buf.len() {
+            return Err("Truncated CBXE entry header".to_string());
+        }
+        if &buf[pos..pos + 4] != ENTRY_MAGIC {
+            return Err(format!("Invalid CBXE entry magic at byte {}", pos));
+        }
+        let entry_type = buf[pos + 4];
+        let mtime_secs = u64::from_le_bytes(buf[pos + 5..pos + 13].try_into().unwrap());
+        let path_len = u32::from_le_bytes(buf[pos + 13..pos + 17].try_into().unwrap()) as usize;
+        pos += 17;
+
+        if pos.checked_add(path_len).is_none() || pos + path_len + 8 > buf.len() {
+            return Err("Truncated CBXE entry path".to_string());
+        }
+        let rel_path = std::str::from_utf8(&buf[pos..pos + path_len])
+            .map_err(|e| format!("Invalid UTF-8 path in CBXE entry: {}", e))?
+            .to_string();
+        pos += path_len;
+
+        let data_len_u64 = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let data_len = usize::try_from(data_len_u64)
+            .map_err(|_| "CBXE entry data length exceeds addressable memory".to_string())?;
+        if pos.checked_add(data_len).is_none() || pos + data_len > buf.len() {
+            return Err(format!("Truncated CBXE entry payload for '{}'", rel_path));
+        }
+        let data = buf[pos..pos + data_len].to_vec();
+        pos += data_len;
+
+        entries.push(ArchiveEntry {
+            entry_type,
+            mtime_secs,
+            rel_path,
+            data,
+        });
+    }
+    Ok(entries)
+}
+
+pub fn read_archive_metadata<R: Read + Seek>(
+    reader: &mut R,
+) -> Result<(ArchiveHeader, ArchiveIndex), String> {
+    let total_len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("Failed to determine archive size: {}", e))?;
+    if total_len < HEADER_SIZE as u64 {
+        return Err("File is too small to be a valid .clonebox archive".to_string());
+    }
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Failed to seek to archive header: {}", e))?;
+
+    let mut hdr_buf = [0u8; HEADER_SIZE];
+    reader
+        .read_exact(&mut hdr_buf)
+        .map_err(|e| format!("Failed to read archive header: {}", e))?;
+    let mut header = ArchiveHeader::from_bytes(&hdr_buf)?;
+
+    if header.is_encrypted() {
+        if total_len < (HEADER_SIZE + ENCRYPTION_HEADER_SIZE) as u64 {
+            return Err("Truncated encryption header in .clonebox archive".to_string());
+        }
+        let mut salt = [0u8; SALT_LEN];
+        let mut base_nonce = [0u8; NONCE_LEN];
+        reader
+            .read_exact(&mut salt)
+            .map_err(|e| format!("Failed to read encryption salt: {}", e))?;
+        reader
+            .read_exact(&mut base_nonce)
+            .map_err(|e| format!("Failed to read encryption nonce: {}", e))?;
+        header.salt = Some(salt);
+        header.base_nonce = Some(base_nonce);
+    }
+
+    if header.index_offset < header.data_start_offset()
+        || header
+            .index_offset
+            .checked_add(header.index_length)
+            .map(|end| end > total_len)
+            .unwrap_or(true)
+    {
+        return Err("Corrupted archive index bounds in header".to_string());
+    }
+    if header.index_length > 128 * 1024 * 1024 {
+        return Err("Archive index exceeds 128 MB safety limit".to_string());
+    }
+
+    reader
+        .seek(SeekFrom::Start(header.index_offset))
+        .map_err(|e| format!("Failed to seek to archive index: {}", e))?;
+    let mut idx_bytes = vec![0u8; header.index_length as usize];
+    reader
+        .read_exact(&mut idx_bytes)
+        .map_err(|e| format!("Failed to read archive index: {}", e))?;
+
+    let index: ArchiveIndex = serde_json::from_slice(&idx_bytes)
+        .map_err(|e| format!("Failed to parse archive index.json: {}", e))?;
+
+    Ok((header, index))
+}
+
+pub fn read_block_unchecked<R: Read + Seek>(
+    reader: &mut R,
+    header: &ArchiveHeader,
+    block_index: usize,
+    block: &PackageBlockInfo,
+    key: Option<&[u8; 32]>,
+) -> Result<Vec<u8>, String> {
+    if block.compressed_size > 2 * 1024 * 1024 * 1024 {
+        return Err(format!("Block '{}' size exceeds safety limit", block.key));
+    }
+    reader
+        .seek(SeekFrom::Start(block.offset))
+        .map_err(|e| format!("Failed to seek to block '{}': {}", block.key, e))?;
+    let mut raw_bytes = vec![0u8; block.compressed_size as usize];
+    reader
+        .read_exact(&mut raw_bytes)
+        .map_err(|e| format!("Failed to read block '{}': {}", block.key, e))?;
+
+    let compressed = if header.is_encrypted() || block.encrypted {
+        let k = key.ok_or_else(|| {
+            format!(
+                "Encrypted block '{}' requires a password to decrypt",
+                block.key
+            )
+        })?;
+        let base_nonce = header
+            .base_nonce
+            .as_ref()
+            .ok_or_else(|| "Archive missing base nonce for encrypted block".to_string())?;
+        decrypt_block(k, base_nonce, block_index as u64, &block.key, &raw_bytes)?
+    } else {
+        raw_bytes
+    };
+
+    decompress_payload(&compressed)
+}
+
+pub fn read_block_verified<R: Read + Seek>(
+    reader: &mut R,
+    header: &ArchiveHeader,
+    block_index: usize,
+    block: &PackageBlockInfo,
+    key: Option<&[u8; 32]>,
+) -> Result<Vec<u8>, String> {
+    let plain = read_block_unchecked(reader, header, block_index, block, key)?;
+    let actual = sha256_hex(&plain);
+    if actual != block.blake3 {
+        return Err(format!(
+            "Integrity check failed for block '{}': expected {}, got {}",
+            block.key, block.blake3, actual
+        ));
+    }
+    Ok(plain)
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedBlock {
+    pub key: String,
+    pub app_id: String,
+    pub layer: String,
+    pub subkey: Option<String>,
+    pub uncompressed_size: u64,
+    pub sha256_hex: String,
+    pub payload_on_disk: Vec<u8>,
+    pub encrypted: bool,
+}
+
+pub fn write_archive<W: Write + Seek>(
+    writer: &mut W,
+    encrypted: bool,
+    salt_nonce: Option<([u8; SALT_LEN], [u8; NONCE_LEN])>,
+    blocks: &[PreparedBlock],
+) -> Result<ArchiveIndex, String> {
+    let flags = if encrypted { FLAG_ENCRYPTED } else { 0 };
+    let (salt, base_nonce) = match (encrypted, salt_nonce) {
+        (true, Some((s, n))) => (Some(s), Some(n)),
+        (true, None) => {
+            return Err("Encrypted archive writer requires salt and base nonce".to_string());
+        }
+        (false, _) => (None, None),
+    };
+
+    let mut header = ArchiveHeader {
+        version: FORMAT_VERSION,
+        flags,
+        index_offset: 0,
+        index_length: 0,
+        salt,
+        base_nonce,
+    };
+
+    writer
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Failed to seek archive start: {}", e))?;
+    writer
+        .write_all(&header.to_bytes())
+        .map_err(|e| format!("Failed to write placeholder header: {}", e))?;
+
+    if let (Some(ref s), Some(ref n)) = (header.salt, header.base_nonce) {
+        writer
+            .write_all(s)
+            .map_err(|e| format!("Failed to write archive salt: {}", e))?;
+        writer
+            .write_all(n)
+            .map_err(|e| format!("Failed to write archive nonce: {}", e))?;
+    }
+
+    let mut cursor = header.data_start_offset();
+    let mut index_blocks = Vec::with_capacity(blocks.len());
+
+    for blk in blocks {
+        let compressed_size = blk.payload_on_disk.len() as u64;
+        writer
+            .write_all(&blk.payload_on_disk)
+            .map_err(|e| format!("Failed to write block '{}': {}", blk.key, e))?;
+
+        index_blocks.push(PackageBlockInfo {
+            key: blk.key.clone(),
+            app_id: blk.app_id.clone(),
+            layer: blk.layer.clone(),
+            subkey: blk.subkey.clone(),
+            offset: cursor,
+            compressed_size,
+            uncompressed_size: blk.uncompressed_size,
+            blake3: blk.sha256_hex.clone(),
+            encrypted: blk.encrypted,
+        });
+        cursor = cursor
+            .checked_add(compressed_size)
+            .ok_or_else(|| "Archive size overflow".to_string())?;
+    }
+
+    let index = ArchiveIndex {
+        version: FORMAT_VERSION,
+        encrypted,
+        blocks: index_blocks,
+    };
+    let idx_bytes = serde_json::to_vec(&index)
+        .map_err(|e| format!("Failed to serialize archive index: {}", e))?;
+
+    header.index_offset = cursor;
+    header.index_length = idx_bytes.len() as u64;
+
+    writer
+        .write_all(&idx_bytes)
+        .map_err(|e| format!("Failed to write archive index: {}", e))?;
+    writer
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Failed to seek header for finalization: {}", e))?;
+    writer
+        .write_all(&header.to_bytes())
+        .map_err(|e| format!("Failed to write finalized archive header: {}", e))?;
+    writer
+        .flush()
+        .map_err(|e| format!("Failed to flush archive writer: {}", e))?;
+
+    Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn header_roundtrip_and_magic_validation() {
+        let hdr = ArchiveHeader {
+            version: FORMAT_VERSION,
+            flags: FLAG_ENCRYPTED,
+            index_offset: 123456,
+            index_length: 789,
+            salt: None,
+            base_nonce: None,
+        };
+        let bytes = hdr.to_bytes();
+        assert_eq!(&bytes[0..8], b"CLONEBX1");
+        let parsed = ArchiveHeader::from_bytes(&bytes).expect("valid header");
+        assert!(parsed.is_encrypted());
+        assert_eq!(parsed.index_offset, 123456);
+        assert_eq!(parsed.index_length, 789);
+
+        let mut bad = bytes;
+        bad[0] = b'X';
+        assert!(ArchiveHeader::from_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn flate2_and_brotli_roundtrip() {
+        let sample = b"CloneBox test payload repeated! ".repeat(200);
+        let c_flate = compress_payload(&sample, 6).expect("flate2 compress");
+        assert_eq!(c_flate[0], CODEC_FLATE2);
+        assert_eq!(decompress_payload(&c_flate).expect("flate2 decompress"), sample);
+
+        let c_brotli = compress_payload(&sample, 15).expect("brotli compress");
+        assert_eq!(c_brotli[0], CODEC_BROTLI);
+        assert_eq!(
+            decompress_payload(&c_brotli).expect("brotli decompress"),
+            sample
+        );
+    }
+
+    #[test]
+    fn cbxe_entry_codec_unicode_roundtrip() {
+        let entries = vec![
+            ArchiveEntry {
+                entry_type: ENTRY_TYPE_DIR,
+                mtime_secs: 1700000000,
+                rel_path: "مجلد/sub_dir".to_string(),
+                data: Vec::new(),
+            },
+            ArchiveEntry {
+                entry_type: ENTRY_TYPE_FILE,
+                mtime_secs: 1700000123,
+                rel_path: "مجلد/sub_dir/ملف_تجريبي_🚀.json".to_string(),
+                data: r#"{"hello":"مرحبا"}"#.as_bytes().to_vec(),
+            },
+        ];
+        let encoded = encode_entries(&entries).expect("encode cbxe");
+        let decoded = decode_entries(&encoded).expect("decode cbxe");
+        assert_eq!(decoded, entries);
+    }
+
+    #[test]
+    fn encrypted_archive_write_read_and_wrong_password() {
+        let (salt, base_nonce) = generate_salt_and_nonce().expect("rng");
+        let key = derive_key(&salt, "SecretPass#2026");
+        let plain = b"Sensitive application configuration payload";
+        let compressed = compress_payload(plain, 12).expect("compress");
+        let cipher = encrypt_block(&key, &base_nonce, 0, "app.memory.settings", &compressed)
+            .expect("encrypt");
+
+        let prepared = vec![PreparedBlock {
+            key: "app.memory.settings".to_string(),
+            app_id: "app".to_string(),
+            layer: "memory".to_string(),
+            subkey: Some("settings".to_string()),
+            uncompressed_size: plain.len() as u64,
+            sha256_hex: sha256_hex(plain),
+            payload_on_disk: cipher,
+            encrypted: true,
+        }];
+
+        let mut cursor = Cursor::new(Vec::new());
+        let idx = write_archive(&mut cursor, true, Some((salt, base_nonce)), &prepared)
+            .expect("write archive");
+        assert_eq!(idx.blocks.len(), 1);
+
+        let (hdr, read_idx) = read_archive_metadata(&mut cursor).expect("read metadata");
+        assert!(hdr.is_encrypted());
+        assert_eq!(read_idx.blocks.len(), 1);
+
+        let read_plain =
+            read_block_verified(&mut cursor, &hdr, 0, &read_idx.blocks[0], Some(&*key))
+                .expect("decrypt & verify");
+        assert_eq!(read_plain, plain);
+
+        let wrong_key = derive_key(&salt, "WrongPassword");
+        let wrong_res =
+            read_block_verified(&mut cursor, &hdr, 0, &read_idx.blocks[0], Some(&*wrong_key));
+        assert!(wrong_res.is_err());
+    }
+}

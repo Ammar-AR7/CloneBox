@@ -1,0 +1,662 @@
+use crate::models::{ActivityLogEntry, AppSettings, VaultPackageSummary};
+use chrono::{DateTime, Utc};
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static ACTIVITY_LOG_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Resolves the CloneBox application data directory (`%LOCALAPPDATA%\CloneBox`).
+pub fn get_clonebox_data_dir() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("CloneBox");
+        }
+    }
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        let trimmed = user_profile.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("AppData")
+                .join("Local")
+                .join("CloneBox");
+        }
+    }
+    std::env::temp_dir().join("CloneBox")
+}
+
+pub fn get_settings_path_in_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("settings.json")
+}
+
+pub fn get_activity_log_path_in_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("activity_logs.jsonl")
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let mut s = path.to_string_lossy().trim().replace('/', "\\");
+    while s.ends_with('\\') && s.len() > 3 {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
+    let default_settings = AppSettings::default();
+
+    let trimmed_vault = settings.vault_dir.trim().to_string();
+    settings.vault_dir = if trimmed_vault.is_empty() {
+        default_settings.vault_dir
+    } else {
+        trimmed_vault
+    };
+
+    let primary_key = normalize_path_key(Path::new(&settings.vault_dir));
+    let mut seen_extra = HashSet::new();
+    let mut cleaned_extra = Vec::new();
+    for dir in settings.extra_vault_dirs {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = normalize_path_key(Path::new(trimmed));
+        if key == primary_key || !seen_extra.insert(key) {
+            continue;
+        }
+        cleaned_extra.push(trimmed.to_string());
+    }
+    settings.extra_vault_dirs = cleaned_extra;
+    settings.default_compression_level = settings.default_compression_level.clamp(1, 19);
+    settings.custom_exclusion_globs = settings
+        .custom_exclusion_globs
+        .into_iter()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .collect();
+
+    settings
+}
+
+/// Loads `AppSettings` from a specific JSON file path, creating defaults (and the default vault
+/// folder) if the settings file is missing or unreadable.
+pub fn load_settings_from_path(path: &Path) -> AppSettings {
+    if let Ok(content) = fs::read_to_string(path) {
+        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&content) {
+            let sanitized = sanitize_settings(parsed);
+            let _ = fs::create_dir_all(&sanitized.vault_dir);
+            return sanitized;
+        }
+    }
+
+    let defaults = AppSettings::default();
+    let _ = fs::create_dir_all(&defaults.vault_dir);
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&defaults) {
+            let _ = fs::write(path, json);
+        }
+    }
+    defaults
+}
+
+pub fn load_settings_default() -> AppSettings {
+    let path = get_settings_path_in_dir(&get_clonebox_data_dir());
+    load_settings_from_path(&path)
+}
+
+pub fn load_settings_sync(_app: &tauri::AppHandle) -> AppSettings {
+    load_settings_default()
+}
+
+pub fn save_settings_to_path(settings: &AppSettings, path: &Path) -> Result<AppSettings, String> {
+    let normalized = sanitize_settings(settings.clone());
+    fs::create_dir_all(&normalized.vault_dir)
+        .map_err(|e| format!("Failed to create vault directory '{}': {}", normalized.vault_dir, e))?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create settings directory: {}", e))?;
+        }
+    }
+
+    let json = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("Failed to serialize settings: {}", e))?;
+    fs::write(path, json).map_err(|e| format!("Failed to write settings file: {}", e))?;
+    Ok(normalized)
+}
+
+pub fn save_settings_sync(settings: &AppSettings) -> Result<AppSettings, String> {
+    let path = get_settings_path_in_dir(&get_clonebox_data_dir());
+    save_settings_to_path(settings, &path)
+}
+
+/// Appends one `ActivityLogEntry` as a JSON line in `<dir>/activity_logs.jsonl` thread-safely.
+pub fn append_activity_log_in_dir(dir: &Path, entry: ActivityLogEntry) -> Result<(), String> {
+    let _guard = ACTIVITY_LOG_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create activity log directory: {}", e))?;
+    let log_path = get_activity_log_path_in_dir(dir);
+
+    let line = serde_json::to_string(&entry)
+        .map_err(|e| format!("Failed to serialize activity log entry: {}", e))?;
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("Failed to open activity log file: {}", e))?;
+
+    writeln!(file, "{}", line).map_err(|e| format!("Failed to write activity log entry: {}", e))?;
+    file.flush()
+        .map_err(|e| format!("Failed to flush activity log file: {}", e))?;
+    Ok(())
+}
+
+pub fn append_activity_log_default(entry: ActivityLogEntry) {
+    let _ = append_activity_log_in_dir(&get_clonebox_data_dir(), entry);
+}
+
+/// Reads all activity log entries from `<dir>/activity_logs.jsonl`, newest first.
+pub fn read_activity_logs_in_dir(dir: &Path) -> Result<Vec<ActivityLogEntry>, String> {
+    let _guard = ACTIVITY_LOG_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let log_path = get_activity_log_path_in_dir(dir);
+    if !log_path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let file =
+        fs::File::open(&log_path).map_err(|e| format!("Failed to open activity logs: {}", e))?;
+    let reader = BufReader::new(file);
+    let mut entries = Vec::new();
+
+    for line_res in reader.lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => continue,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<ActivityLogEntry>(trimmed) {
+            entries.push(entry);
+        }
+    }
+
+    entries.reverse();
+    Ok(entries)
+}
+
+fn escape_csv_field(value: &str) -> String {
+    let needs_quotes =
+        value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r');
+    if needs_quotes {
+        let escaped = value.replace('"', "\"\"");
+        format!("\"{}\"", escaped)
+    } else {
+        value.to_string()
+    }
+}
+
+/// Exports activity logs to `json` or RFC-4180 `csv` (with UTF-8 BOM for Excel compatibility).
+pub fn export_activity_logs_to_file(
+    logs: &[ActivityLogEntry],
+    format: &str,
+    target_path: &str,
+) -> Result<String, String> {
+    let trimmed_target = target_path.trim();
+    if trimmed_target.is_empty() {
+        return Err("Export target path cannot be empty.".to_string());
+    }
+
+    let out_path = Path::new(trimmed_target);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create export directory: {}", e))?;
+        }
+    }
+
+    match format.trim().to_ascii_lowercase().as_str() {
+        "json" => {
+            let json = serde_json::to_string_pretty(logs)
+                .map_err(|e| format!("Failed to serialize activity logs: {}", e))?;
+            fs::write(out_path, json.as_bytes())
+                .map_err(|e| format!("Failed to write JSON export: {}", e))?;
+        }
+        "csv" => {
+            let mut buf: Vec<u8> = Vec::with_capacity(256 + logs.len() * 128);
+            // UTF-8 BOM so Microsoft Excel opens Arabic/UTF-8 text cleanly
+            buf.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            buf.extend_from_slice(
+                b"id,timestamp,action,title,status,details,bytesProcessed,durationMs\r\n",
+            );
+            for entry in logs {
+                let row = format!(
+                    "{},{},{},{},{},{},{},{}\r\n",
+                    escape_csv_field(&entry.id),
+                    escape_csv_field(&entry.timestamp),
+                    escape_csv_field(&entry.action),
+                    escape_csv_field(&entry.title),
+                    escape_csv_field(&entry.status),
+                    escape_csv_field(&entry.details),
+                    entry.bytes_processed,
+                    entry.duration_ms
+                );
+                buf.extend_from_slice(row.as_bytes());
+            }
+            fs::write(out_path, &buf)
+                .map_err(|e| format!("Failed to write CSV export: {}", e))?;
+        }
+        other => {
+            return Err(format!(
+                "Unsupported export format '{}'. Expected 'json' or 'csv'.",
+                other
+            ));
+        }
+    }
+
+    Ok(trimmed_target.to_string())
+}
+
+fn file_mtime_rfc3339(path: &Path) -> String {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|st| {
+            let dt: DateTime<Utc> = st.into();
+            dt.to_rfc3339()
+        })
+        .unwrap_or_default()
+}
+
+pub fn list_vault_packages_in_dir(dir: &Path) -> Vec<VaultPackageSummary> {
+    list_vault_packages_in_dirs(&[dir.to_path_buf()])
+}
+
+/// Scans the given vault directories for `.clonebox` packages, inspects metadata via
+/// `crate::archive::inspect_package_sync`, and checks for sibling `.exe` SFX bundles.
+pub fn list_vault_packages_in_dirs(dirs: &[PathBuf]) -> Vec<VaultPackageSummary> {
+    let mut seen_dirs = HashSet::new();
+    let mut seen_files = HashSet::new();
+    let mut packages = Vec::new();
+
+    for dir in dirs {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            continue;
+        }
+        let dir_key = normalize_path_key(dir);
+        if !seen_dirs.insert(dir_key) {
+            continue;
+        }
+
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_clonebox = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("clonebox"))
+                .unwrap_or(false);
+            if !is_clonebox {
+                continue;
+            }
+
+            let file_key = normalize_path_key(&path);
+            if !seen_files.insert(file_key) {
+                continue;
+            }
+
+            let path_str = path.to_string_lossy().to_string();
+            let Ok(inspection) = crate::archive::inspect_package_sync(&path_str, None) else {
+                continue;
+            };
+
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path_str.clone());
+            let file_stem = path
+                .file_stem()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| file_name.clone());
+
+            let (package_name, created_at, app_count, app_names) = match inspection.manifest {
+                Some(manifest) => {
+                    let count = if manifest.apps.is_empty() {
+                        manifest.app_ids.len()
+                    } else {
+                        manifest.apps.len()
+                    };
+                    let names = if manifest.apps.is_empty() {
+                        manifest.app_ids
+                    } else {
+                        manifest.apps.into_iter().map(|a| a.name).collect()
+                    };
+                    (manifest.package_name, manifest.created_at, count, names)
+                }
+                None => {
+                    let distinct_apps: HashSet<&str> = inspection
+                        .blocks
+                        .iter()
+                        .map(|b| b.app_id.as_str())
+                        .filter(|id| !id.is_empty() && *id != "manifest" && *id != "__manifest__")
+                        .collect();
+                    (
+                        file_stem,
+                        file_mtime_rfc3339(&path),
+                        distinct_apps.len(),
+                        Vec::new(),
+                    )
+                }
+            };
+
+            let has_sfx_sibling = path.with_extension("exe").is_file();
+
+            packages.push(VaultPackageSummary {
+                path: path_str,
+                file_name,
+                package_name,
+                file_size_bytes: inspection.file_size_bytes,
+                created_at,
+                encrypted: inspection.encrypted,
+                app_count,
+                app_names,
+                total_layer_count: inspection.blocks.len(),
+                has_sfx_sibling,
+            });
+        }
+    }
+
+    packages.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()))
+    });
+
+    packages
+}
+
+pub fn delete_vault_package_sync(path: &str) -> Result<bool, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Package path cannot be empty.".to_string());
+    }
+    let pkg_path = Path::new(trimmed);
+    let is_clonebox = pkg_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("clonebox"))
+        .unwrap_or(false);
+    if !is_clonebox {
+        return Err("Refusing to delete a non-.clonebox file from the vault.".to_string());
+    }
+    if !pkg_path.is_file() {
+        return Err(format!("Vault package not found: {}", trimmed));
+    }
+    fs::remove_file(pkg_path)
+        .map_err(|e| format!("Failed to delete vault package '{}': {}", trimmed, e))?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn list_vault_packages(
+    _app: tauri::AppHandle,
+) -> Result<Vec<VaultPackageSummary>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let settings = load_settings_default();
+        let mut dirs = Vec::with_capacity(1 + settings.extra_vault_dirs.len());
+        dirs.push(PathBuf::from(settings.vault_dir));
+        for extra in settings.extra_vault_dirs {
+            dirs.push(PathBuf::from(extra));
+        }
+        Ok(list_vault_packages_in_dirs(&dirs))
+    })
+    .await
+    .map_err(|e| format!("Failed to list vault packages: {}", e))?
+}
+
+#[tauri::command]
+pub async fn delete_vault_package(path: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || delete_vault_package_sync(&path))
+        .await
+        .map_err(|e| format!("Failed to delete vault package: {}", e))?
+}
+
+#[tauri::command]
+pub async fn get_activity_logs(_app: tauri::AppHandle) -> Result<Vec<ActivityLogEntry>, String> {
+    tauri::async_runtime::spawn_blocking(|| read_activity_logs_in_dir(&get_clonebox_data_dir()))
+        .await
+        .map_err(|e| format!("Failed to read activity logs: {}", e))?
+}
+
+#[tauri::command]
+pub async fn export_activity_logs(
+    _app: tauri::AppHandle,
+    format: String,
+    target_path: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let logs = read_activity_logs_in_dir(&get_clonebox_data_dir())?;
+        export_activity_logs_to_file(&logs, &format, &target_path)
+    })
+    .await
+    .map_err(|e| format!("Failed to export activity logs: {}", e))?
+}
+
+#[tauri::command]
+pub async fn get_app_settings(_app: tauri::AppHandle) -> Result<AppSettings, String> {
+    tauri::async_runtime::spawn_blocking(load_settings_default)
+        .await
+        .map_err(|e| format!("Failed to load app settings: {}", e))
+}
+
+#[tauri::command]
+pub async fn save_app_settings(
+    _app: tauri::AppHandle,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || save_settings_sync(&settings))
+        .await
+        .map_err(|e| format!("Failed to save app settings: {}", e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AppFootprint, PackConfig};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "clonebox_vault_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    fn sample_log(id: &str, title: &str, details: &str) -> ActivityLogEntry {
+        ActivityLogEntry {
+            id: id.to_string(),
+            timestamp: "2026-12-16T10:00:00Z".to_string(),
+            action: "move".to_string(),
+            title: title.to_string(),
+            status: "success".to_string(),
+            details: details.to_string(),
+            bytes_processed: 4096,
+            duration_ms: 250,
+        }
+    }
+
+    #[test]
+    fn settings_load_creates_default_and_roundtrips() {
+        let root = make_temp_dir("settings");
+        let settings_path = root.join("nested").join("settings.json");
+
+        let loaded_default = load_settings_from_path(&settings_path);
+        assert!(settings_path.is_file());
+        assert!(loaded_default.vault_dir.contains("CloneBox Vault"));
+        assert_eq!(loaded_default.default_compression_level, 6);
+
+        let vault_custom = root.join("CustomVault");
+        let updated = AppSettings {
+            vault_dir: vault_custom.to_string_lossy().to_string(),
+            extra_vault_dirs: vec![
+                vault_custom.to_string_lossy().to_string(),
+                root.join("ExtraVault").to_string_lossy().to_string(),
+                "   ".to_string(),
+            ],
+            default_compression_level: 99,
+            close_to_tray: true,
+            enable_notifications: false,
+            custom_exclusion_globs: vec!["*.tmp".to_string(), " ".to_string()],
+        };
+
+        let saved = save_settings_to_path(&updated, &settings_path).expect("save settings");
+        assert!(vault_custom.is_dir());
+        assert_eq!(saved.default_compression_level, 19);
+        assert_eq!(saved.extra_vault_dirs.len(), 1);
+        assert_eq!(saved.custom_exclusion_globs, vec!["*.tmp".to_string()]);
+
+        let reloaded = load_settings_from_path(&settings_path);
+        assert_eq!(reloaded.vault_dir, saved.vault_dir);
+        assert_eq!(reloaded.close_to_tray, true);
+        assert_eq!(reloaded.enable_notifications, false);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn activity_log_append_read_and_export_json_csv() {
+        let root = make_temp_dir("logs");
+
+        let entry1 = sample_log("log-1", "First, \"Quoted\" Op", "Line1\nLine2");
+        let entry2 = sample_log("log-2", "Second Arabic نقل", "C:\\Apps\\Test");
+
+        append_activity_log_in_dir(&root, entry1.clone()).expect("append log 1");
+        append_activity_log_in_dir(&root, entry2.clone()).expect("append log 2");
+
+        let logs = read_activity_logs_in_dir(&root).expect("read logs");
+        assert_eq!(logs.len(), 2);
+        // Newest entry is returned first
+        assert_eq!(logs[0].id, "log-2");
+        assert_eq!(logs[1].id, "log-1");
+
+        let csv_path = root.join("exports").join("logs.csv");
+        export_activity_logs_to_file(&logs, "csv", &csv_path.to_string_lossy())
+            .expect("export csv");
+        let csv_bytes = fs::read(&csv_path).expect("read csv bytes");
+        assert!(csv_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let csv_text = String::from_utf8(csv_bytes[3..].to_vec()).expect("utf8 csv");
+        assert!(csv_text.contains("\"First, \"\"Quoted\"\" Op\""));
+        assert!(csv_text.contains("\"Line1\nLine2\""));
+        assert!(csv_text.contains("Second Arabic نقل"));
+
+        let json_path = root.join("exports").join("logs.json");
+        export_activity_logs_to_file(&logs, "json", &json_path.to_string_lossy())
+            .expect("export json");
+        let parsed: Vec<ActivityLogEntry> =
+            serde_json::from_str(&fs::read_to_string(&json_path).expect("read json"))
+                .expect("parse exported json");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "log-2");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_lists_real_clonebox_packages_and_detects_sfx_sibling() {
+        let root = make_temp_dir("packages");
+        let vault_a = root.join("vault_a");
+        let vault_b = root.join("vault_b");
+        let payload_dir = root.join("sample_app");
+        fs::create_dir_all(&vault_a).unwrap();
+        fs::create_dir_all(&vault_b).unwrap();
+        fs::create_dir_all(&payload_dir).unwrap();
+        fs::write(payload_dir.join("hello.txt"), b"clonebox vault test payload").unwrap();
+
+        let pkg_path = vault_a.join("demo_bundle.clonebox");
+        let sfx_sibling = vault_a.join("demo_bundle.exe");
+        fs::write(&sfx_sibling, b"MZ-stub-placeholder").unwrap();
+
+        let footprint = AppFootprint {
+            app_id: "demo_app".to_string(),
+            app_name: "Demo App".to_string(),
+            version: Some("1.0.0".to_string()),
+            icon_base64: None,
+            install_location: Some(payload_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 27,
+            memory_items: Vec::new(),
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 27,
+            relocation_items: Vec::new(),
+        };
+
+        let pack_cfg = PackConfig {
+            package_name: "Demo Vault Bundle".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["demo_app".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 6,
+            password: None,
+            export_sfx_exe: false,
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+        };
+
+        crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
+            .expect("pack sample bundle");
+
+        // Also drop an invalid file that should be ignored
+        fs::write(vault_b.join("broken.clonebox"), b"not a valid package").unwrap();
+
+        let summaries = list_vault_packages_in_dirs(&[vault_a.clone(), vault_b, vault_a.clone()]);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].package_name, "Demo Vault Bundle");
+        assert_eq!(summaries[0].app_count, 1);
+        assert_eq!(summaries[0].app_names, vec!["Demo App".to_string()]);
+        assert!(summaries[0].has_sfx_sibling);
+        assert!(!summaries[0].encrypted);
+
+        let deleted = delete_vault_package_sync(&summaries[0].path).expect("delete package");
+        assert!(deleted);
+        assert!(!pkg_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

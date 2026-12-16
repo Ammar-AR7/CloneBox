@@ -1,0 +1,180 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import type {
+  ActivityLogEntry,
+  AppFootprint,
+  AppSettings,
+  DevStack,
+  DriveInfo,
+  FileAssociationStatus,
+  HealthCheckItem,
+  HealthCheckResult,
+  InstalledApp,
+  JobProgressEvent,
+  LockingProcessInfo,
+  MoveLocalConfig,
+  MoveLocalResult,
+  PackConfig,
+  PackResult,
+  PackageInspection,
+  PreflightReport,
+  PurgeConfig,
+  PurgeResult,
+  RestoreConfig,
+  RestoreResult,
+  UacStatus,
+  VaultPackageSummary,
+  VerifyPackageResult,
+} from '@/types/clonebox';
+
+export function isTauriRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const win = window as unknown as {
+    __TAURI__?: unknown;
+    __TAURI_INTERNALS__?: unknown;
+  };
+  return Boolean(win.__TAURI_INTERNALS__ || win.__TAURI__);
+}
+
+async function safeInvoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new Error(`Tauri IPC "${command}" is only available inside the CloneBox desktop runtime.`);
+  }
+  return invoke<T>(command, args);
+}
+
+async function safeListen<T>(
+  eventName: string,
+  handler: (payload: T) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  try {
+    const unlisten: UnlistenFn = await listen<T>(eventName, (event) => {
+      handler(event.payload);
+    });
+    return () => {
+      try {
+        unlisten();
+      } catch {
+        // Ignore cleanup errors
+      }
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export const cloneboxApi = {
+  // Discovery & Footprint
+  scanInstalledApps: (): Promise<InstalledApp[]> =>
+    safeInvoke<InstalledApp[]>('scan_installed_apps'),
+
+  scanDevStacks: (): Promise<DevStack[]> =>
+    safeInvoke<DevStack[]>('scan_dev_stacks'),
+
+  inspectAppFootprint: (params: { appIds: string[] }): Promise<AppFootprint[]> =>
+    safeInvoke<AppFootprint[]>('inspect_app_footprint', params),
+
+  // Packaging & Verification
+  packBundle: (params: { config: PackConfig }): Promise<PackResult> =>
+    safeInvoke<PackResult>('pack_bundle', params),
+
+  inspectPackage: (params: { path: string; password?: string }): Promise<PackageInspection> =>
+    safeInvoke<PackageInspection>('inspect_package', params),
+
+  verifyPackageIntegrity: (params: {
+    path: string;
+    password?: string;
+  }): Promise<VerifyPackageResult> =>
+    safeInvoke<VerifyPackageResult>('verify_package_integrity', params),
+
+  exportSfxExe: (params: { packagePath: string; outputExePath: string }): Promise<string> =>
+    safeInvoke<string>('export_sfx_exe', params),
+
+  // Restoration & Health Checks
+  preflightRestore: (params: { config: RestoreConfig }): Promise<PreflightReport> =>
+    safeInvoke<PreflightReport>('preflight_restore', params),
+
+  restoreBundle: (params: { config: RestoreConfig }): Promise<RestoreResult> =>
+    safeInvoke<RestoreResult>('restore_bundle', params),
+
+  healthCheckStack: (params: { checks: HealthCheckItem[] }): Promise<HealthCheckResult[]> =>
+    safeInvoke<HealthCheckResult[]>('health_check_stack', params),
+
+  cancelJob: (params: { jobId: string }): Promise<boolean> =>
+    safeInvoke<boolean>('cancel_job', params),
+
+  // Local Drive Mover & Purge
+  moveLocalApp: (params: { config: MoveLocalConfig }): Promise<MoveLocalResult> =>
+    safeInvoke<MoveLocalResult>('move_local_app', params),
+
+  purgeApp: (params: { config: PurgeConfig }): Promise<PurgeResult> =>
+    safeInvoke<PurgeResult>('purge_app', params),
+
+  // Process Guard
+  checkLockingProcesses: (params: { paths: string[] }): Promise<LockingProcessInfo[]> =>
+    safeInvoke<LockingProcessInfo[]>('check_locking_processes', params),
+
+  terminateProcesses: (params: { pids: number[] }): Promise<number[]> =>
+    safeInvoke<number[]>('terminate_processes', params),
+
+  // Vault & Activity Logs
+  listVaultPackages: (): Promise<VaultPackageSummary[]> =>
+    safeInvoke<VaultPackageSummary[]>('list_vault_packages'),
+
+  deleteVaultPackage: (params: { path: string }): Promise<boolean> =>
+    safeInvoke<boolean>('delete_vault_package', params),
+
+  getActivityLogs: (): Promise<ActivityLogEntry[]> =>
+    safeInvoke<ActivityLogEntry[]>('get_activity_logs'),
+
+  exportActivityLogs: (params: { format: 'json' | 'csv'; targetPath: string }): Promise<string> =>
+    safeInvoke<string>('export_activity_logs', params),
+
+  // Settings & System Integration
+  getAppSettings: (): Promise<AppSettings> =>
+    safeInvoke<AppSettings>('get_app_settings'),
+
+  saveAppSettings: (params: { settings: AppSettings }): Promise<AppSettings> =>
+    safeInvoke<AppSettings>('save_app_settings', params),
+
+  getSystemDrives: (): Promise<DriveInfo[]> =>
+    safeInvoke<DriveInfo[]>('get_system_drives'),
+
+  getUacStatus: (): Promise<UacStatus> =>
+    safeInvoke<UacStatus>('get_uac_status'),
+
+  restartAsAdmin: (params?: { args?: string[] }): Promise<void> =>
+    safeInvoke<void>('restart_as_admin', { args: params?.args ?? [] }),
+
+  getFileAssociationStatus: (): Promise<FileAssociationStatus> =>
+    safeInvoke<FileAssociationStatus>('get_file_association_status'),
+
+  setFileAssociation: (params: { enabled: boolean }): Promise<FileAssociationStatus> =>
+    safeInvoke<FileAssociationStatus>('set_file_association', params),
+
+  sendDesktopNotification: (params: {
+    title: string;
+    body: string;
+    route?: string;
+  }): Promise<void> =>
+    safeInvoke<void>('send_desktop_notification', params),
+
+  openInExplorer: (params: { path: string }): Promise<void> =>
+    safeInvoke<void>('open_in_explorer', params),
+
+  getPendingOpenPackage: (): Promise<string | null> =>
+    safeInvoke<string | null>('get_pending_open_package'),
+
+  // Tauri Event Listeners
+  onJobProgress: (handler: (event: JobProgressEvent) => void): Promise<() => void> =>
+    safeListen<JobProgressEvent>('clonebox://progress', handler),
+
+  onOpenPackage: (handler: (path: string) => void): Promise<() => void> =>
+    safeListen<string>('clonebox://open-package', handler),
+
+  onNavigate: (handler: (route: string) => void): Promise<() => void> =>
+    safeListen<string>('clonebox://navigate', handler),
+};

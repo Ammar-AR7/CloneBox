@@ -1,0 +1,741 @@
+import React, { useEffect, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { open } from '@tauri-apps/plugin-dialog';
+import {
+  Archive,
+  Bell,
+  CheckCircle2,
+  Cpu,
+  FileCheck2,
+  FolderOpen,
+  FolderPlus,
+  HardDrive,
+  Info,
+  MonitorDown,
+  Plus,
+  RefreshCw,
+  Save,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { Badge, Button, Card, Input, Switch } from '@/shared/ui';
+import { cloneboxApi } from '@/core/ipc/cloneboxApi';
+import { useUIStore } from '@/core/store/useUIStore';
+import { useJobStore } from '@/core/store/useJobStore';
+import type { AppSettings } from '@/types/clonebox';
+
+const DEFAULT_FALLBACK_SETTINGS: AppSettings = {
+  vaultDir: 'C:\\CloneBoxVault',
+  extraVaultDirs: [],
+  defaultCompressionLevel: 9,
+  closeToTray: true,
+  enableNotifications: true,
+  customExclusionGlobs: [
+    '*.tmp',
+    '*.log',
+    '**/Crashpad/**',
+    '**/Cache/**',
+    '**/Code Cache/**',
+    '**/GPUCache/**',
+  ],
+};
+
+const SUGGESTED_EXCLUSION_GLOBS = [
+  '*.tmp',
+  '*.dmp',
+  '**/*.log',
+  '**/Crashpad/**',
+  '**/GPUCache/**',
+  '**/Code Cache/**',
+  '**/node_modules/.cache/**',
+  '**/__pycache__/**',
+];
+
+export const EngineIntegrationPanel: React.FC = () => {
+  const language = useUIStore((s) => s.language);
+  const isRtl = language === 'ar';
+  const queryClient = useQueryClient();
+  const addToast = useJobStore((s) => s.addToast);
+  const setIsAdmin = useJobStore((s) => s.setIsAdmin);
+
+  const [draft, setDraft] = useState<AppSettings>(DEFAULT_FALLBACK_SETTINGS);
+  const [isDirty, setIsDirty] = useState(false);
+  const [newGlob, setNewGlob] = useState('');
+  const [newExtraVault, setNewExtraVault] = useState('');
+
+  // App Settings Query
+  const {
+    data: fetchedSettings,
+    isLoading: settingsLoading,
+    error: settingsError,
+    refetch: refetchSettings,
+  } = useQuery({
+    queryKey: ['app-settings'],
+    queryFn: () => cloneboxApi.getAppSettings(),
+    retry: 1,
+  });
+
+  useEffect(() => {
+    if (fetchedSettings) {
+      setDraft(fetchedSettings);
+      setIsDirty(false);
+    }
+  }, [fetchedSettings]);
+
+  // File Association Status
+  const {
+    data: assocStatus,
+    isLoading: assocLoading,
+    error: assocError,
+    refetch: refetchAssoc,
+  } = useQuery({
+    queryKey: ['file-association-status'],
+    queryFn: () => cloneboxApi.getFileAssociationStatus(),
+    retry: 1,
+  });
+
+  // UAC Status
+  const {
+    data: uacStatus,
+    isLoading: uacLoading,
+    error: uacError,
+    refetch: refetchUac,
+  } = useQuery({
+    queryKey: ['uac-status'],
+    queryFn: () => cloneboxApi.getUacStatus(),
+    retry: 1,
+  });
+
+  useEffect(() => {
+    if (uacStatus) {
+      setIsAdmin(Boolean(uacStatus.isAdmin));
+    }
+  }, [uacStatus, setIsAdmin]);
+
+  const updateDraft = (patch: Partial<AppSettings>) => {
+    setDraft((prev) => ({ ...prev, ...patch }));
+    setIsDirty(true);
+  };
+
+  // Save Settings Mutation
+  const saveMutation = useMutation({
+    mutationFn: (settings: AppSettings) =>
+      cloneboxApi.saveAppSettings({ settings }),
+    onSuccess: (saved) => {
+      setDraft(saved);
+      setIsDirty(false);
+      void queryClient.setQueryData(['app-settings'], saved);
+      void queryClient.invalidateQueries({ queryKey: ['vault-packages'] });
+      addToast({
+        title: isRtl ? 'تم حفظ إعدادات المحرك' : 'Engine Settings Saved',
+        description: isRtl
+          ? 'تم تطبيق المسارات وإعدادات الضغط بنجاح.'
+          : 'Vault paths and compression settings saved.',
+        variant: 'success',
+      });
+    },
+    onError: (err) => {
+      addToast({
+        title: isRtl ? 'فشل حفظ الإعدادات' : 'Failed to Save Settings',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    },
+  });
+
+  // File Association Toggle Mutation
+  const assocMutation = useMutation({
+    mutationFn: (enabled: boolean) =>
+      cloneboxApi.setFileAssociation({ enabled }),
+    onSuccess: (res) => {
+      void queryClient.setQueryData(['file-association-status'], res);
+      addToast({
+        title: res.enabled
+          ? isRtl
+            ? 'تم ربط امتداد .clonebox في ويندوز'
+            : 'Registered .clonebox File Association'
+          : isRtl
+            ? 'تم إلغاء ربط امتداد .clonebox'
+            : 'Unregistered .clonebox File Association',
+        variant: 'success',
+      });
+    },
+    onError: (err) => {
+      addToast({
+        title: isRtl ? 'فشل تحديث ارتباط الملفات' : 'File Association Update Failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    },
+  });
+
+  // Restart as Admin Mutation
+  const elevateMutation = useMutation({
+    mutationFn: () => cloneboxApi.restartAsAdmin({ args: [] }),
+    onError: (err) => {
+      addToast({
+        title: isRtl ? 'تعذر إعادة التشغيل كمسؤول' : 'Elevation Failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'warning',
+      });
+    },
+  });
+
+  const handleBrowseVaultDir = async () => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: draft.vaultDir || undefined,
+        title: isRtl ? 'اختر مجلد خزنة Box Vault الافتراضي' : 'Select Default Box Vault Folder',
+      });
+      if (typeof selected === 'string' && selected.trim()) {
+        updateDraft({ vaultDir: selected.trim() });
+      }
+    } catch (err) {
+      addToast({
+        title: isRtl ? 'تعذر فتح مستعرض المجلدات' : 'Folder Picker Error',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'warning',
+      });
+    }
+  };
+
+  const handleBrowseExtraVault = async () => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: isRtl ? 'إضافة مجلد خزنة إضافي' : 'Add Extra Vault Folder',
+      });
+      if (typeof selected === 'string' && selected.trim()) {
+        const clean = selected.trim();
+        if (!draft.extraVaultDirs.includes(clean) && clean !== draft.vaultDir) {
+          updateDraft({ extraVaultDirs: [...draft.extraVaultDirs, clean] });
+        }
+      }
+    } catch (err) {
+      addToast({
+        title: isRtl ? 'تعذر فتح مستعرض المجلدات' : 'Folder Picker Error',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'warning',
+      });
+    }
+  };
+
+  const handleAddExtraVaultManual = () => {
+    const clean = newExtraVault.trim();
+    if (!clean) return;
+    if (!draft.extraVaultDirs.includes(clean) && clean !== draft.vaultDir) {
+      updateDraft({ extraVaultDirs: [...draft.extraVaultDirs, clean] });
+    }
+    setNewExtraVault('');
+  };
+
+  const handleAddGlob = (pattern?: string) => {
+    const clean = (pattern ?? newGlob).trim();
+    if (!clean) return;
+    if (!draft.customExclusionGlobs.includes(clean)) {
+      updateDraft({
+        customExclusionGlobs: [...draft.customExclusionGlobs, clean],
+      });
+    }
+    if (!pattern) setNewGlob('');
+  };
+
+  const compressionHint =
+    draft.defaultCompressionLevel <= 5
+      ? isRtl
+        ? 'سريع جداً (ضغط خفيف)'
+        : 'Ultra Fast (Light Ratio)'
+      : draft.defaultCompressionLevel <= 12
+        ? isRtl
+          ? 'متوازن (موصى به)'
+          : 'Balanced (Recommended)'
+        : isRtl
+          ? 'أقصى ضغط (حجم أصغر)'
+          : 'Maximum Compression';
+
+  return (
+    <div className="space-y-4">
+      {/* Unsaved Save Bar */}
+      <Card className="p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#00A0FF]/12 border border-[#00A0FF]/25 flex items-center justify-center text-[var(--color-primary,#00A0FF)] shrink-0">
+              <Archive className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-bold text-[var(--color-title,#0E284D)] truncate">
+                {isRtl ? 'خزنة الحزم ومحرك الضغط (Vault & Engine)' : 'Box Vault & Zstd Engine'}
+              </h2>
+              <p className="text-xs text-[var(--color-muted,#475E7A)] truncate">
+                {isRtl
+                  ? 'تحكم بمسار حفظ حزم .clonebox ومستوى ضغط Zstd وسلوك النظام.'
+                  : 'Configure .clonebox storage locations, Zstd compression level, and desktop behavior.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isDirty && (
+              <Badge variant="warning">
+                {isRtl ? 'تعديلات غير محفوظة' : 'Unsaved Changes'}
+              </Badge>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void refetchSettings()}
+              loading={settingsLoading}
+            >
+              {!settingsLoading && <RefreshCw className="w-3.5 h-3.5" />}
+              <span>{isRtl ? 'إعادة تحميل' : 'Reload'}</span>
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={saveMutation.isPending}
+              loading={saveMutation.isPending}
+              onClick={() => saveMutation.mutate(draft)}
+            >
+              {!saveMutation.isPending && <Save className="w-3.5 h-3.5" />}
+              <span>{isRtl ? 'حفظ الإعدادات' : 'Save Settings'}</span>
+            </Button>
+          </div>
+        </div>
+
+        {settingsError && (
+          <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+            {settingsError instanceof Error ? settingsError.message : String(settingsError)}
+          </div>
+        )}
+
+        {/* Default Vault Dir */}
+        <div className="space-y-2 pt-2 border-t border-[var(--surface-border,#DDE7F3)]">
+          <div className="flex flex-col sm:flex-row sm:items-end gap-2">
+            <div className="flex-1 min-w-0">
+              <Input
+                label={isRtl ? 'مجلد الخزنة الافتراضي (Default Box Vault)' : 'Default Box Vault Folder'}
+                value={draft.vaultDir}
+                onChange={(e) => updateDraft({ vaultDir: e.target.value })}
+                placeholder="C:\CloneBoxVault"
+                className="font-mono text-xs"
+              />
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button variant="outline" size="md" onClick={() => void handleBrowseVaultDir()} className="h-10">
+                <FolderOpen className="w-4 h-4" />
+                <span>{isRtl ? 'استعراض' : 'Browse'}</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="md"
+                onClick={() => void cloneboxApi.openInExplorer({ path: draft.vaultDir })}
+                disabled={!draft.vaultDir.trim()}
+                className="h-10"
+              >
+                <HardDrive className="w-4 h-4" />
+                <span>{isRtl ? 'فتح' : 'Open'}</span>
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        {/* Extra Vault Dirs */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+              {isRtl
+                ? `مجلدات الخزنة الإضافية (${draft.extraVaultDirs.length})`
+                : `Extra Vault Folders (${draft.extraVaultDirs.length})`}
+            </label>
+            <Button variant="outline" size="sm" onClick={() => void handleBrowseExtraVault()} className="h-8 text-xs">
+              <FolderPlus className="w-3.5 h-3.5" />
+              <span>{isRtl ? 'اختيار مجلد إضافي' : 'Browse Extra Folder'}</span>
+            </Button>
+          </div>
+
+          <div className="flex gap-2">
+            <Input
+              value={newExtraVault}
+              onChange={(e) => setNewExtraVault(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleAddExtraVaultManual();
+                }
+              }}
+              placeholder="D:\Backups\CloneBox"
+              className="font-mono text-xs"
+            />
+            <Button variant="outline" size="md" onClick={handleAddExtraVaultManual} className="h-10">
+              <Plus className="w-4 h-4" />
+            </Button>
+          </div>
+
+          {draft.extraVaultDirs.length > 0 && (
+            <div className="space-y-1.5">
+              {draft.extraVaultDirs.map((dir) => (
+                <div
+                  key={dir}
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/45 dark:bg-slate-900/40 text-xs font-mono"
+                >
+                  <span className="truncate selectable-text">{dir}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateDraft({
+                        extraVaultDirs: draft.extraVaultDirs.filter((d) => d !== dir),
+                      })
+                    }
+                    className="text-rose-500 hover:bg-rose-500/10 p-1 rounded shrink-0"
+                    aria-label="Remove extra vault folder"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Zstd Compression Slider */}
+        <div className="space-y-2 pt-3 border-t border-[var(--surface-border,#DDE7F3)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="text-xs font-bold text-[var(--color-title,#0E284D)] flex items-center gap-1.5">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--color-primary,#00A0FF)]" />
+              <span>{isRtl ? 'مستوى ضغط Zstd الافتراضي (1 – 19)' : 'Default Zstd Compression Level (1 – 19)'}</span>
+            </label>
+            <div className="flex items-center gap-2">
+              <Badge variant="primary" className="tabular-nums">
+                Level {draft.defaultCompressionLevel}
+              </Badge>
+              <Badge variant="neutral">{compressionHint}</Badge>
+            </div>
+          </div>
+          <input
+            type="range"
+            min={1}
+            max={19}
+            step={1}
+            value={draft.defaultCompressionLevel}
+            onChange={(e) =>
+              updateDraft({ defaultCompressionLevel: Number(e.target.value) })
+            }
+            aria-label="Zstd compression level"
+            className="w-full accent-[var(--color-primary,#00A0FF)] cursor-pointer"
+          />
+          <div className="flex justify-between text-[10px] text-[var(--color-muted,#475E7A)] tabular-nums">
+            <span>1 ({isRtl ? 'أسرع' : 'Fastest'})</span>
+            <span>9 ({isRtl ? 'متوازن' : 'Balanced'})</span>
+            <span>19 ({isRtl ? 'أقصى ضغط' : 'Ultra'})</span>
+          </div>
+        </div>
+
+        {/* System Tray & Native Notifications Switches */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3 border-t border-[var(--surface-border,#DDE7F3)]">
+          <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40">
+            <div className="flex items-start gap-2.5">
+              <MonitorDown className="w-4 h-4 text-[var(--color-primary,#00A0FF)] mt-0.5 shrink-0" />
+              <div className="flex-1 min-w-0">
+                <Switch
+                  checked={draft.closeToTray}
+                  onChange={(val) => updateDraft({ closeToTray: val })}
+                  label={isRtl ? 'التصغير إلى شريط النظام (Tray)' : 'Close to System Tray'}
+                  description={
+                    isRtl
+                      ? 'إبقاء CloneBox يعمل بالخلفية عند إغلاق النافذة.'
+                      : 'Keep CloneBox running in the Windows tray when closing the window.'
+                  }
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40">
+            <div className="flex items-start gap-2.5">
+              <Bell className="w-4 h-4 text-[var(--color-primary,#00A0FF)] mt-0.5 shrink-0" />
+              <div className="flex-1 min-w-0">
+                <Switch
+                  checked={draft.enableNotifications}
+                  onChange={(val) => updateDraft({ enableNotifications: val })}
+                  label={isRtl ? 'إشعارات ويندوز الأصلية' : 'Native Windows Notifications'}
+                  description={
+                    isRtl
+                      ? 'إظهار إشعار سطح مكتب عند اكتمال التغليف أو الاستعادة.'
+                      : 'Send native Windows toast notifications when pack/restore jobs finish.'
+                  }
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      </Card>
+
+      {/* Windows Integration: File Association & UAC */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* File Association Card */}
+        <Card className="p-4 sm:p-5 space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-[#00A0FF]/12 border border-[#00A0FF]/25 flex items-center justify-center text-[var(--color-primary,#00A0FF)] shrink-0">
+                <FileCheck2 className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-[var(--color-title,#0E284D)] truncate">
+                  {isRtl ? 'ربط امتداد .clonebox في ويندوز' : 'Windows .clonebox File Association'}
+                </h3>
+                <p className="text-[11px] text-[var(--color-muted,#475E7A)]">
+                  {isRtl
+                    ? 'افتح أي حزمة .clonebox بنقرة مزدوجة مباشرة داخل معالج الاستعادة.'
+                    : 'Double-click any .clonebox bundle in Explorer to open it in Restore Wizard.'}
+                </p>
+              </div>
+            </div>
+
+            {assocLoading ? (
+              <Badge variant="neutral">{isRtl ? 'فحص...' : 'Checking...'}</Badge>
+            ) : assocStatus?.enabled ? (
+              <Badge variant="success">
+                <CheckCircle2 className="w-3 h-3" />
+                <span>{isRtl ? 'مرتبط' : 'Registered'}</span>
+              </Badge>
+            ) : (
+              <Badge variant="warning">{isRtl ? 'غير مرتبط' : 'Not Registered'}</Badge>
+            )}
+          </div>
+
+          {assocError && (
+            <p className="text-xs text-amber-600 dark:text-amber-400 break-words">
+              {assocError instanceof Error ? assocError.message : String(assocError)}
+            </p>
+          )}
+
+          {assocStatus?.registeredCommand && (
+            <p className="text-[11px] font-mono text-[var(--color-muted,#475E7A)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/50 rounded-lg p-2 break-all selectable-text">
+              {assocStatus.registeredCommand}
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <Button
+              variant={assocStatus?.enabled ? 'outline' : 'primary'}
+              size="sm"
+              loading={assocMutation.isPending}
+              onClick={() => assocMutation.mutate(!assocStatus?.enabled)}
+            >
+              {assocStatus?.enabled
+                ? isRtl
+                  ? 'إلغاء ربط الامتداد'
+                  : 'Unregister .clonebox'
+                : isRtl
+                  ? 'ربط امتداد .clonebox الآن'
+                  : 'Register .clonebox Now'}
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => void refetchAssoc()}>
+              <RefreshCw className="w-3.5 h-3.5" />
+            </Button>
+          </div>
+        </Card>
+
+        {/* UAC Elevation Status Card */}
+        <Card className="p-4 sm:p-5 space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${
+                  uacStatus?.isAdmin
+                    ? 'bg-emerald-500/12 border-emerald-500/25 text-emerald-500'
+                    : 'bg-amber-500/12 border-amber-500/25 text-amber-500'
+                }`}
+              >
+                {uacStatus?.isAdmin ? (
+                  <ShieldCheck className="w-4 h-4" />
+                ) : (
+                  <ShieldAlert className="w-4 h-4" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-[var(--color-title,#0E284D)] truncate">
+                  {isRtl ? 'صلاحيات النظام (UAC Elevation)' : 'UAC Elevation Status'}
+                </h3>
+                <p className="text-[11px] text-[var(--color-muted,#475E7A)]">
+                  {isRtl
+                    ? 'مطلوبة لنقل مجلدات Program Files أو كتابة مفاتيح HKLM في الريجستري.'
+                    : 'Required when modifying Program Files, HKLM registry, or system ENV vars.'}
+                </p>
+              </div>
+            </div>
+
+            {uacLoading ? (
+              <Badge variant="neutral">{isRtl ? 'فحص...' : 'Checking...'}</Badge>
+            ) : uacStatus?.isAdmin ? (
+              <Badge variant="success">{isRtl ? 'مسؤول (Admin)' : 'Administrator'}</Badge>
+            ) : (
+              <Badge variant="warning">{isRtl ? 'مستخدم قياسي' : 'Standard User'}</Badge>
+            )}
+          </div>
+
+          {uacError && (
+            <p className="text-xs text-amber-600 dark:text-amber-400 break-words">
+              {uacError instanceof Error ? uacError.message : String(uacError)}
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <Button
+              variant={uacStatus?.isAdmin ? 'outline' : 'primary'}
+              size="sm"
+              disabled={Boolean(uacStatus?.isAdmin) || elevateMutation.isPending}
+              loading={elevateMutation.isPending}
+              onClick={() => elevateMutation.mutate()}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>
+                {uacStatus?.isAdmin
+                  ? isRtl
+                    ? 'يعمل بصلاحيات المسؤول بالفعل'
+                    : 'Running as Administrator'
+                  : isRtl
+                    ? 'إعادة التشغيل كمسؤول'
+                    : 'Restart as Administrator'}
+              </span>
+            </Button>
+            <Button variant="ghost" size="sm" onClick={() => void refetchUac()}>
+              <RefreshCw className="w-3.5 h-3.5" />
+            </Button>
+          </div>
+        </Card>
+      </div>
+
+      {/* Smart Exclusion Globs Editor */}
+      <Card className="p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
+            <div>
+              <h3 className="text-sm font-bold text-[var(--color-title,#0E284D)]">
+                {isRtl
+                  ? `استثناءات التغليف الذكية (Smart Exclusion Globs — ${draft.customExclusionGlobs.length})`
+                  : `Smart Exclusion Globs (${draft.customExclusionGlobs.length})`}
+              </h3>
+              <p className="text-xs text-[var(--color-muted,#475E7A)]">
+                {isRtl
+                  ? 'أنماط الملفات المؤقتة وغير الضرورية التي يتجاهلها محرك التغليف لتقليص حجم الحزمة.'
+                  : 'Junk and temporary file patterns excluded automatically during packaging.'}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex gap-2">
+          <Input
+            value={newGlob}
+            onChange={(e) => setNewGlob(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleAddGlob();
+              }
+            }}
+            placeholder="*.tmp / **/Crashpad/**"
+            className="font-mono text-xs"
+          />
+          <Button variant="outline" size="md" onClick={() => handleAddGlob()} className="h-10">
+            <Plus className="w-4 h-4" />
+            <span>{isRtl ? 'إضافة' : 'Add'}</span>
+          </Button>
+        </div>
+
+        {/* Active Globs */}
+        {draft.customExclusionGlobs.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {draft.customExclusionGlobs.map((glob) => (
+              <Badge key={glob} variant="primary" className="gap-1.5 font-mono text-[11px]">
+                <span>{glob}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateDraft({
+                      customExclusionGlobs: draft.customExclusionGlobs.filter((g) => g !== glob),
+                    })
+                  }
+                  aria-label={`Remove ${glob}`}
+                  className="hover:text-rose-500"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </Badge>
+            ))}
+          </div>
+        )}
+
+        {/* Quick Suggested Globs */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--surface-border,#DDE7F3)]">
+          <span className="text-[11px] text-[var(--color-muted,#475E7A)]">
+            {isRtl ? 'أنماط مقترحة:' : 'Quick add:'}
+          </span>
+          {SUGGESTED_EXCLUSION_GLOBS.filter(
+            (g) => !draft.customExclusionGlobs.includes(g)
+          ).map((glob) => (
+            <button
+              key={glob}
+              type="button"
+              onClick={() => handleAddGlob(glob)}
+              className="px-2 py-0.5 rounded-lg border border-[var(--surface-border,#DDE7F3)] text-[11px] font-mono text-[var(--color-muted,#475E7A)] hover:border-[var(--color-primary,#00A0FF)] hover:text-[var(--color-primary,#00A0FF)] transition-colors"
+            >
+              + {glob}
+            </button>
+          ))}
+        </div>
+      </Card>
+
+      {/* About CloneBox Card */}
+      <Card className="p-4 sm:p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 rounded-2xl bg-[#00A0FF]/12 border border-[#00A0FF]/25 flex items-center justify-center p-1.5 shrink-0">
+              <img
+                src="/logo.png"
+                alt="CloneBox"
+                draggable={false}
+                className="w-full h-full object-contain"
+              />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-extrabold text-[var(--color-title,#0E284D)]">
+                  CloneBox Desktop
+                </h3>
+                <Badge variant="primary">v0.1.0</Badge>
+              </div>
+              <p className="text-xs text-[var(--color-muted,#475E7A)] mt-0.5">
+                {isRtl
+                  ? 'محرك استنساخ ونقل وتغليف البرامج وبيئات التطوير لنظام ويندوز.'
+                  : 'App & Dev Stack Cloning, Packaging, Drive Moving & Restoration for Windows.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <Badge variant="neutral">
+              <Cpu className="w-3 h-3" />
+              <span>Tauri v2 + Rust</span>
+            </Badge>
+            <Badge variant="neutral">React 19</Badge>
+            <Badge variant="neutral">TanStack</Badge>
+            <Badge variant="neutral">
+              <Info className="w-3 h-3" />
+              <span>.clonebox</span>
+            </Badge>
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+};

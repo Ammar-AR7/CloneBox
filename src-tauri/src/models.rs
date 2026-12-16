@@ -1,0 +1,603 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::Emitter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppCategory {
+    App,
+    DevStack,
+    Portable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelocationSafety {
+    Relocatable,
+    RelocatableWithRemap,
+    Pinned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreMode {
+    Full,
+    Custom,
+    MemoryOnly,
+    CacheMerge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    Skip,
+    OverwriteWithBackup,
+    MergeNewer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveStrategy {
+    Junction,
+    Remap,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledApp {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub publisher: String,
+    pub install_location: String,
+    pub display_icon: String,
+    pub icon_base64: Option<String>,
+    pub uninstall_string: Option<String>,
+    pub estimated_size_bytes: u64,
+    pub install_date: Option<String>,
+    pub category: AppCategory,
+    pub registry_key: Option<String>,
+    pub linked_app_ids: Vec<String>,
+    pub recipe_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeavyDirInfo {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub safety: RelocationSafety,
+    pub env_var_name: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvVarEntry {
+    pub scope: String,
+    pub name: String,
+    pub value: String,
+    pub is_path_list: bool,
+    pub matched_tokens: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevStack {
+    pub id: String,
+    pub recipe_id: String,
+    pub name: String,
+    pub description: String,
+    pub detected: bool,
+    pub version: Option<String>,
+    pub root_path: Option<String>,
+    pub heavy_dirs: Vec<HeavyDirInfo>,
+    pub env_vars: Vec<EnvVarEntry>,
+    pub linked_stack_ids: Vec<String>,
+    pub icon_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySubItem {
+    pub subkey: String,
+    pub label: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub selected_by_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryEntry {
+    pub hive: String,
+    pub key_path: String,
+    pub value_count: u32,
+    pub tokenized_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutEntry {
+    pub name: String,
+    pub location: String,
+    pub lnk_path: String,
+    pub target_path: String,
+    pub arguments: Option<String>,
+    pub icon_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppFootprint {
+    pub app_id: String,
+    pub app_name: String,
+    pub version: Option<String>,
+    pub icon_base64: Option<String>,
+    pub install_location: Option<String>,
+    pub runtime_size_bytes: u64,
+    pub memory_items: Vec<MemorySubItem>,
+    pub cache_paths: Vec<HeavyDirInfo>,
+    pub registry_keys: Vec<RegistryEntry>,
+    pub shortcuts: Vec<ShortcutEntry>,
+    pub env_vars: Vec<EnvVarEntry>,
+    pub linked_app_ids: Vec<String>,
+    pub total_size_bytes: u64,
+    pub relocation_items: Vec<HeavyDirInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackConfig {
+    pub package_name: String,
+    pub output_path: String,
+    pub app_ids: Vec<String>,
+    pub extra_paths: Vec<String>,
+    pub extra_registry_keys: Vec<String>,
+    pub extra_env_vars: Vec<String>,
+    pub include_runtime: bool,
+    pub selected_memory_subkeys: HashMap<String, Vec<String>>,
+    pub include_cache: bool,
+    pub include_linked_components: bool,
+    pub compression_level: i32,
+    pub password: Option<String>,
+    pub export_sfx_exe: bool,
+    pub exclusion_globs: Vec<String>,
+    pub include_runtime_snapshot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackResult {
+    pub package_path: String,
+    pub sfx_path: Option<String>,
+    pub total_uncompressed_bytes: u64,
+    pub total_compressed_bytes: u64,
+    pub compression_ratio: f64,
+    pub block_count: usize,
+    pub duration_ms: u64,
+    pub encrypted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageBlockInfo {
+    pub key: String,
+    pub app_id: String,
+    pub layer: String,
+    pub subkey: Option<String>,
+    pub offset: u64,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub blake3: String,
+    pub encrypted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageAppSummary {
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub icon_base64: Option<String>,
+    pub recipe_id: Option<String>,
+    pub linked_app_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeSnapshot {
+    pub winget_json: Option<String>,
+    pub npm_globals: Option<Vec<String>>,
+    pub pip_freeze: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageManifest {
+    pub format_version: u32,
+    pub package_name: String,
+    pub created_at: String,
+    pub machine_name: String,
+    pub os_arch: String,
+    pub app_ids: Vec<String>,
+    pub apps: Vec<PackageAppSummary>,
+    pub heavy_dirs: Vec<HeavyDirInfo>,
+    pub env_vars: Vec<EnvVarEntry>,
+    pub dependency_order: Vec<String>,
+    pub runtime_snapshot: Option<RuntimeSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageInspection {
+    pub path: String,
+    pub file_size_bytes: u64,
+    pub encrypted: bool,
+    pub requires_password: bool,
+    pub manifest: Option<PackageManifest>,
+    pub blocks: Vec<PackageBlockInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockingProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub exe_path: String,
+    pub locked_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictItem {
+    pub path_or_key: String,
+    pub kind: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveCheck {
+    pub drive: String,
+    pub required_bytes: u64,
+    pub free_bytes: u64,
+    pub sufficient: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeCheck {
+    pub name: String,
+    pub installed: bool,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightReport {
+    pub os_arch: String,
+    pub target_arch: String,
+    pub arch_compatible: bool,
+    pub requires_admin: bool,
+    pub is_admin: bool,
+    pub drive_checks: Vec<DriveCheck>,
+    pub runtimes: Vec<RuntimeCheck>,
+    pub locking_processes: Vec<LockingProcessInfo>,
+    pub conflicts: Vec<ConflictItem>,
+    pub warnings: Vec<String>,
+    pub can_proceed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreConfig {
+    pub package_path: String,
+    pub password: Option<String>,
+    pub mode: RestoreMode,
+    pub selected_app_ids: Vec<String>,
+    pub include_runtime: bool,
+    pub selected_memory_subkeys: HashMap<String, Vec<String>>,
+    pub include_cache: bool,
+    pub heavy_dir_overrides: HashMap<String, String>,
+    pub install_root_overrides: HashMap<String, String>,
+    pub conflict_policy: ConflictPolicy,
+    pub update_env: bool,
+    pub rebuild_shortcuts: bool,
+    pub run_health_checks: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthCheckItem {
+    pub label: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthCheckResult {
+    pub label: String,
+    pub command: String,
+    pub passed: bool,
+    pub output: String,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    pub success: bool,
+    pub restored_files_count: u64,
+    pub restored_registry_count: u64,
+    pub updated_env_count: u64,
+    pub rolled_back: bool,
+    pub rollback_message: Option<String>,
+    pub error: Option<String>,
+    pub duration_ms: u64,
+    pub health_checks: Vec<HealthCheckResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyBlockResult {
+    pub key: String,
+    pub expected_blake3: String,
+    pub actual_blake3: Option<String>,
+    pub passed: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyPackageResult {
+    pub package_path: String,
+    pub valid: bool,
+    pub checked_blocks: usize,
+    pub failed_blocks: Vec<VerifyBlockResult>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveLocalConfig {
+    pub app_id: Option<String>,
+    pub source_path: String,
+    pub target_path: String,
+    pub strategy: MoveStrategy,
+    pub registry_keys: Vec<String>,
+    pub env_var_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveLocalResult {
+    pub success: bool,
+    pub source_path: String,
+    pub target_path: String,
+    pub strategy: MoveStrategy,
+    pub moved_bytes: u64,
+    pub files_moved: u64,
+    pub rolled_back: bool,
+    pub error: Option<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeConfig {
+    pub app_id: String,
+    pub install_location: Option<String>,
+    pub memory_paths: Vec<String>,
+    pub cache_paths: Vec<String>,
+    pub registry_keys: Vec<String>,
+    pub env_var_names: Vec<String>,
+    pub create_backup_snapshot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeResult {
+    pub success: bool,
+    pub removed_paths: Vec<String>,
+    pub removed_registry_keys: Vec<String>,
+    pub freed_bytes: u64,
+    pub backup_path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultPackageSummary {
+    pub path: String,
+    pub file_name: String,
+    pub package_name: String,
+    pub file_size_bytes: u64,
+    pub created_at: String,
+    pub encrypted: bool,
+    pub app_count: usize,
+    pub app_names: Vec<String>,
+    pub total_layer_count: usize,
+    pub has_sfx_sibling: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityLogEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub action: String,
+    pub title: String,
+    pub status: String,
+    pub details: String,
+    pub bytes_processed: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveInfo {
+    pub letter: String,
+    pub label: String,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub vault_dir: String,
+    pub extra_vault_dirs: Vec<String>,
+    pub default_compression_level: i32,
+    pub close_to_tray: bool,
+    pub enable_notifications: bool,
+    pub custom_exclusion_globs: Vec<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let vault_dir = std::env::var("USERPROFILE")
+            .map(|p| {
+                std::path::PathBuf::from(p)
+                    .join("Documents")
+                    .join("CloneBox Vault")
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .unwrap_or_else(|_| "C:\\CloneBox Vault".to_string());
+        Self {
+            vault_dir,
+            extra_vault_dirs: Vec::new(),
+            default_compression_level: 6,
+            close_to_tray: false,
+            enable_notifications: true,
+            custom_exclusion_globs: vec![
+                "*.tmp".to_string(),
+                "*.log".to_string(),
+                "CrashDumps/**".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobProgressEvent {
+    pub job_id: String,
+    pub job_type: String,
+    pub stage: String,
+    pub current_block: Option<String>,
+    pub current_item: Option<String>,
+    pub percent: f64,
+    pub processed_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_mbps: f64,
+    pub compression_ratio: Option<f64>,
+    pub eta_seconds: Option<u64>,
+    pub done: bool,
+    pub cancelled: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UacStatus {
+    pub is_admin: bool,
+    pub can_elevate: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileAssociationStatus {
+    pub enabled: bool,
+    pub registered_command: Option<String>,
+}
+
+/// Shared cancellation registry for long-running pack/restore/move/verify jobs.
+#[derive(Clone, Default)]
+pub struct JobRegistry {
+    jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl JobRegistry {
+    pub fn new() -> Self {
+        Self {
+            jobs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn register(&self, job_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut guard = match self.jobs.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.insert(job_id.to_string(), flag.clone());
+        flag
+    }
+
+    pub fn cancel(&self, job_id: &str) -> bool {
+        let guard = match self.jobs.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(flag) = guard.get(job_id) {
+            flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_cancelled(&self, job_id: &str) -> bool {
+        let guard = match self.jobs.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard
+            .get(job_id)
+            .map(|f| f.load(Ordering::SeqCst))
+            .unwrap_or(false)
+    }
+
+    pub fn finish(&self, job_id: &str) {
+        let mut guard = match self.jobs.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.remove(job_id);
+    }
+
+    pub fn active_count(&self) -> usize {
+        let guard = match self.jobs.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.len()
+    }
+
+    pub fn has_active_jobs(&self) -> bool {
+        self.active_count() > 0
+    }
+}
+
+/// Emits a `clonebox://progress` event to the frontend and synchronizes Windows Taskbar progress.
+pub fn emit_job_progress(app: &tauri::AppHandle, event: JobProgressEvent) {
+    let pct = event.percent.clamp(0.0, 100.0);
+    if event.done {
+        if event.error.is_some() {
+            crate::desktop::update_taskbar_progress_for_app(app, Some(pct), true);
+        } else {
+            crate::desktop::update_taskbar_progress_for_app(app, None, false);
+        }
+    } else {
+        crate::desktop::update_taskbar_progress_for_app(app, Some(pct), false);
+    }
+    let _ = app.emit("clonebox://progress", event);
+}

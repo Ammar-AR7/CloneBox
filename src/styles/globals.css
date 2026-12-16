@@ -1,0 +1,159 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --background: #F3F7FC;
+  --foreground: #0E284D;
+  --surface-card: #FFFFFF;
+  --surface-border: #DDE7F3;
+  --muted-text: #475E7A;
+  --primary-color: #00A0FF;
+  --primary-hover: #0086D9;
+  --primary-active: #006EB8;
+  --primary-soft: rgba(0, 160, 255, 0.12);
+  --color-primary: #00A0FF;
+  --color-primary-hover: #0086D9;
+  --color-primary-foreground: #FFFFFF;
+  --color-canvas-bg: #F3F7FC;
+  --color-card-bg: #FFFFFF;
+  --color-card-border: #DDE7F3;
+  --color-title: #0E284D;
+  --color-muted: #475E7A;
+}
+
+.dark {
+  --background: #07111F;
+  --foreground: #F0F7FF;
+  --surface-card: #0E1C30;
+  --surface-border: #1C3252;
+  --muted-text: #7FB5E6;
+  --primary-color: #00A0FF;
+  --primary-hover: #0086D9;
+  --primary-active: #006EB8;
+  --primary-soft: rgba(0, 160, 255, 0.18);
+  --color-primary: #00A0FF;
+  --color-primary-hover: #0086D9;
+  --color-primary-foreground: #FFFFFF;
+  --color-canvas-bg: #07111F;
+  --color-card-bg: #0E1C30;
+  --color-card-border: #1C3252;
+  --color-title: #F0F7FF;
+  --color-muted: #7FB5E6;
+}
+
+/* Primary Color Palettes */
+html[data-accent="clonebox"] {
+  --primary-color: #00A0FF;
+  --primary-hover: #0086D9;
+  --primary-active: #006EB8;
+  --primary-soft: rgba(0, 160, 255, 0.14);
+}
+html[data-accent="indigo"] {
+  --primary-color: #6366f1;
+  --primary-hover: #4f46e5;
+  --primary-active: #4338ca;
+  --primary-soft: rgba(99, 102, 241, 0.15);
+}
+html[data-accent="emerald"] {
+  --primary-color: #10b981;
+  --primary-hover: #059669;
+  --primary-active: #047857;
+  --primary-soft: rgba(16, 185, 129, 0.15);
+}
+html[data-accent="violet"] {
+  --primary-color: #8b5cf6;
+  --primary-hover: #7c3aed;
+  --primary-active: #6d28d9;
+  --primary-soft: rgba(139, 92, 246, 0.15);
+}
+html[data-accent="rose"] {
+  --primary-color: #f43f5e;
+  --primary-hover: #e11d48;
+  --primary-active: #be123c;
+  --primary-soft: rgba(244, 63, 94, 0.15);
+}
+html[data-accent="sky"] {
+  --primary-color: #0ea5e9;
+  --primary-hover: #0284c7;
+  --primary-active: #0369a1;
+  --primary-soft: rgba(14, 165, 233, 0.15);
+}
+html[data-accent="amber"] {
+  --primary-color: #f59e0b;
+  --primary-hover: #d97706;
+  --primary-active: #b45309;
+  --primary-soft: rgba(245, 158, 11, 0.15);
+}
+
+/* Bi-directional Font Scaling */
+html[data-font-size="13"] {
+  font-size: 13px;
+}
+html[data-font-size="14"] {
+  font-size: 14px;
+}
+html[data-font-size="15"] {
+  font-size: 15px;
+}
+html[data-font-size="16"] {
+  font-size: 16px;
+}
+html[data-font-size="17"] {
+  font-size: 17px;
+}
+html[data-font-size="18"] {
+  font-size: 18px;
+}
+
+html {
+  background-color: var(--background);
+  color: var(--foreground);
+  scroll-behavior: smooth;
+}
+
+body {
+  background-color: var(--background);
+  color: var(--foreground);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  font-family: inherit;
+}
+
+/* Allow text selection in inputs and code/path previews */
+input,
+textarea,
+[contenteditable="true"],
+.selectable-text {
+  user-select: text !important;
+  -webkit-user-select: text !important;
+}
+
+/* Prevent native browser link & image drag ghosts in Tauri Desktop */
+a,
+img {
+  -webkit-user-drag: none;
+  user-drag: none;
+}
+
+[draggable="true"] {
+  -webkit-user-drag: element;
+  user-drag: element;
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.4);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.7);
+}

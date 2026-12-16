@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl" class="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="icon" type="image/png" href="/icon.png" />
+    <!-- Pre-Paint Theme & Locale Guard (defaults to Light #F3F7FC + Arabic RTL) -->
+    <script>
+      (function () {
+        try {
+          var root = document.documentElement;
+          var raw = localStorage.getItem('clonebox-ui-preferences');
+          var parsed = raw ? JSON.parse(raw) : null;
+          var st = parsed && (parsed.state || parsed);
+          var theme = st && typeof st.theme === 'string' ? st.theme : 'light';
+          var customBg =
+            st && st.customColors && typeof st.customColors.canvasBg === 'string'
+              ? st.customColors.canvasBg.trim()
+              : '';
+
+          var parseHexLum = function (hex) {
+            var clean = hex.replace('#', '');
+            if (clean.length === 3) {
+              clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
+            }
+            if (clean.length < 6) return null;
+            var r = parseInt(clean.slice(0, 2), 16);
+            var g = parseInt(clean.slice(2, 4), 16);
+            var b = parseInt(clean.slice(4, 6), 16);
+            if (isNaN(r) || isNaN(g) || isNaN(b)) return null;
+            return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          };
+
+          var isDark = false;
+          if (theme === 'dark') {
+            isDark = true;
+          } else if (theme === 'light') {
+            isDark = false;
+          } else if (theme === 'custom' && customBg) {
+            var lum = parseHexLum(customBg);
+            isDark = lum === null ? false : lum < 0.5;
+          }
+
+          var resolvedBg = customBg || (isDark ? '#07111F' : '#F3F7FC');
+          root.classList.remove(isDark ? 'light' : 'dark');
+          root.classList.add(isDark ? 'dark' : 'light');
+          root.style.backgroundColor = resolvedBg;
+          root.style.colorScheme = isDark ? 'dark' : 'light';
+          root.style.setProperty('--background', resolvedBg);
+
+          if (st && st.language === 'en') {
+            root.setAttribute('lang', 'en');
+            root.setAttribute('dir', 'ltr');
+          } else {
+            root.setAttribute('lang', 'ar');
+            root.setAttribute('dir', 'rtl');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <!-- Non-render-blocking Google Fonts (works gracefully offline with system fallback) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Almarai:wght@400;700;800&family=Cairo:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Roboto:wght@400;500;700&family=Tajawal:wght@400;500;700;800&display=swap"
+      media="print"
+      onload="this.media='all'"
+    />
+    <title>CloneBox — استنساخ وتغليف واستعادة البرامج وبيئات التطوير</title>
+  </head>
+  <body class="min-h-screen bg-background text-foreground antialiased selection:bg-[#00A0FF] selection:text-white overflow-x-hidden transition-colors duration-150">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
