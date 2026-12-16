@@ -5,7 +5,7 @@
 </div>
 
 > **توثيق مزدوج المستوى (Dual-Layer Documentation):**  
-> يشرح هذا الدليل **كل ميزة في CloneBox بلغة عربية/إنجليزية مبسطة** تناسب أي مستخدم، متبوعةً بـ **المواصفات التقنية الكاملة** (البنية المعمارية، أوامر IPC الـ 34، صيغة الملفات الثنائية `.clonebox`، ومقدّر الضغط المعايَر بالمعالج) للمبرمجين ووكلاء الذكاء الاصطناعي.
+> يشرح هذا الدليل **كل ميزة في CloneBox بلغة عربية/إنجليزية مبسطة** تناسب أي مستخدم، متبوعةً بـ **المواصفات التقنية الكاملة** (البنية المعمارية، أوامر IPC الـ 36، صيغة الملفات الثنائية `.clonebox`، ومقدّر الضغط المعايَر بالمعالج) للمبرمجين ووكلاء الذكاء الاصطناعي.
 
 - [🖼️ شعار النظام ومخطط المميزات (Features Showcase)](docs/images/clonebox-features-showcase.jpg)
 - [🖼️ الغلاف التعريفي (Hero Banner)](docs/images/clonebox-hero-banner.jpg)
@@ -21,7 +21,7 @@ e:\Projects\Desktop\CloneBox
 ├── src-tauri/                         # نواة Rust وخدمات Windows الأصلية
 │   ├── Cargo.toml                     # clonebox_lib + clonebox + clonebox-sfx-stub
 │   └── src/
-│       ├── main.rs                    # التهيئة، Single Instance (127.0.0.1:47839)، System Tray، 34 أمر IPC
+│       ├── main.rs                    # التهيئة، Single Instance (127.0.0.1:47839 + انتظار UAC Resume)، System Tray، 36 أمر IPC
 │       ├── models.rs                  # النماذج المشتركة (InstalledApp, DevStack, CustomDevStack, PackConfig...)
 │       ├── desktop.rs                 # Win32: ITaskbarList3, UAC, File Association, WinRT Toast, Single-Instance
 │       ├── process_guard.rs           # Toolhelp32 + Windows Restart Manager + إغلاق العمليات المقفولة
@@ -160,7 +160,7 @@ e:\Projects\Desktop\CloneBox
 - **الفهرس العشوائي (`index.json`):** يحفظ إزاحة البايت (`offset`) والطول المضغوط والأصلي والـ `SHA-256` لكل طبقة (`runtime`, `memory.<subkey>`, `cache`, `registry`, `env`, `shortcuts`, `icon`, `manifest.json`)، مما يتيح فك طبقة الكاش أو الذاكرة فقط دون قراءة كامل الأرشيف.
 - **المثبّت الذاتي المرئي الموحّد (`Self-Extracting .exe` — `CBXSFX01`):** يجمع بين `clonebox-sfx-stub.exe` (بوضع GUI دون نافذة كونسول سوداء مع تمرير `--target`/`--verify-only` للسطر البرمجي) وبيانات `CLONEBX1` عبر `open_package_reader` و`PayloadSliceReader`؛ يطلق عند النقر المزدوج نافذة **`CloneBox Setup`** المستقلة (`WebView2` + `get_sfx_bootstrap_info` لعرض معالج الاستعادة الكامل بتخصيص الطبقات وإعادة توجيه التثبيت والذاكرة والكاش والربط التلقائي دون فتح تطبيق CloneBox الرئيسي، أو معالج Win32 احتياطي عند غياب WebView2)، كما تتعرف عليه `vault.rs` (`is_standalone_sfx: true`) حتى دون وجود `.clonebox` مرافق.
 
-### د. مرجع أوامر Tauri IPC والأحداث (34 Command + 3 Events)
+### د. مرجع أوامر Tauri IPC والأحداث (36 Command + 3 Events)
 
 المسجّلة في `src-tauri/src/main.rs` والمغلّفة في `src/core/ipc/cloneboxApi.ts`:
 
@@ -168,7 +168,7 @@ e:\Projects\Desktop\CloneBox
 - **الأرشفة والاستعادة والتحقق ومقدّر الضغط (9):** `pack_bundle`, `estimate_compression_profile` (يحسب `CompressionEstimateReport` و`CompressionTierEstimate` عبر اختبار معالج محلي مخزّن مؤقتاً بـ `OnceLock`), `inspect_package`, `verify_package_integrity`, `export_sfx_exe`, `preflight_restore`, `restore_bundle`, `health_check_stack`, `cancel_job`.
 - **النقل والحذف وحارس العمليات (4):** `move_local_app`, `purge_app`, `check_locking_processes`, `terminate_processes`.
 - **الخزنة والسجلات والإعدادات (6):** `list_vault_packages`, `delete_vault_package`, `get_activity_logs`, `export_activity_logs`, `get_app_settings`, `save_app_settings`.
-- **تكامل Windows وإدارة النافذة (10):** `get_system_drives`, `get_uac_status`, `restart_as_admin`, `get_file_association_status`, `set_file_association`, `send_desktop_notification`, `open_in_explorer`, `get_pending_open_package`, `show_main_window`, `hide_to_tray`.
+- **تكامل Windows وإدارة النافذة وSFX (12):** `get_system_drives`, `get_uac_status`, `restart_as_admin`, `get_uac_resume_state`, `get_file_association_status`, `set_file_association`, `send_desktop_notification`, `open_in_explorer`, `get_pending_open_package`, `get_sfx_bootstrap_info`, `show_main_window`, `hide_to_tray`.
 - **أحداث البث المباشر (Events):**
   - `clonebox://progress` (`JobProgressEvent`) — بث حي لنسبة التقدم والسرعة والوقت المتبقي وشريط مهام Windows.
   - `clonebox://open-package` (`string`) — عند فتح حزمة `.clonebox` عبر النقر المزدوج أو سطر الأوامر وإيقاظ النسخة المفتوحة عبر `127.0.0.1:47839`.
@@ -189,11 +189,12 @@ npm run test
 # 3. بناء الواجهة (Vite)
 npm run build
 
-# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (49 unit + 7 E2E = 56)
+# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (55 unit + 7 E2E = 62)
 cd src-tauri
 cargo test --offline
 
-# 5. بناء مشغل SFX ثم بناء الحزمة النهائية والمثبتات (NSIS Setup + MSI) دون إنترنت
+# 5. تنظيف أصول الكود وتجهيز مشغل SFX منفرداً ثم بناء الحزمة النهائية والمثبتات (NSIS Setup + MSI) دون إنترنت
+cargo clean --release -p clonebox
 cargo build --offline --release --bin clonebox-sfx-stub
 cd ..
 npx tauri build -- --offline
@@ -204,5 +205,5 @@ npx tauri build -- --offline
 
 ### حل المشكلات الشائعة
 - **قفل الملفات أثناء النقل أو الاستعادة:** استخدم زر فحص العمليات المقفولة داخل معالج التغليف أو ناقل الأقراص لإغلاق العملية المستهلكة للمجلد عبر `Process Guard`.
-- **الكتابة داخل `Program Files` أو `HKLM`:** إذا أظهر فحص `Preflight` طلب صلاحية المسؤول، اضغط زر **"إعادة التشغيل كمسؤول (UAC)"** لإعادة تشغيل CloneBox بامتيازات مرتفعة تلقائياً.
+- **الكتابة داخل `Program Files` أو `HKLM`:** إذا أظهر فحص `Preflight` طلب صلاحية المسؤول، اضغط زر **"إعادة التشغيل بصلاحيات المسؤول"** لإعادة تشغيل CloneBox أو CloneBox Setup بامتيازات مرتفعة واستئناف المعالج تلقائياً في الخطوة 3 بنفس المسارات والاختيارات.
 - **إعادة عرض الشرح أو الجولة الإرشادية:** اضغط **"الدليل والجولة"** في الشريط العلوي أو انتقل إلى **الإعدادات ← الجولة الإرشادية والدليل المبسط**.
