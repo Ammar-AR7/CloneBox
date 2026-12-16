@@ -1384,15 +1384,23 @@ pub fn find_matching_registry_keys(
             .next()
             .unwrap_or(clean_name)
             .trim();
+        let no_spaces: String = short_name.chars().filter(|c| !c.is_whitespace()).collect();
         let clean_pub = publisher.trim();
+        let short_pub = clean_pub
+            .split(&[',', '('][..])
+            .next()
+            .unwrap_or(clean_pub)
+            .trim();
 
-        for name_variant in [clean_name, short_name] {
-            if name_variant.is_empty() {
+        for name_variant in [clean_name, short_name, no_spaces.as_str()] {
+            if name_variant.len() < 2 {
                 continue;
             }
-            if !clean_pub.is_empty() {
-                candidates.push(("HKCU", format!("Software\\{}\\{}", clean_pub, name_variant)));
-                candidates.push(("HKLM", format!("SOFTWARE\\{}\\{}", clean_pub, name_variant)));
+            for pub_variant in [clean_pub, short_pub] {
+                if !pub_variant.is_empty() {
+                    candidates.push(("HKCU", format!("Software\\{}\\{}", pub_variant, name_variant)));
+                    candidates.push(("HKLM", format!("SOFTWARE\\{}\\{}", pub_variant, name_variant)));
+                }
             }
             candidates.push(("HKCU", format!("Software\\{}", name_variant)));
             candidates.push(("HKLM", format!("SOFTWARE\\{}", name_variant)));

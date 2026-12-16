@@ -323,8 +323,8 @@ export const InAppGuideModal: React.FC = () => {
               </div>
               <p className="text-[11px] leading-relaxed text-[var(--color-muted,#475E7A)]">
                 {isRtl
-                  ? 'افتح المستكشف ← تبويب بيئات التطوير ← اضغط "تغليف البيئة" على Flutter. سيكتشف تلقائياً Pub Cache وGradle وAndroid SDK وAndroid Studio المرتبطة به، وفي معالج الاستعادة اختر وضع "نكست نكست" لتوجيه المجلدات الكبيرة لقرص D: مع تحديث كل المسارات تلقائياً.'
-                  : 'Go to Explorer → Dev Stacks → Pack Stack on Flutter. CloneBox links Pub Cache, ~/.gradle, Android SDK, and Android Studio together and lets you relocate heavy folders to D: during Next-Next Restore.'}
+                  ? 'افتح المستكشف ← تبويب بيئات التطوير ← اضغط "تغليف البيئة" على Flutter. سيكتشف تلقائياً Pub Cache وGradle وAndroid SDK وAndroid Studio المرتبطة به، وفي معالج الاستعادة اختر التثبيت الكامل أو المخصص لتوجيه المجلدات الكبيرة لقرص D: مع تحديث كل المسارات تلقائياً.'
+                  : 'Go to Explorer → Dev Stacks → Pack Stack on Flutter. CloneBox links Pub Cache, ~/.gradle, Android SDK, and Android Studio together and lets you relocate heavy folders to D: during Restore.'}
               </p>
             </Card>
 

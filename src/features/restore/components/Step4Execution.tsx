@@ -23,8 +23,8 @@ import type {
   PackageManifest,
   RestoreResult,
 } from '@/types/clonebox';
-import { BidiRatio, BidiSpeed, BidiValue, formatEtaSeconds } from '@/shared/utils/format';
-import { formatDuration, restoreTexts } from '../restoreI18n';
+import { BidiDuration, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
+import { restoreTexts } from '../restoreI18n';
 
 interface Step4ExecutionProps {
   language: SupportedLanguage;
@@ -199,9 +199,7 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
                   {txt.etaLabel}
                 </span>
                 <span className="font-bold tabular-nums">
-                  <BidiValue>
-                    {formatEtaSeconds(activeJob.etaSeconds, language)}
-                  </BidiValue>
+                  <BidiDuration seconds={activeJob.etaSeconds} lang={language} />
                 </span>
               </div>
             </div>
@@ -334,7 +332,7 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
                   <Clock className="w-4 h-4 text-amber-500 shrink-0" />
                   <div className="min-w-0">
                     <p className="text-sm font-black tabular-nums">
-                      <BidiValue>{formatDuration(result.durationMs, language)}</BidiValue>
+                      <BidiDuration ms={result.durationMs} decimalUnderMinute lang={language} />
                     </p>
                     <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
                       {txt.duration}

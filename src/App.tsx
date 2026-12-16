@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { RouterProvider } from '@tanstack/react-router';
-import { Globe, Moon, PackageCheck, Sun } from 'lucide-react';
+import { Globe, Moon, Sun } from 'lucide-react';
 import { getAppQueryClient } from '@/core/query/queryClient';
 import { router } from '@/core/router/router';
 import {
@@ -215,12 +215,20 @@ const SfxInstallerFrame: React.FC<{ bootstrap: SfxBootstrapInfo }> = ({ bootstra
   const dark = isDarkTheme(theme);
 
   return (
-    <div className="min-h-screen bg-[var(--background,#F3F7FC)] text-[var(--foreground,#0E284D)] flex flex-col">
-      <header className="sticky top-0 z-30 border-b border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)]/95 backdrop-blur-md px-4 sm:px-6 py-3">
+    <div
+      dir={language === 'ar' ? 'rtl' : 'ltr'}
+      className="h-screen w-full max-w-full overflow-hidden bg-[var(--background,#F3F7FC)] text-[var(--foreground,#0E284D)] flex flex-col"
+    >
+      <header className="z-30 shrink-0 border-b border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)]/95 backdrop-blur-md px-4 sm:px-6 py-3">
         <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#00A0FF] to-[#0077CC] text-white flex items-center justify-center shadow-sm shrink-0">
-              <PackageCheck className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl flex items-center justify-center p-0.5 bg-[#00A0FF]/10 border border-[#00A0FF]/25 shrink-0">
+              <img
+                src="/logo.png"
+                alt="CloneBox"
+                draggable={false}
+                className="w-full h-full object-contain"
+              />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
@@ -260,9 +268,14 @@ const SfxInstallerFrame: React.FC<{ bootstrap: SfxBootstrapInfo }> = ({ bootstra
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-5xl mx-auto p-4 sm:p-6">
-        <RestoreWizardView standaloneSfxBootstrap={bootstrap} />
-      </main>
+      <div
+        id="clonebox-sfx-scroll"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
+      >
+        <main className="w-full max-w-5xl mx-auto p-4 sm:p-6 pb-10">
+          <RestoreWizardView standaloneSfxBootstrap={bootstrap} />
+        </main>
+      </div>
     </div>
   );
 };

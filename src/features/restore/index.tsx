@@ -691,6 +691,19 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
     return true;
   }, [inspection?.manifest, mode, selectedAppIds.length]);
 
+  useEffect(() => {
+    for (const id of ['clonebox-sfx-scroll', 'clonebox-main-scroll']) {
+      const el = document.getElementById(id);
+      if (el) {
+        if (typeof el.scrollTo === 'function') {
+          el.scrollTo({ top: 0, behavior: 'smooth' });
+        } else {
+          el.scrollTop = 0;
+        }
+      }
+    }
+  }, [currentStep]);
+
   const handleNextStep = () => {
     if (currentStep === 1) {
       if (!canProceedFromStep1) return;
@@ -1102,7 +1115,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
 
           {/* Wizard Footer Navigation */}
           {currentStep < 4 && (
-            <Card className="p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <Card className="sticky bottom-2 z-20 p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-lg backdrop-blur-md bg-[var(--surface-card,#FFFFFF)]/95">
               <div>
                 {currentStep > 1 && (
                   <Button variant="outline" onClick={handlePrevStep}>

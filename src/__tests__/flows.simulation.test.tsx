@@ -868,7 +868,7 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
 
     // Step 2: Heavy directory override + Live ENV Preview
     await waitForCondition(() => {
-      expect(restore.container.textContent).toContain('Next-Next Wizard for Heavy Directories');
+      expect(restore.container.textContent).toContain('Heavy Directory & Path Relocation Wizard');
       expect(restore.container.textContent).toContain('Live ENV Preview');
     });
 
@@ -1528,7 +1528,7 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     });
     clickEl(findButtonByText(restoreExisting.container, 'Next'));
     await waitForCondition(() => {
-      expect(restoreExisting.container.textContent).toContain('Next-Next Wizard for Heavy Directories');
+      expect(restoreExisting.container.textContent).toContain('Heavy Directory & Path Relocation Wizard');
     });
     clickEl(findButtonByText(restoreExisting.container, 'Next'));
     await waitForCondition(() => {

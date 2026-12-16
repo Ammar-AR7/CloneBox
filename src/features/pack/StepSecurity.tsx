@@ -23,12 +23,11 @@ import { Badge, Button, Card, Input, PlainTechHint, Switch } from '@/shared/ui';
 import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
-import { BidiBytes, BidiSpeed, BidiValue } from '@/shared/utils/format';
+import { BidiBytes, BidiDuration, BidiSpeed, BidiValue } from '@/shared/utils/format';
 import type { LockingProcessInfo, PackOutputMode } from '@/types/clonebox';
 import {
   buildFallbackCompressionEstimate,
   evaluatePasswordStrength,
-  formatDurationSeconds,
   getCompressionProfile,
   getPackCopy,
   sanitizePackageName,
@@ -338,10 +337,9 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
               <span>{language === 'ar' ? 'سريع (3)' : 'Fast (3)'}</span>
               {fastPreset && (
                 <span className="text-[10px] font-normal opacity-90 tabular-nums inline-flex items-center gap-1">
-                  <span>~</span>
-                  <BidiBytes bytes={fastPreset.estimatedOutputBytes} lang={language} />
+                  <BidiBytes bytes={fastPreset.estimatedOutputBytes} prefix="~" lang={language} />
                   <span>•</span>
-                  <BidiValue>~{formatDurationSeconds(fastPreset.estimatedSeconds, language)}</BidiValue>
+                  <BidiDuration seconds={fastPreset.estimatedSeconds} prefix="~" lang={language} />
                 </span>
               )}
             </Button>
@@ -354,10 +352,9 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
               <span>{language === 'ar' ? 'متوازن (9)' : 'Balanced (9)'}</span>
               {balancedPreset && (
                 <span className="text-[10px] font-normal opacity-90 tabular-nums inline-flex items-center gap-1">
-                  <span>~</span>
-                  <BidiBytes bytes={balancedPreset.estimatedOutputBytes} lang={language} />
+                  <BidiBytes bytes={balancedPreset.estimatedOutputBytes} prefix="~" lang={language} />
                   <span>•</span>
-                  <BidiValue>~{formatDurationSeconds(balancedPreset.estimatedSeconds, language)}</BidiValue>
+                  <BidiDuration seconds={balancedPreset.estimatedSeconds} prefix="~" lang={language} />
                 </span>
               )}
             </Button>
@@ -370,10 +367,9 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
               <span>{language === 'ar' ? 'فائق (17)' : 'Ultra (17)'}</span>
               {ultraPreset && (
                 <span className="text-[10px] font-normal opacity-90 tabular-nums inline-flex items-center gap-1">
-                  <span>~</span>
-                  <BidiBytes bytes={ultraPreset.estimatedOutputBytes} lang={language} />
+                  <BidiBytes bytes={ultraPreset.estimatedOutputBytes} prefix="~" lang={language} />
                   <span>•</span>
-                  <BidiValue>~{formatDurationSeconds(ultraPreset.estimatedSeconds, language)}</BidiValue>
+                  <BidiDuration seconds={ultraPreset.estimatedSeconds} prefix="~" lang={language} />
                 </span>
               )}
             </Button>
@@ -394,13 +390,15 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                       <span>{language === 'ar' ? 'من أصل' : 'of'}</span>
                       <BidiBytes bytes={totalBytes} lang={language} />
                       <BidiValue className="text-emerald-600 dark:text-emerald-400">
-                        (~{estimate.selected.savingsPercent}%)
+                        {`(~${estimate.selected.savingsPercent}%)`}
                       </BidiValue>
                     </span>
                   )}
                   {exportSfxExe && (
-                    <span className="text-[10px] font-semibold text-[var(--color-primary,#00A0FF)]">
-                      {language === 'ar' ? '+ ~17 م.ب واجهة SFX' : '+ ~17 MB SFX GUI'}
+                    <span className="text-[10px] font-semibold text-[var(--color-primary,#00A0FF)] inline-flex items-center gap-1">
+                      <span>+</span>
+                      <BidiBytes bytes={Math.round(6.5 * 1024 * 1024)} prefix="~" lang={language} />
+                      <span>{language === 'ar' ? 'واجهة SFX' : 'SFX GUI'}</span>
                     </span>
                   )}
                 </p>
@@ -414,9 +412,15 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                   {language === 'ar' ? 'الوقت التقريبي المتوقع' : 'Est. Duration'}
                 </p>
                 <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)] flex flex-wrap items-center gap-1.5">
-                  <BidiValue>~{formatDurationSeconds(estimate.selected.estimatedSeconds, language)}</BidiValue>
-                  <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
-                    (<BidiSpeed mbps={estimate.selected.throughputMbps} lang={language} />)
+                  <BidiDuration
+                    seconds={estimate.selected.estimatedSeconds}
+                    prefix="~"
+                    lang={language}
+                  />
+                  <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)] inline-flex items-center gap-0.5">
+                    <span>(</span>
+                    <BidiSpeed mbps={estimate.selected.throughputMbps} lang={language} />
+                    <span>)</span>
                   </span>
                 </p>
               </div>

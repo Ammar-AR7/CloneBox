@@ -101,7 +101,7 @@ export const restoreTexts = {
   ar: {
     steps: [
       { id: 1, title: 'معاينة الحزمة ووضع الاستعادة', short: 'المعاينة والوضع' },
-      { id: 2, title: 'مسارات "نكست نكست" والبيئة', short: 'المسارات الثقيلة' },
+      { id: 2, title: 'توجيه المسارات والبيئة', short: 'المسارات الثقيلة' },
       { id: 3, title: 'فحص التوافق والتعارضات', short: 'فحص الجاهزية' },
       { id: 4, title: 'التنفيذ وفحص الجاهزية', short: 'التنفيذ والفحص' },
     ],
@@ -175,7 +175,7 @@ export const restoreTexts = {
       noAppsSelectedError: 'يجب اختيار برنامج واحد على الأقل للاستعادة.',
     },
     step2: {
-      title: 'معالج "نكست نكست" للمسارات الثقيلة وإعادة التوجيه',
+      title: 'توجيه المسارات الثقيلة وإعادة الربط التلقائي',
       subtitle: 'وجّه المجلدات الثقيلة وجذور التثبيت إلى أقراص ذات مساحة أكبر مع تحديث تلقائي لمتغيرات البيئة.',
       drivesFreeTitle: 'مساحة الأقراص المتاحة',
       freeLabel: 'متاح',
@@ -314,7 +314,7 @@ export const restoreTexts = {
   en: {
     steps: [
       { id: 1, title: 'Package Preview & Restore Mode', short: 'Preview & Mode' },
-      { id: 2, title: 'Next-Next Heavy Paths & ENV', short: 'Heavy Paths' },
+      { id: 2, title: 'Heavy Path & ENV Routing', short: 'Heavy Paths' },
       { id: 3, title: 'Compatibility & Conflict Preflight', short: 'Preflight Guard' },
       { id: 4, title: 'Execution, Rollback & Health Check', short: 'Execute & Verify' },
     ],
@@ -388,7 +388,7 @@ export const restoreTexts = {
       noAppsSelectedError: 'Please select at least one app to continue.',
     },
     step2: {
-      title: 'Next-Next Wizard for Heavy Directories & Remapping',
+      title: 'Heavy Directory & Path Relocation Wizard',
       subtitle: 'Redirect heavy directories and install roots to drives with free space while auto-updating ENV.',
       drivesFreeTitle: 'Available Drive Free Space',
       freeLabel: 'free',

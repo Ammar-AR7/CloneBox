@@ -21,8 +21,8 @@ import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import type { ActivityAction, ActivityLogEntry } from '@/types/clonebox';
-import { BidiBytes, BidiValue } from '@/shared/utils/format';
-import { formatDateTime, formatDuration } from '../utils/format';
+import { BidiBytes, BidiDuration } from '@/shared/utils/format';
+import { formatDateTime } from '../utils/format';
 
 const ACTION_OPTIONS: Array<{ value: 'all' | ActivityAction; ar: string; en: string }> = [
   { value: 'all', ar: 'جميع العمليات', en: 'All Actions' },
@@ -314,7 +314,7 @@ export const ActivityLogsTab: React.FC = () => {
                       <HardDrive className="w-3 h-3" />
                       <BidiBytes bytes={entry.bytesProcessed} lang={language} />
                     </span>
-                    <BidiValue>{formatDuration(entry.durationMs, isRtl)}</BidiValue>
+                    <BidiDuration ms={entry.durationMs} decimalUnderMinute lang={language} />
                   </div>
                   <Button
                     variant="outline"
@@ -374,7 +374,7 @@ export const ActivityLogsTab: React.FC = () => {
                   {isRtl ? 'المدة' : 'Duration'}
                 </span>
                 <span className="font-bold tabular-nums mt-1 block">
-                  <BidiValue>{formatDuration(selectedEntry.durationMs, isRtl)}</BidiValue>
+                  <BidiDuration ms={selectedEntry.durationMs} decimalUnderMinute lang={language} />
                 </span>
               </div>
               <div className="rounded-xl border border-[var(--surface-border,#DDE7F3)] p-2.5">

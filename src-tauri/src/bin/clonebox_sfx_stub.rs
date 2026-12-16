@@ -458,6 +458,10 @@ fn run_tauri_installer_gui(exe_path: &Path) -> Result<(), String> {
             .build()
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
+            if let Some(app_icon) = app.default_window_icon().cloned() {
+                let _ = win.set_icon(app_icon);
+            }
+
             #[cfg(target_os = "windows")]
             if let Ok(hwnd) = win.hwnd() {
                 desktop::set_main_window_hwnd(hwnd.0 as isize);

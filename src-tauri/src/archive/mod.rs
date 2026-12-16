@@ -1295,4 +1295,105 @@ mod tests {
             .expect("synthesized ENV var must be written");
         assert_eq!(synth.value, dst_cache.to_string_lossy());
     }
+
+    #[test]
+    fn pack_and_restore_preserves_root_memory_when_cache_coexists() {
+        let tmp = TempDirGuard::new("mem_cache_coexist");
+        let app_data = tmp.0.join("LocalApp/Softdeluxe/FDM");
+        let cache_dir = app_data.join("cache");
+        let backup_dir = app_data.join("backup");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&backup_dir).unwrap();
+
+        fs::write(app_data.join("db.sqlite"), b"SQLITE_DOWNLOADS_QUEUE_DATA").unwrap();
+        fs::write(app_data.join("settings.ini"), b"AutoStart=true\n").unwrap();
+        fs::write(backup_dir.join("queue.bak"), b"BACKUP_STATE").unwrap();
+        fs::write(cache_dir.join("thumb.cache"), b"EPHEMERAL_CACHE_BYTES").unwrap();
+
+        let fp = AppFootprint {
+            app_id: "fdm".to_string(),
+            app_name: "FDM".to_string(),
+            version: Some("6.28".to_string()),
+            icon_base64: None,
+            install_location: None,
+            runtime_size_bytes: 0,
+            memory_items: vec![MemorySubItem {
+                subkey: "Data_Local".to_string(),
+                label: "FDM (Local)".to_string(),
+                path: app_data.to_string_lossy().to_string(),
+                size_bytes: 60,
+                selected_by_default: true,
+            }],
+            cache_paths: vec![HeavyDirInfo {
+                id: "cache_local_cache".to_string(),
+                label: "cache (Local)".to_string(),
+                path: cache_dir.to_string_lossy().to_string(),
+                size_bytes: 21,
+                safety: crate::models::RelocationSafety::Relocatable,
+                env_var_name: None,
+                description: None,
+            }],
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 81,
+            relocation_items: Vec::new(),
+        };
+
+        let pkg_path = tmp.0.join("fdm.clonebox");
+        let pack_cfg = PackConfig {
+            package_name: "FDMBundle".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["fdm".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: false,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: true,
+            include_linked_components: false,
+            compression_level: 6,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+        };
+        pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack fdm bundle");
+
+        // Verify cache block and memory block both exist without duplicating cache inside memory
+        let insp = inspect_package_sync(&pkg_path.to_string_lossy(), None).expect("inspect fdm bundle");
+        assert!(insp.blocks.iter().any(|b| b.layer == "memory"));
+        assert!(insp.blocks.iter().any(|b| b.layer == "cache"));
+
+        // Wipe app data (simulating full uninstaller cleanup) then restore with include_cache: false
+        fs::remove_dir_all(&app_data).unwrap();
+        let restore_no_cache = RestoreConfig {
+            package_path: pkg_path.to_string_lossy().to_string(),
+            password: None,
+            mode: RestoreMode::Custom,
+            selected_app_ids: vec!["fdm".to_string()],
+            include_runtime: false,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            heavy_dir_overrides: HashMap::new(),
+            install_root_overrides: HashMap::new(),
+            memory_dir_overrides: HashMap::new(),
+            link_relocated_paths: false,
+            conflict_policy: ConflictPolicy::OverwriteWithBackup,
+            update_env: false,
+            rebuild_shortcuts: false,
+            run_health_checks: false,
+        };
+        let res = restore_bundle_sync(&restore_no_cache, None, None).expect("restore without cache");
+        assert!(res.success, "restore failed: {:?}", res.error);
+        assert_eq!(fs::read(app_data.join("db.sqlite")).unwrap(), b"SQLITE_DOWNLOADS_QUEUE_DATA");
+        assert_eq!(fs::read(app_data.join("settings.ini")).unwrap(), b"AutoStart=true\n");
+        assert_eq!(fs::read(backup_dir.join("queue.bak")).unwrap(), b"BACKUP_STATE");
+        assert!(
+            !cache_dir.join("thumb.cache").exists(),
+            "cache file must NOT be leaked inside memory block when include_cache=false"
+        );
+    }
 }

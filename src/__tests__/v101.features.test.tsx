@@ -6,6 +6,7 @@ import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import {
   BidiBytes,
+  BidiDuration,
   BidiRatio,
   BidiSpeed,
   formatBytes,
@@ -203,19 +204,24 @@ describe('v1.0.1 Features: BiDi Formatting, EXE-Only Mode, Quick Relocator & Sta
         <BidiBytes bytes={599 * 1024 * 1024} lang="ar" />
         <BidiRatio processed={31.3 * 1024} total={1.2 * 1024 * 1024 * 1024} lang="ar" />
         <BidiSpeed mbps={10.0} lang="ar" />
+        <BidiDuration seconds={207} prefix="~" lang="ar" />
       </div>,
       false
     );
 
     const bdis = Array.from(container.querySelectorAll('bdi'));
-    expect(bdis.length).toBe(3);
+    expect(bdis.length).toBe(6);
     for (const bdi of bdis) {
       expect(bdi.getAttribute('dir')).toBe('ltr');
       expect(bdi.className).toContain('[unicode-bidi:isolate]');
     }
-    expect(bdis[0].textContent).toBe('599 م.ب');
-    expect(bdis[1].textContent).toBe('31.3 ك.ب/1.20 ج.ب');
-    expect(bdis[2].textContent).toBe('10.0 م.ب/ث');
+    expect(bdis.map((b) => b.textContent)).toEqual(['599', '31.3', '1.20', '10.0', '3', '27']);
+    const isolatedContainers = Array.from(container.querySelectorAll('span[dir="rtl"]'));
+    expect(isolatedContainers.length).toBeGreaterThanOrEqual(4);
+    expect(container.textContent).toContain('599م.ب');
+    expect(container.textContent).toContain('31.3ك.ب/1.20ج.ب');
+    expect(container.textContent).toContain('10.0م.ب/ث');
+    expect(container.textContent).toContain('~3د27ث');
   });
 
   it('supports Standalone .exe Only pack mode with auto .exe extension & Step 2 compressed preview', async () => {
@@ -306,7 +312,7 @@ describe('v1.0.1 Features: BiDi Formatting, EXE-Only Mode, Quick Relocator & Sta
     await waitForCondition(() => {
       const pathInput = container.querySelector('input[dir="ltr"]') as HTMLInputElement;
       expect(pathInput.value.toLowerCase()).toMatch(/\.exe$/);
-      expect(container.textContent).toContain('+ ~17 MB SFX GUI');
+      expect(container.textContent).toMatch(/\+\s*~6\.50?\s*MB\s*SFX GUI/i);
     });
 
     clickEl(findBtn(container, 'Start Packing Now'));
@@ -446,6 +452,11 @@ describe('v1.0.1 Features: BiDi Formatting, EXE-Only Mode, Quick Relocator & Sta
       expect(appRender.container.textContent).toContain('Standalone Installer');
       expect(appRender.container.textContent).toContain('PortableApp Setup');
       expect(appRender.container.textContent).not.toContain('Box Vault');
+      const sfxScroll = appRender.container.querySelector('#clonebox-sfx-scroll');
+      expect(sfxScroll).not.toBeNull();
+      expect(sfxScroll?.className).toContain('overflow-y-auto');
+      const logoImg = appRender.container.querySelector('img[src="/logo.png"]');
+      expect(logoImg).not.toBeNull();
     });
     appRender.unmount();
 

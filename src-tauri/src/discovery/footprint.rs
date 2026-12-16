@@ -452,6 +452,92 @@ fn classify_memory_subkey_label(folder_name: &str) -> (String, String, bool) {
     }
 }
 
+fn normalize_path_lower(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn is_excluded_by(entry_norm: &str, excluded_norm: &[String]) -> bool {
+    excluded_norm
+        .iter()
+        .any(|ex| path_starts_with_dir(entry_norm, ex))
+}
+
+/// Computes directory byte size excluding reparsed junctions/symlinks and listed child subtrees.
+fn dir_size_excluding_children(path: &Path, excluded_children: &[PathBuf]) -> u64 {
+    if excluded_children.is_empty() {
+        return dir_size_safe(path);
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if is_reparse_point(path) {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+
+    let excluded_norm: Vec<String> = excluded_children
+        .iter()
+        .map(|p| normalize_path_lower(p))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut total: u64 = 0;
+    let walker = walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.path_is_symlink() || is_reparse_point(entry.path()) {
+                return false;
+            }
+            let norm = normalize_path_lower(entry.path());
+            !is_excluded_by(&norm, &excluded_norm)
+        });
+
+    for entry in walker.flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if entry.file_type().is_file() && !entry.path_is_symlink() {
+            if let Ok(m) = entry.metadata() {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+fn has_uncovered_entries(path: &Path, excluded_children: &[PathBuf]) -> bool {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    let excluded_norm: Vec<String> = excluded_children
+        .iter()
+        .map(|p| normalize_path_lower(p))
+        .collect();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if is_reparse_point(&p) {
+            continue;
+        }
+        let norm = normalize_path_lower(&p);
+        if !is_excluded_by(&norm, &excluded_norm) {
+            return true;
+        }
+    }
+    false
+}
+
 fn candidate_folder_names(app_name: &str, publisher: &str) -> Vec<String> {
     let mut names = Vec::new();
     let clean_name = app_name.trim();
@@ -460,8 +546,9 @@ fn candidate_folder_names(app_name: &str, publisher: &str) -> Vec<String> {
         .next()
         .unwrap_or(clean_name)
         .trim();
+    let no_spaces: String = short_name.chars().filter(|c| !c.is_whitespace()).collect();
 
-    for raw in [clean_name, short_name] {
+    for raw in [clean_name, short_name, no_spaces.as_str()] {
         if raw.len() >= 3 && !names.iter().any(|x: &String| x.eq_ignore_ascii_case(raw)) {
             names.push(raw.to_string());
         }
@@ -486,11 +573,128 @@ fn candidate_folder_names(app_name: &str, publisher: &str) -> Vec<String> {
             .unwrap_or(publisher)
             .trim();
         if pub_short.len() >= 3 {
-            names.push(format!("{}\\{}", pub_short, short_name));
+            let pub_app = format!("{}\\{}", pub_short, short_name);
+            if !names.iter().any(|x| x.eq_ignore_ascii_case(&pub_app)) {
+                names.push(pub_app);
+            }
+            if no_spaces.len() >= 4 && !no_spaces.eq_ignore_ascii_case(short_name) {
+                let pub_nospace = format!("{}\\{}", pub_short, no_spaces);
+                if !names.iter().any(|x| x.eq_ignore_ascii_case(&pub_nospace)) {
+                    names.push(pub_nospace);
+                }
+            }
         }
     }
 
     names
+}
+
+fn scan_appdata_layers_in_roots(
+    base_roots: Vec<(&str, PathBuf)>,
+    app_name: &str,
+    publisher: &str,
+    memory_items: &mut Vec<MemorySubItem>,
+    cache_paths: &mut Vec<HeavyDirInfo>,
+    seen_paths: &mut HashSet<String>,
+) {
+    let candidates = candidate_folder_names(app_name, publisher);
+    let mut subkey_counts: HashMap<String, usize> = HashMap::new();
+
+    for (root_label, root_dir) in base_roots {
+        if !root_dir.is_dir() {
+            continue;
+        }
+        for cand in &candidates {
+            let candidate_path = root_dir.join(cand);
+            if !candidate_path.is_dir() || is_broad_system_root(&candidate_path) {
+                continue;
+            }
+            let norm = candidate_path
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            if !seen_paths.insert(norm) {
+                continue;
+            }
+
+            // Separate cache & explicit granular folders, while preserving ALL root files
+            // (e.g. db.sqlite, settings.ini) and remaining subdirectories (e.g. backup/).
+            let mut covered_children: Vec<PathBuf> = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&candidate_path) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if !child.is_dir() || is_reparse_point(&child) {
+                        continue;
+                    }
+                    let child_name = entry.file_name().to_string_lossy().to_string();
+                    if is_cache_folder_name(&child_name) {
+                        covered_children.push(child.clone());
+                        let sz = dir_size_safe(&child);
+                        let cache_id = format!(
+                            "cache_{}_{}",
+                            root_label.to_ascii_lowercase(),
+                            super::registry::make_app_id(&child_name)
+                        );
+                        cache_paths.push(HeavyDirInfo {
+                            id: cache_id,
+                            label: format!("{} ({})", child_name, root_label),
+                            path: child.to_string_lossy().to_string(),
+                            size_bytes: sz,
+                            safety: RelocationSafety::Relocatable,
+                            env_var_name: None,
+                            description: Some(format!("{} cache directory", root_label)),
+                        });
+                    } else {
+                        let lower_child = child_name.to_ascii_lowercase();
+                        if lower_child.contains("setting")
+                            || lower_child.contains("config")
+                            || lower_child.contains("extension")
+                            || lower_child.contains("profile")
+                            || lower_child == "user"
+                            || lower_child == "data"
+                        {
+                            covered_children.push(child.clone());
+                            let (base_sub, label, sel) = classify_memory_subkey_label(&child_name);
+                            let idx = subkey_counts.entry(base_sub.clone()).or_insert(0);
+                            *idx += 1;
+                            let subkey = if *idx == 1 {
+                                base_sub
+                            } else {
+                                format!("{}_{}", base_sub, root_label)
+                            };
+                            memory_items.push(MemorySubItem {
+                                subkey,
+                                label: format!("{} [{}]", label, root_label),
+                                path: child.to_string_lossy().to_string(),
+                                size_bytes: dir_size_safe(&child),
+                                selected_by_default: sel,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if covered_children.is_empty() || has_uncovered_entries(&candidate_path, &covered_children) {
+                let remaining_bytes =
+                    dir_size_excluding_children(&candidate_path, &covered_children);
+                let base_sub = format!("Data_{}", root_label);
+                let idx = subkey_counts.entry(base_sub.clone()).or_insert(0);
+                *idx += 1;
+                let subkey = if *idx == 1 {
+                    base_sub
+                } else {
+                    format!("Data_{}_{}", root_label, idx)
+                };
+                memory_items.push(MemorySubItem {
+                    subkey,
+                    label: format!("{} ({})", cand, root_label),
+                    path: candidate_path.to_string_lossy().to_string(),
+                    size_bytes: remaining_bytes,
+                    selected_by_default: true,
+                });
+            }
+        }
+    }
 }
 
 fn scan_appdata_layers(
@@ -516,95 +720,14 @@ fn scan_appdata_layers(
     if let Ok(pd) = std::env::var("PROGRAMDATA") {
         base_roots.push(("ProgramData", PathBuf::from(pd)));
     }
-
-    let candidates = candidate_folder_names(app_name, publisher);
-    let mut subkey_counts: HashMap<String, usize> = HashMap::new();
-
-    for (root_label, root_dir) in base_roots {
-        if !root_dir.is_dir() {
-            continue;
-        }
-        for cand in &candidates {
-            let candidate_path = root_dir.join(cand);
-            if !candidate_path.is_dir() || is_broad_system_root(&candidate_path) {
-                continue;
-            }
-            let norm = candidate_path
-                .to_string_lossy()
-                .replace('/', "\\")
-                .to_ascii_lowercase();
-            if !seen_paths.insert(norm) {
-                continue;
-            }
-
-            // Inspect immediate children to separate Settings/Extensions/Data/Profiles vs Cache
-            let mut has_recognized_children = false;
-            if let Ok(entries) = std::fs::read_dir(&candidate_path) {
-                for entry in entries.flatten() {
-                    let child = entry.path();
-                    if !child.is_dir() || is_reparse_point(&child) {
-                        continue;
-                    }
-                    let child_name = entry.file_name().to_string_lossy().to_string();
-                    if is_cache_folder_name(&child_name) {
-                        has_recognized_children = true;
-                        let sz = dir_size_safe(&child);
-                        let cache_id = format!(
-                            "cache_{}_{}",
-                            root_label.to_ascii_lowercase(),
-                            super::registry::make_app_id(&child_name)
-                        );
-                        cache_paths.push(HeavyDirInfo {
-                            id: cache_id,
-                            label: format!("{} ({})", child_name, root_label),
-                            path: child.to_string_lossy().to_string(),
-                            size_bytes: sz,
-                            safety: RelocationSafety::Relocatable,
-                            env_var_name: None,
-                            description: Some(format!("{} cache directory", root_label)),
-                        });
-                    } else {
-                        let lower_child = child_name.to_ascii_lowercase();
-                        if lower_child.contains("setting")
-                            || lower_child.contains("config")
-                            || lower_child.contains("extension")
-                            || lower_child.contains("profile")
-                            || lower_child == "user"
-                            || lower_child == "data"
-                        {
-                            has_recognized_children = true;
-                            let (base_sub, label, sel) = classify_memory_subkey_label(&child_name);
-                            let idx = subkey_counts.entry(base_sub.clone()).or_insert(0);
-                            *idx += 1;
-                            let subkey = if *idx == 1 {
-                                base_sub
-                            } else {
-                                format!("{}_{}", base_sub, root_label)
-                            };
-                            memory_items.push(MemorySubItem {
-                                subkey,
-                                label: format!("{} [{}]", label, root_label),
-                                path: child.to_string_lossy().to_string(),
-                                size_bytes: dir_size_safe(&child),
-                                selected_by_default: sel,
-                            });
-                        }
-                    }
-                }
-            }
-
-            if !has_recognized_children {
-                let base_sub = format!("Data_{}", root_label);
-                memory_items.push(MemorySubItem {
-                    subkey: base_sub,
-                    label: format!("{} ({})", cand, root_label),
-                    path: candidate_path.to_string_lossy().to_string(),
-                    size_bytes: dir_size_safe(&candidate_path),
-                    selected_by_default: true,
-                });
-            }
-        }
-    }
+    scan_appdata_layers_in_roots(
+        base_roots,
+        app_name,
+        publisher,
+        memory_items,
+        cache_paths,
+        seen_paths,
+    );
 }
 
 fn match_env_vars_for_target(
@@ -1094,6 +1217,47 @@ mod tests {
         assert_eq!(parsed.name, "Sample");
         assert_eq!(parsed.location, "Desktop");
         assert_eq!(parsed.arguments.as_deref(), Some("--minimized"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_appdata_layers_preserves_root_memory_alongside_cache() {
+        let root = make_temp_test_dir("appdata_mixed");
+        let local = root.join("Local");
+        let app_dir = local.join("Softdeluxe").join("Free Download Manager");
+        std::fs::create_dir_all(app_dir.join("cache")).unwrap();
+        std::fs::create_dir_all(app_dir.join("logs")).unwrap();
+        std::fs::create_dir_all(app_dir.join("backup")).unwrap();
+
+        std::fs::write(app_dir.join("db.sqlite"), vec![1u8; 400]).unwrap();
+        std::fs::write(app_dir.join("settings.ini"), b"[General]\nTheme=Dark\n").unwrap();
+        std::fs::write(app_dir.join("backup").join("state.dat"), vec![2u8; 150]).unwrap();
+        std::fs::write(app_dir.join("cache").join("blob.bin"), vec![9u8; 2000]).unwrap();
+        std::fs::write(app_dir.join("logs").join("fdm.log"), vec![8u8; 500]).unwrap();
+
+        let mut memory_items = Vec::new();
+        let mut cache_paths = Vec::new();
+        let mut seen = HashSet::new();
+        scan_appdata_layers_in_roots(
+            vec![("Local", local)],
+            "Free Download Manager",
+            "Softdeluxe",
+            &mut memory_items,
+            &mut cache_paths,
+            &mut seen,
+        );
+
+        assert_eq!(cache_paths.len(), 2, "expected cache and logs dirs in cache_paths");
+        assert_eq!(
+            memory_items.len(),
+            1,
+            "expected Data_Local memory item even when cache/logs children exist"
+        );
+        assert_eq!(memory_items[0].subkey, "Data_Local");
+        assert_eq!(memory_items[0].path, app_dir.to_string_lossy());
+        // Must count db.sqlite (400) + settings.ini (21) + backup/state.dat (150) WITHOUT double-counting cache/logs (2500)
+        assert_eq!(memory_items[0].size_bytes, 400 + 21 + 150);
 
         let _ = std::fs::remove_dir_all(&root);
     }

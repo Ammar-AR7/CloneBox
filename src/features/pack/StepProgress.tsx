@@ -22,11 +22,9 @@ import { Badge, Button, Card, ProgressBar } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
-import { BidiBytes, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
+import { BidiBytes, BidiDuration, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
 import type { JobProgressEvent, PackResult } from '@/types/clonebox';
 import {
-  formatDurationMs,
-  formatDurationSeconds,
   formatEta,
   getPackCopy,
 } from './utils';
@@ -198,7 +196,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
           <MetricBox
             icon={<Clock className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
             label={copy.step4.duration}
-            value={<BidiValue>{formatDurationMs(packResult.durationMs, language)}</BidiValue>}
+            value={<BidiDuration ms={packResult.durationMs} lang={language} />}
           />
         </div>
 
@@ -458,9 +456,15 @@ export const StepProgress: React.FC<StepProgressProps> = ({
           icon={<Clock className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
           label={`${copy.step4.eta} • ${language === 'ar' ? 'المنقضي' : 'Elapsed'}`}
           value={
-            <BidiValue>
-              {`${formatEta(liveProgress?.etaSeconds)} • ${formatDurationSeconds(elapsedSeconds, language)}`}
-            </BidiValue>
+            <span
+              dir={language === 'ar' ? 'rtl' : 'ltr'}
+              style={{ direction: language === 'ar' ? 'rtl' : 'ltr', unicodeBidi: 'isolate' }}
+              className="inline-flex items-center gap-1.5 [unicode-bidi:isolate] tabular-nums whitespace-nowrap"
+            >
+              <BidiValue>{formatEta(liveProgress?.etaSeconds)}</BidiValue>
+              <span aria-hidden="true">•</span>
+              <BidiDuration seconds={elapsedSeconds} lang={language} />
+            </span>
           }
         />
       </div>

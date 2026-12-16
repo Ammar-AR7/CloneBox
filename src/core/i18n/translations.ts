@@ -134,7 +134,7 @@ export const translations = {
         subtitle: 'Bundle selected apps into an indexed .clonebox package or self-extracting .exe with full layer control.',
       },
       restore: {
-        title: 'Restore & Next-Next Wizard',
+        title: 'Restore & Installation Wizard',
         subtitle: 'Inspect .clonebox bundles, remap heavy directories, and safely restore layers or merge cache.',
       },
       vault: {

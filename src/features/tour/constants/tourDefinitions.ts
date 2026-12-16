@@ -77,8 +77,8 @@ const FULL_STEPS: TourStep[] = [
     highlightPadding: 8,
     chapterTitleAr: 'الاستعادة ودمج الكاش',
     chapterTitleEn: 'Restore & Cache Merge',
-    titleAr: 'معالج الاستعادة "نكست نكست" + دمج الكاش والتراجع الآمن',
-    titleEn: 'Next-Next Restore, Smart Cache Merge & Rollback',
+    titleAr: 'معالج الاستعادة وتوجيه المسارات + دمج الكاش والتراجع الآمن',
+    titleEn: 'Guided Restore, Path Relocation & Smart Cache Merge',
     descriptionAr:
       'اسحب أي ملف .clonebox أو افتحه بالنقر المزدوج من ويندوز، اختر الوضع المناسب (كامل، مخصص، الذاكرة فقط، أو دمج الكاش فقط)، غيّر مسارات المجلدات الثقيلة، وشاهد معاينة ENV وفحص Preflight مع حماية Rollback التلقائية.',
     descriptionEn:

@@ -41,11 +41,10 @@ import type {
   MoveLocalResult,
   MoveStrategy,
 } from '@/types/clonebox';
-import { BidiBytes, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
+import { BidiBytes, BidiDuration, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
 import {
   extractDriveLetter,
   formatBytes,
-  formatDuration,
   isSubOrEqualPath,
   normalizeTargetSuggestion,
   parseMoverHandoff,
@@ -1283,7 +1282,7 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                   {isRtl ? 'المدة الزمنية' : 'Duration'}
                 </span>
                 <span className="font-bold tabular-nums">
-                  <BidiValue>{formatDuration(moveResult.durationMs, isRtl)}</BidiValue>
+                  <BidiDuration ms={moveResult.durationMs} decimalUnderMinute lang={language} />
                 </span>
               </div>
             </div>

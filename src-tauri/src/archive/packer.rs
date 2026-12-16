@@ -248,6 +248,23 @@ struct RootSource<'a> {
     dir_id: Option<String>,
     app_id: Option<String>,
     source_path: &'a Path,
+    excluded_subpaths: Vec<String>,
+}
+
+fn norm_win_path_lower(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn path_matches_or_inside(candidate_lower: &str, prefix_lower: &str) -> bool {
+    if candidate_lower == prefix_lower {
+        return true;
+    }
+    candidate_lower
+        .strip_prefix(prefix_lower)
+        .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 fn collect_roots_block_entries(
@@ -341,6 +358,7 @@ fn collect_roots_block_entries(
         });
 
         let base = root.source_path;
+        let excluded_subpaths = &root.excluded_subpaths;
         let walker = WalkDir::new(base)
             .follow_links(false)
             .into_iter()
@@ -350,6 +368,15 @@ fn collect_roots_block_entries(
                 }
                 if e.path_is_symlink() {
                     return false;
+                }
+                if !excluded_subpaths.is_empty() {
+                    let entry_norm = norm_win_path_lower(e.path());
+                    if excluded_subpaths
+                        .iter()
+                        .any(|ex| path_matches_or_inside(&entry_norm, ex))
+                    {
+                        return false;
+                    }
                 }
                 let Ok(rel) = e.path().strip_prefix(base) else {
                     return false;
@@ -609,6 +636,7 @@ pub fn pack_bundle_with_job(
                         dir_id: None,
                         app_id: Some(fp.app_id.clone()),
                         source_path: install_path,
+                        excluded_subpaths: Vec::new(),
                     };
                     if let Some(payload) = collect_roots_block_entries(
                         &[root],
@@ -630,9 +658,9 @@ pub fn pack_bundle_with_job(
             }
         }
 
-        // Memory subkey blocks
+        // Memory subkey blocks (excluding any descendant cache/relocation/more-specific memory dirs)
         let selected_subkeys = config.selected_memory_subkeys.get(&fp.app_id);
-        for mem in &fp.memory_items {
+        for (mem_idx, mem) in fp.memory_items.iter().enumerate() {
             let is_selected = match selected_subkeys {
                 Some(list) => list.iter().any(|s| s == &mem.subkey),
                 None => mem.selected_by_default,
@@ -644,6 +672,23 @@ pub fn pack_bundle_with_job(
             if !mem_path.exists() {
                 continue;
             }
+            let mem_norm = norm_win_path_lower(mem_path);
+            let mut excluded_subpaths: Vec<String> = Vec::new();
+            for hd in fp.cache_paths.iter().chain(fp.relocation_items.iter()) {
+                let hd_norm = norm_win_path_lower(Path::new(&hd.path));
+                if hd_norm != mem_norm && path_matches_or_inside(&hd_norm, &mem_norm) {
+                    excluded_subpaths.push(hd_norm);
+                }
+            }
+            for (other_idx, other_mem) in fp.memory_items.iter().enumerate() {
+                if other_idx == mem_idx {
+                    continue;
+                }
+                let other_norm = norm_win_path_lower(Path::new(&other_mem.path));
+                if other_norm != mem_norm && path_matches_or_inside(&other_norm, &mem_norm) {
+                    excluded_subpaths.push(other_norm);
+                }
+            }
             let tokenized_root = tokenize_string(&mem.path, &ctx);
             let root = RootSource {
                 id: "0".to_string(),
@@ -651,6 +696,7 @@ pub fn pack_bundle_with_job(
                 dir_id: None,
                 app_id: Some(fp.app_id.clone()),
                 source_path: mem_path,
+                excluded_subpaths,
             };
             if let Some(payload) = collect_roots_block_entries(
                 &[root],
@@ -683,6 +729,7 @@ pub fn pack_bundle_with_job(
                     dir_id: Some(hd.id.clone()),
                     app_id: Some(fp.app_id.clone()),
                     source_path: Path::new(&hd.path),
+                    excluded_subpaths: Vec::new(),
                 })
                 .collect();
             if !roots.is_empty() {
@@ -800,6 +847,7 @@ pub fn pack_bundle_with_job(
                     dir_id: None,
                     app_id: Some("extra".to_string()),
                     source_path: path_obj,
+                    excluded_subpaths: Vec::new(),
                 }
             })
             .collect();
@@ -1568,6 +1616,7 @@ mod tests {
             dir_id: None,
             app_id: Some("test".to_string()),
             source_path: &dir,
+            excluded_subpaths: Vec::new(),
         };
 
         let encoded =
