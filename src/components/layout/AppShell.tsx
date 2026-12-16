@@ -49,6 +49,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     restoreSession,
     cancellingJobId,
     pendingElevationArgs,
+    pendingElevationResumeState,
     setCancellingJobId,
     requestAdminElevation,
     clearElevationRequest,
@@ -92,12 +93,13 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   );
 
   const handleElevate = async () => {
+    const resumeState = pathname && pathname.startsWith('/') ? { route: pathname } : undefined;
     if (hasActiveExecution) {
-      requestAdminElevation([]);
+      requestAdminElevation([], resumeState);
       return;
     }
     try {
-      await cloneboxApi.restartAsAdmin({ args: [] });
+      await cloneboxApi.restartAsAdmin({ args: [], resumeState });
     } catch (err) {
       addToast({
         title: t.common.error,
@@ -114,6 +116,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
   const handleCancelAndSwitchAdmin = async () => {
     const args = pendingElevationArgs ?? [];
+    const resumeState = pendingElevationResumeState ?? undefined;
     setIsSwitchingElevation(true);
     try {
       if (activeJob?.jobId) {
@@ -126,7 +129,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         await new Promise<void>((resolve) => setTimeout(resolve, 250));
       }
       clearElevationRequest();
-      await cloneboxApi.restartAsAdmin({ args, force: true });
+      await cloneboxApi.restartAsAdmin({ args, force: true, resumeState });
     } catch (err) {
       setCancellingJobId(null);
       addToast({
@@ -404,7 +407,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           {!sidebarCollapsed && (
             <div className="px-2 pt-2 border-t border-[var(--surface-border,#DDE7F3)] text-[11px] text-[var(--color-muted,#475E7A)]">
               <p className="font-bold text-[var(--color-title,#0E284D)] truncate">
-                CloneBox v1.0.2
+                CloneBox v1.0.3
               </p>
               <p className="truncate opacity-80">.clonebox • Windows</p>
             </div>

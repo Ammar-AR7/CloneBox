@@ -1,5 +1,21 @@
 import { create } from 'zustand';
-import type { JobProgressEvent, PackResult, RestoreResult } from '@/types/clonebox';
+import type {
+  JobProgressEvent,
+  PackResult,
+  RestoreResult,
+  UacResumeState,
+} from '@/types/clonebox';
+
+function readInitialWindowUacResume(): UacResumeState | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as { __CLONEBOX_UAC_RESUME__?: UacResumeState };
+  const payload = win.__CLONEBOX_UAC_RESUME__;
+  if (payload && typeof payload === 'object') {
+    delete win.__CLONEBOX_UAC_RESUME__;
+    return payload;
+  }
+  return null;
+}
 
 export type ToastVariant = 'info' | 'success' | 'warning' | 'danger';
 
@@ -44,6 +60,8 @@ interface JobState {
   restoreSession: RestoreJobSession | null;
   cancellingJobId: string | null;
   pendingElevationArgs: string[] | null;
+  pendingElevationResumeState: UacResumeState | null;
+  pendingUacResume: UacResumeState | null;
 
   updateJobProgress: (event: JobProgressEvent) => void;
   clearActiveJob: () => void;
@@ -55,7 +73,8 @@ interface JobState {
   setPackSession: (session: PackJobSession | null) => void;
   setRestoreSession: (session: RestoreJobSession | null) => void;
   setCancellingJobId: (jobId: string | null) => void;
-  requestAdminElevation: (args?: string[]) => void;
+  setPendingUacResume: (resume: UacResumeState | null) => void;
+  requestAdminElevation: (args?: string[], resumeState?: UacResumeState) => void;
   clearElevationRequest: () => void;
 }
 
@@ -69,6 +88,8 @@ export const useJobStore = create<JobState>((set) => ({
   restoreSession: null,
   cancellingJobId: null,
   pendingElevationArgs: null,
+  pendingElevationResumeState: null,
+  pendingUacResume: readInitialWindowUacResume(),
 
   updateJobProgress: (event) =>
     set((state) => {
@@ -116,14 +137,20 @@ export const useJobStore = create<JobState>((set) => ({
 
   setCancellingJobId: (cancellingJobId) => set({ cancellingJobId }),
 
-  requestAdminElevation: (args = []) =>
+  setPendingUacResume: (pendingUacResume) => set({ pendingUacResume }),
+
+  requestAdminElevation: (args = [], resumeState) =>
     set((state) => {
       const hasRunning = Boolean(
         state.activeJob || state.packSession?.inProgress || state.restoreSession?.inProgress
       );
       if (!hasRunning) return state;
-      return { pendingElevationArgs: args };
+      return {
+        pendingElevationArgs: args,
+        pendingElevationResumeState: resumeState ?? null,
+      };
     }),
 
-  clearElevationRequest: () => set({ pendingElevationArgs: null }),
+  clearElevationRequest: () =>
+    set({ pendingElevationArgs: null, pendingElevationResumeState: null }),
 }));

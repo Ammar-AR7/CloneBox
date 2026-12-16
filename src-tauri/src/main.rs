@@ -90,22 +90,38 @@ fn main() {
         let _ = SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr());
     }
 
+    let is_uac_resume = desktop::load_and_consume_uac_resume_from_args();
     let startup_package = find_clonebox_arg();
 
-    let single_instance_listener = match TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
-        Ok(listener) => Some(listener),
-        Err(_) => {
-            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
-                let msg = if let Some(ref pkg) = startup_package {
-                    format!("OPEN:{}\n", pkg)
-                } else {
-                    "FOCUS\n".to_string()
-                };
-                let _ = stream.write_all(msg.as_bytes());
-                let _ = stream.flush();
-                return;
+    let single_instance_listener = if is_uac_resume {
+        // Wait briefly for the exiting non-elevated instance to release SINGLE_INSTANCE_PORT
+        let mut bound = None;
+        for _ in 0..24 {
+            match TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
+                Ok(listener) => {
+                    bound = Some(listener);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(75)),
             }
-            None
+        }
+        bound
+    } else {
+        match TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
+            Ok(listener) => Some(listener),
+            Err(_) => {
+                if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
+                    let msg = if let Some(ref pkg) = startup_package {
+                        format!("OPEN:{}\n", pkg)
+                    } else {
+                        "FOCUS\n".to_string()
+                    };
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                    return;
+                }
+                None
+            }
         }
     };
 
@@ -156,6 +172,7 @@ fn main() {
             desktop::get_system_drives,
             desktop::get_uac_status,
             desktop::restart_as_admin,
+            desktop::get_uac_resume_state,
             desktop::get_file_association_status,
             desktop::set_file_association,
             desktop::send_desktop_notification,

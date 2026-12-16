@@ -156,17 +156,18 @@ export const CleanPurgeTab: React.FC = () => {
 
   const handleRestartAsAdmin = async () => {
     const state = useJobStore.getState();
+    const resumeState = { route: '/mover', moverTab: 'purge' as const };
     if (
       state.activeJob ||
       state.packSession?.inProgress ||
       state.restoreSession?.inProgress
     ) {
-      state.requestAdminElevation([]);
+      state.requestAdminElevation([], resumeState);
       return;
     }
     setIsElevating(true);
     try {
-      await cloneboxApi.restartAsAdmin({ args: [] });
+      await cloneboxApi.restartAsAdmin({ args: [], resumeState });
     } catch (err) {
       addToast({
         title: isRtl ? 'تعذر إعادة التشغيل كمسؤول' : 'Elevation Failed',

@@ -82,6 +82,7 @@ vi.mock('@/core/ipc/cloneboxApi', () => ({
     sendDesktopNotification: vi.fn(),
     openInExplorer: vi.fn(),
     getPendingOpenPackage: vi.fn(),
+    getUacResumeState: vi.fn(),
     onJobProgress: vi.fn().mockResolvedValue(() => {}),
     onOpenPackage: vi.fn().mockResolvedValue(() => {}),
     onNavigate: vi.fn().mockResolvedValue(() => {}),
@@ -562,6 +563,7 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     api.saveAppSettings.mockImplementation(async ({ settings }) => settings);
     api.getSystemDrives.mockResolvedValue(MOCK_DRIVES);
     api.getUacStatus.mockResolvedValue({ isAdmin: false } satisfies UacStatus);
+    api.getUacResumeState.mockResolvedValue(null);
     api.getFileAssociationStatus.mockResolvedValue({
       enabled: false,
     } satisfies FileAssociationStatus);

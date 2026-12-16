@@ -25,6 +25,7 @@ import type {
   RestoreConfig,
   RestoreResult,
   SfxBootstrapInfo,
+  UacResumeState,
   UacStatus,
   VaultPackageSummary,
   VerifyPackageResult,
@@ -166,11 +167,19 @@ export const cloneboxApi = {
   getUacStatus: (): Promise<UacStatus> =>
     safeInvoke<UacStatus>('get_uac_status'),
 
-  restartAsAdmin: (params?: { args?: string[]; force?: boolean }): Promise<void> =>
+  restartAsAdmin: (params?: {
+    args?: string[];
+    force?: boolean;
+    resumeState?: UacResumeState;
+  }): Promise<void> =>
     safeInvoke<void>('restart_as_admin', {
       args: params?.args ?? [],
       ...(params?.force !== undefined ? { force: params.force } : {}),
+      ...(params?.resumeState !== undefined ? { resumeState: params.resumeState } : {}),
     }),
+
+  getUacResumeState: (): Promise<UacResumeState | null> =>
+    safeInvoke<UacResumeState | null>('get_uac_resume_state'),
 
   getFileAssociationStatus: (): Promise<FileAssociationStatus> =>
     safeInvoke<FileAssociationStatus>('get_file_association_status'),

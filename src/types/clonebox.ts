@@ -435,6 +435,31 @@ export interface SfxBootstrapInfo {
   encrypted?: boolean;
 }
 
+export interface UacRestoreWizardResumeState {
+  packagePath: string;
+  packagePassword?: string;
+  currentStep: 1 | 2 | 3 | 4;
+  mode: RestoreMode;
+  selectedAppIds: string[];
+  includeRuntime: boolean;
+  includeCache: boolean;
+  selectedMemorySubkeys: Record<string, string[]>;
+  heavyDirOverrides: Record<string, string>;
+  installRootOverrides: Record<string, string>;
+  memoryDirOverrides: Record<string, string>;
+  linkRelocatedPaths: boolean;
+  conflictPolicy: ConflictPolicy;
+  updateEnv: boolean;
+  rebuildShortcuts: boolean;
+  autoRunPreflight?: boolean;
+}
+
+export interface UacResumeState {
+  route?: string;
+  moverTab?: 'mover' | 'purge' | 'logs';
+  restoreWizard?: UacRestoreWizardResumeState;
+}
+
 export interface UacStatus {
   isAdmin: boolean;
 }

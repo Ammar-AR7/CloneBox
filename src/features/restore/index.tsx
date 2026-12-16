@@ -30,6 +30,8 @@ import type {
   RestoreMode,
   RestoreResult,
   SfxBootstrapInfo,
+  UacRestoreWizardResumeState,
+  UacResumeState,
 } from '@/types/clonebox';
 import { isPasswordErrorMessage, restoreTexts } from './restoreI18n';
 import { PasswordModal } from './components/PasswordModal';
@@ -65,6 +67,8 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
   const setRestoreSession = useJobStore((s) => s.setRestoreSession);
   const pendingPackagePath = useJobStore((s) => s.pendingPackagePath);
   const setPendingPackagePath = useJobStore((s) => s.setPendingPackagePath);
+  const pendingUacResume = useJobStore((s) => s.pendingUacResume);
+  const setPendingUacResume = useJobStore((s) => s.setPendingUacResume);
   const addToast = useJobStore((s) => s.addToast);
 
   // Package & inspection state
@@ -130,6 +134,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
   }, [isRestoringActive, inspection?.manifest]);
 
   const handoffConsumedRef = useRef(false);
+  const pendingResumeRef = useRef<UacRestoreWizardResumeState | null>(null);
 
   const drivesQuery = useQuery({
     queryKey: ['clonebox-system-drives'],
@@ -154,29 +159,38 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
   }, []);
 
   const hydrateFromInspection = useCallback(
-    (data: PackageInspection, passwordUsed: string, preferredMode?: RestoreMode) => {
+    (
+      data: PackageInspection,
+      passwordUsed: string,
+      preferredMode?: RestoreMode,
+      resumeOverride?: UacRestoreWizardResumeState
+    ) => {
       setInspection(data);
       setPackagePath(data.path);
       setPathInput(data.path);
       setPackagePassword(passwordUsed);
       setInspectError(null);
-      setCurrentStep(1);
+      setCurrentStep(resumeOverride?.currentStep ?? 1);
       setPreflightReport(null);
       setPreflightError(null);
       setRestoreResult(null);
       setRestoreError(null);
       setRestoreSession?.(null);
       setHealthCheckResults([]);
-      setHeavyDirOverrides({});
-      setInstallRootOverrides({});
-      setMemoryDirOverrides({});
-      setLinkRelocatedPaths(true);
-      setUpdateEnv(true);
-      setRebuildShortcuts(true);
+      setHeavyDirOverrides(resumeOverride?.heavyDirOverrides ?? {});
+      setInstallRootOverrides(resumeOverride?.installRootOverrides ?? {});
+      setMemoryDirOverrides(resumeOverride?.memoryDirOverrides ?? {});
+      setLinkRelocatedPaths(resumeOverride?.linkRelocatedPaths ?? true);
+      setUpdateEnv(resumeOverride?.updateEnv ?? true);
+      setRebuildShortcuts(resumeOverride?.rebuildShortcuts ?? true);
 
       const manifest = data.manifest;
       if (manifest) {
-        setSelectedAppIds(manifest.apps.map((a) => a.id));
+        setSelectedAppIds(
+          resumeOverride?.selectedAppIds?.length
+            ? resumeOverride.selectedAppIds
+            : manifest.apps.map((a) => a.id)
+        );
 
         const memMap: Record<string, string[]> = {};
         for (const blk of data.blocks) {
@@ -187,29 +201,41 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
             }
           }
         }
-        setSelectedMemorySubkeys(memMap);
+        setSelectedMemorySubkeys(resumeOverride?.selectedMemorySubkeys ?? memMap);
       } else {
-        setSelectedAppIds([]);
-        setSelectedMemorySubkeys({});
+        setSelectedAppIds(resumeOverride?.selectedAppIds ?? []);
+        setSelectedMemorySubkeys(resumeOverride?.selectedMemorySubkeys ?? {});
       }
 
-      const initialMode: RestoreMode = preferredMode ?? 'full';
-      applyModeDefaults(initialMode);
-      if (initialMode === 'cache_merge') {
-        setConflictPolicy('merge_newer');
+      if (resumeOverride) {
+        setMode(resumeOverride.mode);
+        setIncludeRuntime(resumeOverride.includeRuntime);
+        setIncludeCache(resumeOverride.includeCache);
+        setConflictPolicy(resumeOverride.conflictPolicy);
       } else {
-        setConflictPolicy('overwrite_with_backup');
+        const initialMode: RestoreMode = preferredMode ?? 'full';
+        applyModeDefaults(initialMode);
+        if (initialMode === 'cache_merge') {
+          setConflictPolicy('merge_newer');
+        } else {
+          setConflictPolicy('overwrite_with_backup');
+        }
       }
     },
     [applyModeDefaults, setRestoreSession]
   );
 
   const loadAndInspectPackage = useCallback(
-    async (targetPath: string, password?: string, preferredMode?: RestoreMode) => {
+    async (
+      targetPath: string,
+      password?: string,
+      preferredMode?: RestoreMode,
+      resumeOverride?: UacRestoreWizardResumeState
+    ) => {
       const cleanPath = targetPath.trim();
       if (!cleanPath) return;
 
-      const isPasswordAttempt = password !== undefined;
+      const isPasswordAttempt = password !== undefined && password !== '';
       if (isPasswordAttempt) {
         setUnlocking(true);
       } else {
@@ -224,21 +250,85 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
         });
 
         if (res.requiresPassword || !res.manifest) {
+          pendingResumeRef.current = resumeOverride ?? null;
           setPendingAuthPath(cleanPath);
-          setPendingAuthMode(preferredMode);
+          setPendingAuthMode(preferredMode ?? resumeOverride?.mode);
           setPasswordError(isPasswordAttempt ? txt.passwordModal.wrongPassword : null);
           setPasswordModalOpen(true);
           return;
         }
 
+        pendingResumeRef.current = null;
         setPasswordModalOpen(false);
         setPasswordError(null);
-        hydrateFromInspection(res, password ?? '', preferredMode);
+        hydrateFromInspection(res, password ?? '', preferredMode, resumeOverride);
+
+        if (
+          resumeOverride &&
+          (resumeOverride.currentStep === 3 || resumeOverride.autoRunPreflight)
+        ) {
+          const cleanHeavy: Record<string, string> = {};
+          for (const [k, v] of Object.entries(resumeOverride.heavyDirOverrides ?? {})) {
+            if (v && v.trim()) cleanHeavy[k] = v.trim();
+          }
+          const cleanRoots: Record<string, string> = {};
+          for (const [k, v] of Object.entries(resumeOverride.installRootOverrides ?? {})) {
+            if (v && v.trim()) cleanRoots[k] = v.trim();
+          }
+          const cleanMemory: Record<string, string> = {};
+          for (const [k, v] of Object.entries(resumeOverride.memoryDirOverrides ?? {})) {
+            if (v && v.trim()) cleanMemory[k] = v.trim();
+          }
+          const restoredMode = resumeOverride.mode;
+          const resumeConfig: RestoreConfig = {
+            packagePath: res.path,
+            password: password || undefined,
+            mode: restoredMode,
+            selectedAppIds:
+              restoredMode === 'custom'
+                ? resumeOverride.selectedAppIds
+                : res.manifest?.appIds ?? resumeOverride.selectedAppIds,
+            includeRuntime:
+              restoredMode === 'full'
+                ? true
+                : restoredMode === 'custom'
+                  ? resumeOverride.includeRuntime
+                  : false,
+            selectedMemorySubkeys: resumeOverride.selectedMemorySubkeys ?? {},
+            includeCache:
+              restoredMode === 'full' || restoredMode === 'cache_merge'
+                ? true
+                : restoredMode === 'custom'
+                  ? resumeOverride.includeCache
+                  : false,
+            heavyDirOverrides: cleanHeavy,
+            installRootOverrides: cleanRoots,
+            memoryDirOverrides: cleanMemory,
+            linkRelocatedPaths: resumeOverride.linkRelocatedPaths,
+            conflictPolicy: resumeOverride.conflictPolicy,
+            updateEnv: resumeOverride.updateEnv,
+            rebuildShortcuts: resumeOverride.rebuildShortcuts,
+            runHealthChecks: true,
+          };
+
+          setPreflightLoading(true);
+          setPreflightError(null);
+          try {
+            const report = await cloneboxApi.preflightRestore({ config: resumeConfig });
+            setPreflightReport(report);
+          } catch (prefErr) {
+            const pMsg = prefErr instanceof Error ? prefErr.message : String(prefErr);
+            setPreflightError(pMsg);
+          } finally {
+            setPreflightLoading(false);
+          }
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (isPasswordErrorMessage(msg)) {
+          pendingResumeRef.current = resumeOverride ?? null;
           setPendingAuthPath(cleanPath);
-          setPendingAuthMode(preferredMode);
+          setPendingAuthMode(preferredMode ?? resumeOverride?.mode);
           setPasswordError(isPasswordAttempt ? txt.passwordModal.wrongPassword : null);
           setPasswordModalOpen(true);
         } else {
@@ -280,15 +370,51 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
     }
   }, [isRestoreJobActive, loadAndInspectPackage, restoreSession?.inProgress, setRestoreSession]);
 
-  // Auto-load embedded package when running as standalone SFX installer
   const sfxBootConsumedRef = useRef<string | null>(null);
+
+  // Consume full UAC elevation resume payload (preserves Step 3 Preflight & all selections across admin restart)
+  useEffect(() => {
+    const resume = pendingUacResume?.restoreWizard;
+    if (!resume?.packagePath) return;
+    setPendingUacResume(null);
+    sfxBootConsumedRef.current = resume.packagePath;
+    if (!isRestoreJobActive && !restoreSession?.inProgress) {
+      setRestoreSession?.(null);
+    }
+    setPathInput(resume.packagePath);
+    void loadAndInspectPackage(
+      resume.packagePath,
+      resume.packagePassword ?? '',
+      resume.mode,
+      resume
+    );
+  }, [
+    isRestoreJobActive,
+    loadAndInspectPackage,
+    pendingUacResume,
+    restoreSession?.inProgress,
+    setPendingUacResume,
+    setRestoreSession,
+  ]);
+
+  // Auto-load embedded package when running as standalone SFX installer
   useEffect(() => {
     const pkgPath = standaloneSfxBootstrap?.packagePath;
-    if (!pkgPath || sfxBootConsumedRef.current === pkgPath) return;
+    if (
+      pendingUacResume?.restoreWizard?.packagePath ||
+      !pkgPath ||
+      sfxBootConsumedRef.current === pkgPath
+    ) {
+      return;
+    }
     sfxBootConsumedRef.current = pkgPath;
     setPathInput(pkgPath);
     void loadAndInspectPackage(pkgPath);
-  }, [standaloneSfxBootstrap?.packagePath, loadAndInspectPackage]);
+  }, [
+    standaloneSfxBootstrap?.packagePath,
+    pendingUacResume?.restoreWizard?.packagePath,
+    loadAndInspectPackage,
+  ]);
 
   // Consume useJobStore.pendingPackagePath (from double-clicking .clonebox or IPC event)
   useEffect(() => {
@@ -546,13 +672,37 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
   const handleElevateAdmin = async () => {
     const state = useJobStore.getState();
     const args = !standaloneSfxMode && packagePath ? [packagePath] : [];
+    const resumeState: UacResumeState | undefined = packagePath
+      ? {
+          route: '/restore',
+          restoreWizard: {
+            packagePath,
+            ...(packagePassword ? { packagePassword } : {}),
+            currentStep,
+            mode,
+            selectedAppIds,
+            includeRuntime,
+            includeCache,
+            selectedMemorySubkeys,
+            heavyDirOverrides,
+            installRootOverrides,
+            memoryDirOverrides,
+            linkRelocatedPaths,
+            conflictPolicy,
+            updateEnv,
+            rebuildShortcuts,
+            autoRunPreflight: currentStep === 3,
+          },
+        }
+      : undefined;
+
     if (state.activeJob || state.packSession?.inProgress || state.restoreSession?.inProgress) {
-      state.requestAdminElevation(args);
+      state.requestAdminElevation(args, resumeState);
       return;
     }
     setElevating(true);
     try {
-      await cloneboxApi.restartAsAdmin({ args });
+      await cloneboxApi.restartAsAdmin({ args, resumeState });
     } catch (err) {
       addToast({
         title: t.common.error,
@@ -1162,8 +1312,16 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
         packagePath={pendingAuthPath}
         loading={unlocking}
         error={passwordError}
-        onSubmit={(pwd) => void loadAndInspectPackage(pendingAuthPath, pwd, pendingAuthMode)}
+        onSubmit={(pwd) =>
+          void loadAndInspectPackage(
+            pendingAuthPath,
+            pwd,
+            pendingAuthMode,
+            pendingResumeRef.current ?? undefined
+          )
+        }
         onClose={() => {
+          pendingResumeRef.current = null;
           setPasswordModalOpen(false);
           setPasswordError(null);
         }}

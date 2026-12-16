@@ -569,6 +569,7 @@ pub fn pack_bundle_with_job(
     let mut app_ids: Vec<String> = Vec::new();
 
     let standard_ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
+    let sfx_icon_uri = sfx::select_sfx_icon_from_footprints(&footprints);
 
     for fp in footprints {
         if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
@@ -1289,6 +1290,7 @@ pub fn pack_bundle_with_job(
                 }
             }
             let stub = sfx::find_sfx_stub_exe()?;
+            let prepared_stub = sfx::TempPatchedStub::prepare(&stub, sfx_icon_uri.as_deref())?;
             let tmp_exe = exe_out.with_extension(format!("exe.tmp.{}", uuid::Uuid::new_v4()));
 
             let write_exe_res = (|| -> Result<(), String> {
@@ -1303,7 +1305,8 @@ pub fn pack_bundle_with_job(
                     )
                 })?;
                 let mut writer = BufWriter::with_capacity(256 * 1024, file);
-                let stub_len = sfx::copy_stub_to_writer(&stub, &mut writer, cancel_flag)?;
+                let stub_len =
+                    sfx::copy_stub_to_writer(prepared_stub.path(), &mut writer, cancel_flag)?;
                 format::write_archive_at_offset(
                     &mut writer,
                     stub_len,
@@ -1357,6 +1360,7 @@ pub fn pack_bundle_with_job(
                     e
                 )
             })?;
+            sfx::notify_explorer_path_updated(&exe_out);
 
             let exe_len = fs::metadata(&exe_out)
                 .map(|m| m.len())
@@ -1468,10 +1472,11 @@ pub fn pack_bundle_with_job(
                 let exe_out = cbx_out.with_extension("exe");
                 let stub = sfx::find_sfx_stub_exe()?;
                 let sfx_job = format!("{}-sfx", job_id);
-                let created = sfx::export_sfx_exe_with_stub(
+                let created = sfx::export_sfx_exe_with_stub_and_icon(
                     &stub,
                     &cbx_str,
                     &exe_out.to_string_lossy(),
+                    sfx_icon_uri.as_deref(),
                     None,
                     cancel_flag,
                     &sfx_job,

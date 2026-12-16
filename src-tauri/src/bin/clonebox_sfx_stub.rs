@@ -56,6 +56,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 .next()
                 .ok_or_else(|| "--password requires a value".to_string())?;
             password = Some(val);
+        } else if arg.starts_with("--uac-resume=") {
+            // Consumed via desktop::load_and_consume_uac_resume_from_args()
+        } else if arg == "--uac-resume" {
+            let _ = args.next();
         } else if !arg.starts_with('-')
             && current_exe_canon
                 .as_deref()
@@ -376,6 +380,9 @@ fn get_sfx_bootstrap_info(
 }
 
 fn run_tauri_installer_gui(exe_path: &Path) -> Result<(), String> {
+    desktop::load_and_consume_uac_resume_from_args();
+    let uac_resume_payload = desktop::take_pending_uac_resume();
+
     // Verify embedded CBXSFX01 archive before starting WebView2
     let (mut reader, _size, is_sfx) = sfx::open_package_reader(exe_path)?;
     if !is_sfx {
@@ -383,17 +390,34 @@ fn run_tauri_installer_gui(exe_path: &Path) -> Result<(), String> {
     }
     let (header, index) = format::read_archive_metadata(&mut reader)?;
     let encrypted = header.is_encrypted();
-    let package_name = if !encrypted {
-        index
+    let (package_name, primary_icon_uri) = if !encrypted {
+        let m_opt = index
             .blocks
             .iter()
             .enumerate()
             .find(|(_, b)| b.key == "manifest.json" || b.layer == "manifest")
             .and_then(|(i, b)| format::read_block_verified(&mut reader, &header, i, b, None).ok())
-            .and_then(|bytes| serde_json::from_slice::<PackageManifest>(&bytes).ok())
-            .map(|m| m.package_name)
+            .and_then(|bytes| serde_json::from_slice::<PackageManifest>(&bytes).ok());
+
+        let mut extra_icons: HashMap<String, String> = HashMap::new();
+        for (i, b) in index.blocks.iter().enumerate() {
+            if b.layer == "icon" {
+                if let Ok(bytes) = format::read_block_verified(&mut reader, &header, i, b, None) {
+                    if let Ok(txt) = String::from_utf8(bytes) {
+                        if !txt.trim().is_empty() {
+                            extra_icons.insert(b.app_id.clone(), txt);
+                        }
+                    }
+                }
+            }
+        }
+
+        let icon_uri = m_opt
+            .as_ref()
+            .and_then(|m| sfx::select_sfx_icon_from_manifest(m, &index.blocks, &extra_icons));
+        (m_opt.map(|m| m.package_name), icon_uri)
     } else {
-        None
+        (None, None)
     };
 
     let bootstrap = SfxBootstrapPayload {
@@ -404,7 +428,12 @@ fn run_tauri_installer_gui(exe_path: &Path) -> Result<(), String> {
 
     let bootstrap_json = serde_json::to_string(&bootstrap)
         .map_err(|e| format!("Failed to serialize SFX bootstrap payload: {}", e))?;
-    let init_script = format!("window.__CLONEBOX_SFX_BOOTSTRAP__ = {};", bootstrap_json);
+    let mut init_script = format!("window.__CLONEBOX_SFX_BOOTSTRAP__ = {};", bootstrap_json);
+    if let Some(ref resume_val) = uac_resume_payload {
+        if let Ok(resume_json) = serde_json::to_string(resume_val) {
+            init_script.push_str(&format!("\nwindow.__CLONEBOX_UAC_RESUME__ = {};", resume_json));
+        }
+    }
 
     let window_title = match package_name {
         Some(ref name) if !name.trim().is_empty() => format!("{} — CloneBox Setup", name.trim()),
@@ -440,6 +469,7 @@ fn run_tauri_installer_gui(exe_path: &Path) -> Result<(), String> {
             desktop::get_system_drives,
             desktop::get_uac_status,
             desktop::restart_as_admin,
+            desktop::get_uac_resume_state,
             desktop::open_in_explorer,
             get_sfx_bootstrap_info
         ])
@@ -458,8 +488,12 @@ fn run_tauri_installer_gui(exe_path: &Path) -> Result<(), String> {
             .build()
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
-            if let Some(app_icon) = app.default_window_icon().cloned() {
-                let _ = win.set_icon(app_icon);
+            let custom_icon = primary_icon_uri
+                .as_deref()
+                .and_then(sfx::decode_icon_data_uri_to_rgba)
+                .map(|(w, h, rgba)| tauri::image::Image::new_owned(rgba, w, h));
+            if let Some(icon_img) = custom_icon.or_else(|| app.default_window_icon().cloned()) {
+                let _ = win.set_icon(icon_img);
             }
 
             #[cfg(target_os = "windows")]

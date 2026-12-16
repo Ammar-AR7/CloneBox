@@ -151,17 +151,38 @@ function DesktopRuntimeBridge({ isSfxInstaller }: { isSfxInstaller: boolean }) {
         .then((res) => useJobStore.getState().setIsAdmin(Boolean(res?.isAdmin)))
         .catch(() => {});
 
-      if (!isSfxInstaller) {
-        void cloneboxApi
-          .getPendingOpenPackage()
-          .then((pkgPath) => {
-            if (pkgPath) {
-              useJobStore.getState().setPendingPackagePath(pkgPath);
-              void router.navigate({ to: '/restore' });
+      void cloneboxApi
+        .getUacResumeState()
+        .then((resume) => {
+          if (resume) {
+            useJobStore.getState().setPendingUacResume(resume);
+            if (!isSfxInstaller && typeof resume.route === 'string' && resume.route.startsWith('/')) {
+              void router.navigate({ to: resume.route });
             }
-          })
-          .catch(() => {});
-      }
+          }
+          if (!isSfxInstaller && !resume?.restoreWizard) {
+            return cloneboxApi.getPendingOpenPackage().then((pkgPath) => {
+              if (pkgPath) {
+                useJobStore.getState().setPendingPackagePath(pkgPath);
+                void router.navigate({ to: '/restore' });
+              }
+            });
+          }
+          return undefined;
+        })
+        .catch(() => {
+          if (!isSfxInstaller) {
+            void cloneboxApi
+              .getPendingOpenPackage()
+              .then((pkgPath) => {
+                if (pkgPath) {
+                  useJobStore.getState().setPendingPackagePath(pkgPath);
+                  void router.navigate({ to: '/restore' });
+                }
+              })
+              .catch(() => {});
+          }
+        });
 
       void cloneboxApi
         .onJobProgress((evt) => {

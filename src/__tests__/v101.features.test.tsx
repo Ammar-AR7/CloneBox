@@ -73,6 +73,7 @@ vi.mock('@/core/ipc/cloneboxApi', () => ({
     openInExplorer: vi.fn(),
     getPendingOpenPackage: vi.fn(),
     getSfxBootstrapInfo: vi.fn(),
+    getUacResumeState: vi.fn().mockResolvedValue(null),
     onJobProgress: vi.fn().mockResolvedValue(() => {}),
     onOpenPackage: vi.fn().mockResolvedValue(() => {}),
     onNavigate: vi.fn().mockResolvedValue(() => {}),
@@ -523,5 +524,119 @@ describe('v1.0.1 Features: BiDi Formatting, EXE-Only Mode, Quick Relocator & Sta
       expect(wizard.container.textContent).toContain('NTFS Links');
       expect(wizard.container.textContent).toContain('Close Installer');
     });
+  });
+
+  it('preserves Restore Wizard Step 3 state and overrides across UAC restart_as_admin', async () => {
+    const api = vi.mocked(cloneboxApi);
+    api.inspectPackage.mockReset();
+    api.preflightRestore.mockReset();
+    api.restartAsAdmin.mockReset().mockResolvedValue(undefined);
+
+    const inspectionFixture: PackageInspection = {
+      path: 'D:\\Zajil.exe',
+      fileSizeBytes: 34_715_948,
+      encrypted: false,
+      requiresPassword: false,
+      manifest: {
+        formatVersion: 1,
+        packageName: 'Zajil',
+        createdAt: '2026-12-16T00:00:00Z',
+        machineName: 'AMMAR',
+        osArch: 'x86_64',
+        appIds: ['zajil'],
+        apps: [
+          {
+            id: 'zajil',
+            name: 'Zajil',
+            version: '1.0.0',
+            linkedAppIds: [],
+            originalInstallLocation: 'C:\\Apps\\Zajil',
+            memoryPaths: [],
+          },
+        ],
+        heavyDirs: [],
+        envVars: [],
+        dependencyOrder: ['zajil'],
+      },
+      blocks: [
+        {
+          key: 'zajil.runtime',
+          appId: 'zajil',
+          layer: 'runtime',
+          offset: 0,
+          compressedSize: 25_000_000,
+          uncompressedSize: 60_000_000,
+          blake3: 'abc123',
+          encrypted: false,
+        },
+      ],
+    };
+
+    const preflightFixture: PreflightReport = {
+      osArch: 'x86_64',
+      targetArch: 'x86_64',
+      archCompatible: true,
+      requiresAdmin: false,
+      isAdmin: true,
+      driveChecks: [],
+      runtimes: [],
+      lockingProcesses: [],
+      conflicts: [],
+      warnings: [],
+      existingApps: [],
+      canProceed: true,
+    };
+
+    api.inspectPackage.mockResolvedValue(inspectionFixture);
+    api.getSystemDrives.mockResolvedValue([]);
+    api.preflightRestore.mockResolvedValue(preflightFixture);
+
+    // Seed pending UAC resume state (simulating post-elevation restart onto Step 3)
+    const { useJobStore } = await import('@/core/store/useJobStore');
+    useJobStore.getState().setPendingUacResume({
+      route: '/restore',
+      restoreWizard: {
+        packagePath: 'D:\\Zajil.exe',
+        currentStep: 3,
+        mode: 'custom',
+        selectedAppIds: ['zajil'],
+        includeRuntime: true,
+        includeCache: false,
+        selectedMemorySubkeys: {},
+        heavyDirOverrides: {},
+        installRootOverrides: { zajil: 'D:\\Apps\\Zajil' },
+        memoryDirOverrides: { 'zajil.roaming': 'D:\\Memory\\Zajil' },
+        linkRelocatedPaths: true,
+        conflictPolicy: 'overwrite_with_backup',
+        updateEnv: true,
+        rebuildShortcuts: false,
+        autoRunPreflight: true,
+      },
+    });
+
+    const wizard = mountEl(
+      <RestoreWizardView
+        standaloneSfxBootstrap={{
+          packagePath: 'D:\\Zajil.exe',
+          packageName: 'Zajil',
+          encrypted: false,
+        }}
+      />
+    );
+
+    await waitForCondition(() => {
+      expect(api.inspectPackage).toHaveBeenCalledTimes(1);
+      expect(api.preflightRestore).toHaveBeenCalledTimes(1);
+      expect(wizard.container.textContent).toContain('Start Restore Execution');
+    });
+
+    wizard.unmount();
+
+    const preflightCfg = api.preflightRestore.mock.calls[0][0].config;
+    expect(preflightCfg.mode).toBe('custom');
+    expect(preflightCfg.includeCache).toBe(false);
+    expect(preflightCfg.rebuildShortcuts).toBe(false);
+    expect(preflightCfg.installRootOverrides).toEqual({ zajil: 'D:\\Apps\\Zajil' });
+    expect(preflightCfg.memoryDirOverrides).toEqual({ 'zajil.roaming': 'D:\\Memory\\Zajil' });
   });
 });

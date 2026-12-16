@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Activity, ArrowRightLeft, Trash2 } from 'lucide-react';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
+import { useJobStore } from '@/core/store/useJobStore';
 import { useUIStore } from '@/core/store/useUIStore';
 import { getTranslations } from '@/core/i18n/translations';
 import { DiskOverviewBar } from './components/DiskOverviewBar';
@@ -16,8 +17,19 @@ export const MoverPage: React.FC = () => {
   const t = getTranslations(language);
   const isRtl = language === 'ar';
 
-  const [activeTab, setActiveTab] = useState<MoverSubTab>('mover');
+  const pendingUacResume = useJobStore((s) => s.pendingUacResume);
+  const setPendingUacResume = useJobStore((s) => s.setPendingUacResume);
+
+  const [activeTab, setActiveTab] = useState<MoverSubTab>(() =>
+    pendingUacResume?.moverTab ?? 'mover'
+  );
   const [selectedTargetDrive, setSelectedTargetDrive] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!pendingUacResume?.moverTab) return;
+    setActiveTab(pendingUacResume.moverTab);
+    setPendingUacResume(null);
+  }, [pendingUacResume?.moverTab, setPendingUacResume]);
 
   const { data: drives = [] } = useQuery({
     queryKey: ['system-drives'],

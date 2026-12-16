@@ -1,14 +1,92 @@
 use crate::models::{DriveInfo, FileAssociationStatus, UacStatus};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tauri::{Emitter, Manager};
 
 pub const APP_USER_MODEL_ID: &str = "com.clonebox.desktop";
 const NOTIFICATION_TOAST_GROUP: &str = "clonebox-notifications";
 const PROG_ID: &str = "CloneBox.Package";
+const UAC_RESUME_ARG_PREFIX: &str = "--uac-resume=";
 
 pub static IS_QUITTING: AtomicBool = AtomicBool::new(false);
 static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+static PENDING_UAC_RESUME: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+
+pub fn parse_uac_resume_arg_from_iter<I, S>(args: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref().trim().trim_matches('"');
+        if let Some(val) = s.strip_prefix(UAC_RESUME_ARG_PREFIX) {
+            let clean = val.trim().trim_matches('"');
+            if !clean.is_empty() {
+                return Some(PathBuf::from(clean));
+            }
+        } else if s == "--uac-resume" {
+            if let Some(next_val) = iter.next() {
+                let clean = next_val.as_ref().trim().trim_matches('"');
+                if !clean.is_empty() {
+                    return Some(PathBuf::from(clean));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn load_and_consume_uac_resume_file(path: &Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(path).ok();
+    let _ = std::fs::remove_file(path);
+    let parsed = raw
+        .as_deref()
+        .and_then(|txt| serde_json::from_str::<serde_json::Value>(txt).ok());
+    if let Some(ref val) = parsed {
+        let mut guard = match PENDING_UAC_RESUME.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = Some(val.clone());
+    }
+    parsed
+}
+
+pub fn load_and_consume_uac_resume_from_args() -> bool {
+    let Some(path) = parse_uac_resume_arg_from_iter(std::env::args()) else {
+        return false;
+    };
+    let _ = load_and_consume_uac_resume_file(&path);
+    true
+}
+
+pub fn take_pending_uac_resume() -> Option<serde_json::Value> {
+    let mut guard = match PENDING_UAC_RESUME.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.take()
+}
+
+pub fn write_temp_uac_resume_file(state: &serde_json::Value) -> Result<PathBuf, String> {
+    let resume_path = std::env::temp_dir().join(format!(
+        "clonebox_uac_resume_{}_{}.json",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let json_text = serde_json::to_string(state)
+        .map_err(|e| format!("Failed to serialize UAC resume state: {}", e))?;
+    std::fs::write(&resume_path, json_text)
+        .map_err(|e| format!("Failed to persist temporary UAC resume state: {}", e))?;
+    Ok(resume_path)
+}
+
+#[tauri::command]
+pub fn get_uac_resume_state() -> Result<Option<serde_json::Value>, String> {
+    Ok(take_pending_uac_resume())
+}
 
 #[cfg(target_os = "windows")]
 static APP_ICON_PATH_ONCE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -474,6 +552,7 @@ pub fn restart_as_admin(
     jobs: tauri::State<'_, crate::models::JobRegistry>,
     args: Vec<String>,
     force: Option<bool>,
+    resume_state: Option<serde_json::Value>,
 ) -> Result<(), String> {
     ensure_elevation_safe(&jobs, force)?;
 
@@ -490,7 +569,17 @@ pub fn restart_as_admin(
             .map_err(|e| format!("Failed to resolve current executable: {}", e))?;
         let exe_str = exe_path.to_string_lossy().to_string();
 
-        let params_str = args
+        let mut launch_args = args;
+        let temp_resume_path = match resume_state {
+            Some(ref val) if !val.is_null() => {
+                let p = write_temp_uac_resume_file(val)?;
+                launch_args.push(format!("{}{}", UAC_RESUME_ARG_PREFIX, p.to_string_lossy()));
+                Some(p)
+            }
+            _ => None,
+        };
+
+        let params_str = launch_args
             .iter()
             .map(|a| {
                 if a.contains(' ') || a.contains('\t') {
@@ -527,6 +616,9 @@ pub fn restart_as_admin(
             }
 
             if (res.0 as isize) <= 32 {
+                if let Some(ref p) = temp_resume_path {
+                    let _ = std::fs::remove_file(p);
+                }
                 return Err(format!(
                     "UAC elevation was cancelled or failed (ShellExecuteW code={}).",
                     res.0 as isize
@@ -541,7 +633,7 @@ pub fn restart_as_admin(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, args);
+        let _ = (app, args, resume_state);
         Err("UAC elevation is only supported on Windows.".to_string())
     }
 }
@@ -694,5 +786,37 @@ mod tests {
 
         jobs.finish("pack-test-1");
         assert!(ensure_elevation_safe(&jobs, None).is_ok());
+    }
+
+    #[test]
+    fn uac_resume_state_roundtrip_writes_and_deletes_temp_file() {
+        let payload = serde_json::json!({
+            "route": "/restore",
+            "restoreWizard": {
+                "packagePath": "D:\\Apps\\Zajil.exe",
+                "currentStep": 3,
+                "mode": "custom",
+                "autoRunPreflight": true
+            }
+        });
+        let temp_path = write_temp_uac_resume_file(&payload).expect("write temp resume");
+        assert!(temp_path.is_file());
+
+        let args = vec![
+            "clonebox.exe".to_string(),
+            format!("--uac-resume={}", temp_path.to_string_lossy()),
+        ];
+        assert_eq!(parse_uac_resume_arg_from_iter(&args).as_deref(), Some(temp_path.as_path()));
+
+        let loaded = load_and_consume_uac_resume_file(&temp_path).expect("load resume");
+        assert_eq!(loaded["route"], "/restore");
+        assert_eq!(loaded["restoreWizard"]["currentStep"], 3);
+        // File must be removed immediately after consumption
+        assert!(!temp_path.exists());
+
+        let taken = take_pending_uac_resume().expect("pending state populated");
+        assert_eq!(taken["restoreWizard"]["packagePath"], "D:\\Apps\\Zajil.exe");
+        // Second call returns None (one-shot)
+        assert!(take_pending_uac_resume().is_none());
     }
 }
