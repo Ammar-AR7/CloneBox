@@ -292,22 +292,89 @@ pub fn list_vault_packages_in_dir(dir: &Path) -> Vec<VaultPackageSummary> {
     list_vault_packages_in_dirs(&[dir.to_path_buf()])
 }
 
-/// Scans the given vault directories for `.clonebox` packages, inspects metadata via
-/// `crate::archive::inspect_package_sync`, and checks for sibling `.exe` SFX bundles.
-pub fn list_vault_packages_in_dirs(dirs: &[PathBuf]) -> Vec<VaultPackageSummary> {
-    let mut seen_dirs = HashSet::new();
-    let mut seen_files = HashSet::new();
-    let mut packages = Vec::new();
+fn inspect_vault_package_entry(
+    path: &Path,
+    has_sfx_sibling: bool,
+    is_standalone_sfx: bool,
+) -> Option<VaultPackageSummary> {
+    let path_str = path.to_string_lossy().to_string();
+    let inspection = crate::archive::inspect_package_sync(&path_str, None).ok()?;
 
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path_str.clone());
+    let file_stem = path
+        .file_stem()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| file_name.clone());
+
+    let (package_name, created_at, app_count, app_names) = match inspection.manifest {
+        Some(manifest) => {
+            let count = if manifest.apps.is_empty() {
+                manifest.app_ids.len()
+            } else {
+                manifest.apps.len()
+            };
+            let names = if manifest.apps.is_empty() {
+                manifest.app_ids
+            } else {
+                manifest.apps.into_iter().map(|a| a.name).collect()
+            };
+            (manifest.package_name, manifest.created_at, count, names)
+        }
+        None => {
+            let distinct_apps: HashSet<&str> = inspection
+                .blocks
+                .iter()
+                .map(|b| b.app_id.as_str())
+                .filter(|id| !id.is_empty() && *id != "manifest" && *id != "__manifest__")
+                .collect();
+            (
+                file_stem,
+                file_mtime_rfc3339(path),
+                distinct_apps.len(),
+                Vec::new(),
+            )
+        }
+    };
+
+    Some(VaultPackageSummary {
+        path: path_str,
+        file_name,
+        package_name,
+        file_size_bytes: inspection.file_size_bytes,
+        created_at,
+        encrypted: inspection.encrypted,
+        app_count,
+        app_names,
+        total_layer_count: inspection.blocks.len(),
+        has_sfx_sibling,
+        is_standalone_sfx,
+    })
+}
+
+/// Scans the given vault directories for `.clonebox` packages (and standalone `CBXSFX01` `.exe`
+/// SFX bundles without a `.clonebox` sibling), inspecting metadata via `crate::archive::inspect_package_sync`.
+pub fn list_vault_packages_in_dirs(dirs: &[PathBuf]) -> Vec<VaultPackageSummary> {
+    let mut unique_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen_dirs = HashSet::new();
     for dir in dirs {
         if dir.as_os_str().is_empty() || !dir.is_dir() {
             continue;
         }
         let dir_key = normalize_path_key(dir);
-        if !seen_dirs.insert(dir_key) {
-            continue;
+        if seen_dirs.insert(dir_key) {
+            unique_dirs.push(dir.clone());
         }
+    }
 
+    let mut seen_files = HashSet::new();
+    let mut paired_exe_paths = HashSet::new();
+    let mut packages = Vec::new();
+
+    // Pass 1: Scan all `.clonebox` files and record sibling `.exe` paths.
+    for dir in &unique_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -331,64 +398,48 @@ pub fn list_vault_packages_in_dirs(dirs: &[PathBuf]) -> Vec<VaultPackageSummary>
                 continue;
             }
 
-            let path_str = path.to_string_lossy().to_string();
-            let Ok(inspection) = crate::archive::inspect_package_sync(&path_str, None) else {
+            let sibling_exe = path.with_extension("exe");
+            paired_exe_paths.insert(normalize_path_key(&sibling_exe));
+            let has_sfx_sibling = sibling_exe.is_file();
+
+            if let Some(summary) = inspect_vault_package_entry(&path, has_sfx_sibling, false) {
+                packages.push(summary);
+            }
+        }
+    }
+
+    // Pass 2: Scan standalone CloneBox SFX `.exe` files that do not have a `.clonebox` sibling.
+    for dir in &unique_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
                 continue;
-            };
+            }
+            let is_exe = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false);
+            if !is_exe {
+                continue;
+            }
 
-            let file_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| path_str.clone());
-            let file_stem = path
-                .file_stem()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| file_name.clone());
+            let file_key = normalize_path_key(&path);
+            if paired_exe_paths.contains(&file_key) || !seen_files.insert(file_key) {
+                continue;
+            }
 
-            let (package_name, created_at, app_count, app_names) = match inspection.manifest {
-                Some(manifest) => {
-                    let count = if manifest.apps.is_empty() {
-                        manifest.app_ids.len()
-                    } else {
-                        manifest.apps.len()
-                    };
-                    let names = if manifest.apps.is_empty() {
-                        manifest.app_ids
-                    } else {
-                        manifest.apps.into_iter().map(|a| a.name).collect()
-                    };
-                    (manifest.package_name, manifest.created_at, count, names)
-                }
-                None => {
-                    let distinct_apps: HashSet<&str> = inspection
-                        .blocks
-                        .iter()
-                        .map(|b| b.app_id.as_str())
-                        .filter(|id| !id.is_empty() && *id != "manifest" && *id != "__manifest__")
-                        .collect();
-                    (
-                        file_stem,
-                        file_mtime_rfc3339(&path),
-                        distinct_apps.len(),
-                        Vec::new(),
-                    )
-                }
-            };
+            if !crate::archive::sfx::is_sfx_executable(&path) {
+                continue;
+            }
 
-            let has_sfx_sibling = path.with_extension("exe").is_file();
-
-            packages.push(VaultPackageSummary {
-                path: path_str,
-                file_name,
-                package_name,
-                file_size_bytes: inspection.file_size_bytes,
-                created_at,
-                encrypted: inspection.encrypted,
-                app_count,
-                app_names,
-                total_layer_count: inspection.blocks.len(),
-                has_sfx_sibling,
-            });
+            if let Some(summary) = inspect_vault_package_entry(&path, true, true) {
+                packages.push(summary);
+            }
         }
     }
 
@@ -407,13 +458,24 @@ pub fn delete_vault_package_sync(path: &str) -> Result<bool, String> {
         return Err("Package path cannot be empty.".to_string());
     }
     let pkg_path = Path::new(trimmed);
-    let is_clonebox = pkg_path
+    let ext = pkg_path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case("clonebox"))
-        .unwrap_or(false);
-    if !is_clonebox {
-        return Err("Refusing to delete a non-.clonebox file from the vault.".to_string());
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_valid_clonebox = ext == "clonebox";
+    let is_valid_sfx_exe = if ext == "exe" && pkg_path.is_file() {
+        let file = fs::File::open(pkg_path)
+            .map_err(|e| format!("Failed to open vault SFX executable '{}': {}", trimmed, e))?;
+        let mut reader = BufReader::new(file);
+        crate::archive::sfx::read_sfx_trailer(&mut reader).is_ok()
+    } else {
+        false
+    };
+
+    if !is_valid_clonebox && !is_valid_sfx_exe {
+        return Err("Refusing to delete a non-CloneBox file from the vault.".to_string());
     }
     if !pkg_path.is_file() {
         return Err(format!("Vault package not found: {}", trimmed));
@@ -659,11 +721,105 @@ mod tests {
         assert_eq!(summaries[0].app_count, 1);
         assert_eq!(summaries[0].app_names, vec!["Demo App".to_string()]);
         assert!(summaries[0].has_sfx_sibling);
+        assert!(!summaries[0].is_standalone_sfx);
         assert!(!summaries[0].encrypted);
 
         let deleted = delete_vault_package_sync(&summaries[0].path).expect("delete package");
         assert!(deleted);
         assert!(!pkg_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_discovers_and_deletes_standalone_sfx_exe_and_rejects_unrelated_exe() {
+        let root = make_temp_dir("standalone_sfx");
+        let vault_dir = root.join("vault");
+        let payload_dir = root.join("app_payload");
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::create_dir_all(&payload_dir).unwrap();
+        fs::write(payload_dir.join("data.txt"), b"standalone sfx payload").unwrap();
+
+        let pkg_path = vault_dir.join("standalone_bundle.clonebox");
+        let sfx_path = vault_dir.join("standalone_bundle.exe");
+        let unrelated_exe = vault_dir.join("unrelated_tool.exe");
+        let fake_stub = root.join("fake_stub.exe");
+        fs::write(&fake_stub, vec![b'M', b'Z', 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]).unwrap();
+        fs::write(&unrelated_exe, b"MZ-not-a-clonebox-sfx-binary").unwrap();
+
+        let footprint = AppFootprint {
+            app_id: "sfx_demo".to_string(),
+            app_name: "SFX Demo App".to_string(),
+            version: Some("2.0.0".to_string()),
+            icon_base64: None,
+            install_location: Some(payload_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 22,
+            memory_items: Vec::new(),
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 22,
+            relocation_items: Vec::new(),
+        };
+
+        let pack_cfg = PackConfig {
+            package_name: "Standalone SFX Test".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["sfx_demo".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 6,
+            password: None,
+            export_sfx_exe: false,
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+        };
+
+        crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
+            .expect("pack bundle");
+
+        crate::archive::sfx::export_sfx_exe_with_stub(
+            &fake_stub,
+            &pkg_path.to_string_lossy(),
+            &sfx_path.to_string_lossy(),
+            None,
+            None,
+            "vault-sfx-test",
+        )
+        .expect("build sfx exe");
+
+        // Coexisting `.clonebox` + `.exe` => single entry (`is_standalone_sfx == false`, `has_sfx_sibling == true`)
+        let paired = list_vault_packages_in_dir(&vault_dir);
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].file_name, "standalone_bundle.clonebox");
+        assert!(paired[0].has_sfx_sibling);
+        assert!(!paired[0].is_standalone_sfx);
+
+        // Delete `.clonebox`, leaving standalone `.exe` + unrelated `.exe`
+        fs::remove_file(&pkg_path).unwrap();
+
+        let standalone = list_vault_packages_in_dir(&vault_dir);
+        assert_eq!(standalone.len(), 1);
+        assert_eq!(standalone[0].file_name, "standalone_bundle.exe");
+        assert_eq!(standalone[0].package_name, "Standalone SFX Test");
+        assert_eq!(standalone[0].app_names, vec!["SFX Demo App".to_string()]);
+        assert!(standalone[0].has_sfx_sibling);
+        assert!(standalone[0].is_standalone_sfx);
+
+        // Unrelated `.exe` must be rejected by delete
+        assert!(delete_vault_package_sync(&unrelated_exe.to_string_lossy()).is_err());
+        assert!(unrelated_exe.is_file());
+
+        // Verified standalone SFX `.exe` can be deleted cleanly
+        assert!(delete_vault_package_sync(&sfx_path.to_string_lossy()).unwrap());
+        assert!(!sfx_path.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

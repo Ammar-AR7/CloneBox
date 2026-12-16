@@ -32,6 +32,7 @@ interface Step3PreflightProps {
   onRerunPreflight: () => void;
   onElevateAdmin: () => void;
   onKillLockingProcesses: (pids: number[]) => void;
+  onSkipExistingApps?: () => void;
 }
 
 export const Step3Preflight: React.FC<Step3PreflightProps> = ({
@@ -46,6 +47,7 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
   onRerunPreflight,
   onElevateAdmin,
   onKillLockingProcesses,
+  onSkipExistingApps,
 }) => {
   const txt = restoreTexts[language].step3;
 
@@ -85,6 +87,11 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
     'overwrite_with_backup',
     'merge_newer',
   ];
+
+  const flaggedExistingApps = (report.existingApps ?? []).filter(
+    (app) => app.alreadyInstalled || app.isRunning
+  );
+  const hasAlreadyInstalled = flaggedExistingApps.some((app) => app.alreadyInstalled);
 
   const getConflictKindIcon = (kind: 'file' | 'registry' | 'env') => {
     if (kind === 'registry') return KeyRound;
@@ -152,6 +159,75 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
             <ShieldCheck className="w-4 h-4" />
             {txt.elevateBtn}
           </Button>
+        </div>
+      )}
+
+      {/* Already Installed / Currently Running Apps Card */}
+      {flaggedExistingApps.length > 0 && (
+        <div className="rounded-2xl border-2 border-amber-500/45 bg-amber-500/10 p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-amber-500/20 text-amber-600 dark:text-amber-300 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-extrabold text-amber-900 dark:text-amber-200">
+                  {txt.existingAppsTitle} ({flaggedExistingApps.length})
+                </h3>
+                <p className="text-xs text-amber-800/90 dark:text-amber-300/90 mt-0.5 leading-relaxed">
+                  {txt.existingAppsDesc}
+                </p>
+              </div>
+            </div>
+
+            {hasAlreadyInstalled && onSkipExistingApps && (
+              <Button
+                variant="primary"
+                size="sm"
+                loading={loading}
+                onClick={onSkipExistingApps}
+                className="bg-amber-600 hover:bg-amber-500 text-white shrink-0"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                {txt.skipExistingBtn}
+              </Button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {flaggedExistingApps.map((app) => (
+              <div
+                key={app.appId}
+                className="rounded-xl border border-amber-500/30 bg-[var(--surface-card,#FFFFFF)] p-2.5 space-y-1 min-w-0"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="text-xs font-extrabold text-[var(--color-title,#0E284D)] truncate">
+                    {app.appName}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {app.alreadyInstalled && (
+                      <Badge variant="warning">
+                        {txt.alreadyInstalledBadge}
+                        {app.installedVersion ? ` v${app.installedVersion}` : ''}
+                      </Badge>
+                    )}
+                    {app.isRunning && (
+                      <Badge variant="danger">{txt.runningNowBadge}</Badge>
+                    )}
+                  </div>
+                </div>
+                {app.installLocation && (
+                  <p
+                    dir="ltr"
+                    className="text-[11px] font-mono text-[var(--color-muted,#475E7A)] truncate selectable-text"
+                    title={app.installLocation}
+                  >
+                    {app.installLocation}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

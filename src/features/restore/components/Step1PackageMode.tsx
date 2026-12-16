@@ -344,6 +344,11 @@ export const Step1PackageMode: React.FC<Step1PackageModeProps> = ({
           tech="Modes filter extracted .clonebox archive blocks by layer: FULL (all 8 layers), CUSTOM (per-app + layer toggle), MEMORY_ONLY (memory/registry/env layers), CACHE_MERGE (non-destructive merge into existing PUB_CACHE / GRADLE_USER_HOME / npm dirs)."
         />
 
+        <div className="rounded-xl border border-[#00A0FF]/25 bg-[#00A0FF]/[0.05] px-3.5 py-2.5 flex items-center gap-2 text-xs text-[var(--color-title,#0E284D)]">
+          <Sliders className="w-4 h-4 text-[var(--color-primary,#00A0FF)] shrink-0" />
+          <span>{txt.customModeHint}</span>
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {modeCards.map(({ id, icon: Icon, badge }) => {
             const selected = mode === id;

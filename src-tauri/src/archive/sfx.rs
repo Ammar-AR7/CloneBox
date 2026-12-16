@@ -1,7 +1,7 @@
 use crate::archive::format;
 use crate::models::{emit_job_progress, JobProgressEvent};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,6 +9,90 @@ use std::time::Instant;
 
 pub const SFX_TRAILER_MAGIC: &[u8; 8] = b"CBXSFX01";
 pub const SFX_TRAILER_SIZE: usize = 16;
+
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// Bounded reader over an embedded `.clonebox` payload inside an SFX `.exe`.
+pub struct PayloadSliceReader {
+    file: File,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl PayloadSliceReader {
+    pub fn new(file: File, start: u64, len: u64) -> Self {
+        Self {
+            file,
+            start,
+            len,
+            pos: 0,
+        }
+    }
+}
+
+impl Read for PayloadSliceReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.len {
+            return Ok(0);
+        }
+        let remaining = (self.len - self.pos) as usize;
+        let to_read = buf.len().min(remaining);
+        self.file.seek(SeekFrom::Start(self.start + self.pos))?;
+        let n = self.file.read(&mut buf[..to_read])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for PayloadSliceReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let next: i128 = match style {
+            SeekFrom::Start(offset) => offset as i128,
+            SeekFrom::End(delta) => (self.len as i128) + (delta as i128),
+            SeekFrom::Current(delta) => (self.pos as i128) + (delta as i128),
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Negative seek position",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
+
+/// Returns true if `path` is a valid CloneBox SFX executable containing a `CBXSFX01` trailer.
+pub fn is_sfx_executable(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    read_sfx_trailer(&mut reader).is_ok()
+}
+
+/// Opens either a `.clonebox` archive or a CloneBox SFX `.exe` transparently,
+/// returning `(reader, total_file_size_bytes, is_sfx)`.
+pub fn open_package_reader(path: &Path) -> Result<(Box<dyn ReadSeek>, u64, bool), String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("Failed to open package '{}': {}", path.display(), e))?;
+    let file_size_bytes = file
+        .metadata()
+        .map(|m| m.len())
+        .map_err(|e| format!("Failed to read metadata for '{}': {}", path.display(), e))?;
+
+    if let Ok((payload_offset, trailer_offset)) = read_sfx_trailer(&mut file) {
+        let payload_len = trailer_offset.saturating_sub(payload_offset);
+        let slice = PayloadSliceReader::new(file, payload_offset, payload_len);
+        return Ok((Box::new(BufReader::new(slice)), file_size_bytes, true));
+    }
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Failed to rewind package '{}': {}", path.display(), e))?;
+    Ok((Box::new(BufReader::new(file)), file_size_bytes, false))
+}
 
 fn stub_binary_names() -> &'static [&'static str] {
     if cfg!(target_os = "windows") {
@@ -118,20 +202,17 @@ pub fn export_sfx_exe_with_stub(
         return Err(format!("SFX stub binary does not exist: {}", stub_path.display()));
     }
 
-    // Validate package header before wrapping
-    {
-        let mut f = BufReader::new(
-            File::open(pkg_path)
-                .map_err(|e| format!("Failed to open package '{}': {}", package_path, e))?,
-        );
-        let _ = format::read_archive_metadata(&mut f)?;
-    }
+    // Validate package header before wrapping (supports both .clonebox and already-wrapped SFX .exe without double-wrapping)
+    let pkg_len = {
+        let (mut check_reader, _, _) = open_package_reader(pkg_path)?;
+        let _ = format::read_archive_metadata(&mut check_reader)?;
+        check_reader
+            .seek(SeekFrom::End(0))
+            .map_err(|e| format!("Failed to measure package payload size: {}", e))?
+    };
 
     let stub_len = fs::metadata(stub_path)
         .map_err(|e| format!("Failed to stat stub binary: {}", e))?
-        .len();
-    let pkg_len = fs::metadata(pkg_path)
-        .map_err(|e| format!("Failed to stat package file: {}", e))?
         .len();
     let total_bytes = stub_len.saturating_add(pkg_len);
 
@@ -175,11 +256,8 @@ pub fn export_sfx_exe_with_stub(
             copied += n as u64;
         }
 
-        // 2. Copy .clonebox payload
-        let mut pkg_reader = BufReader::new(
-            File::open(pkg_path)
-                .map_err(|e| format!("Failed to open package: {}", e))?,
-        );
+        // 2. Copy .clonebox payload (if source is already SFX .exe, open_package_reader yields only the inner payload slice)
+        let (mut pkg_reader, _, _) = open_package_reader(pkg_path)?;
         loop {
             if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
                 return Err("SFX export cancelled by user".to_string());

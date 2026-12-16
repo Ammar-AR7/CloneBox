@@ -54,7 +54,7 @@ export const ExplorerPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
   const [smartFilter, setSmartFilter] = useState<SmartFilterKey>('all');
-  const [stackFilter, setStackFilter] = useState<StackFilter>('all');
+  const [stackFilter, setStackFilter] = useState<StackFilter>('detected');
   const [sortOption, setSortOption] = useState<SortOption>('size_desc');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
@@ -180,8 +180,8 @@ export const ExplorerPage: React.FC = () => {
   const filteredStacks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return stacks.filter((stack) => {
-      if (stackFilter === 'detected' && !stack.detected) return false;
-      if (stackFilter === 'not_detected' && stack.detected) return false;
+      if (stackFilter === 'detected' && !stack.detected && !stack.isCustom) return false;
+      if (stackFilter === 'not_detected' && (stack.detected || stack.isCustom)) return false;
       if (!q) return true;
       return (
         stack.name.toLowerCase().includes(q) ||
@@ -390,8 +390,8 @@ export const ExplorerPage: React.FC = () => {
                 onChange={(e) => setStackFilter(e.target.value as StackFilter)}
                 className="h-9 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/70 px-3 text-xs font-semibold text-[var(--color-title,#0E284D)] focus:border-[var(--color-primary,#00A0FF)] focus:outline-none"
               >
-                <option value="all">{copy.toolbar.allStacks}</option>
                 <option value="detected">{copy.toolbar.detectedOnly}</option>
+                <option value="all">{copy.toolbar.allStacks}</option>
                 <option value="not_detected">{copy.toolbar.notDetectedOnly}</option>
               </select>
             )}

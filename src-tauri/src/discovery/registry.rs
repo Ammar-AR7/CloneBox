@@ -350,6 +350,15 @@ fn build_reg_bytes_with_replacements(
 }
 
 #[cfg(target_os = "windows")]
+fn format_reg_io_err(context: &str, err: std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5) {
+        format!("[ADMIN_REQUIRED] {}: {}", context, err)
+    } else {
+        format!("{}: {}", context, err)
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn import_reg_key_recursive(
     root: &winreg::RegKey,
     dump: &RegistryKeyDump,
@@ -367,7 +376,7 @@ fn import_reg_key_recursive(
 
     let (key, _) = root
         .create_subkey(&remapped_path)
-        .map_err(|e| format!("Failed to create {}\\{}: {}", dump.hive, remapped_path, e))?;
+        .map_err(|e| format_reg_io_err(&format!("Failed to create {}\\{}", dump.hive, remapped_path), e))?;
 
     let mut count = 0usize;
     for val in &dump.values {
@@ -377,9 +386,12 @@ fn import_reg_key_recursive(
             vtype: str_to_reg_type(&val.reg_type),
         };
         key.set_raw_value(&val.name, &reg_val).map_err(|e| {
-            format!(
-                "Failed to write value '{}' in {}\\{}: {}",
-                val.name, dump.hive, remapped_path, e
+            format_reg_io_err(
+                &format!(
+                    "Failed to write value '{}' in {}\\{}",
+                    val.name, dump.hive, remapped_path
+                ),
+                e,
             )
         })?;
         count += 1;
@@ -426,9 +438,9 @@ pub fn delete_registry_subtree(hive: &str, key_path: &str) -> Result<(), String>
         match root.delete_subkey_all(&clean_path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!(
-                "Failed to delete registry key {}\\{}: {}",
-                norm_hive, clean_path, e
+            Err(e) => Err(format_reg_io_err(
+                &format!("Failed to delete registry key {}\\{}", norm_hive, clean_path),
+                e,
             )),
         }
     }
@@ -541,7 +553,7 @@ pub fn write_env_var(scope: &str, name: &str, value: &str) -> Result<(), String>
 
         let (key, _) = root
             .create_subkey(subkey)
-            .map_err(|e| format!("Failed to open {} environment key: {}", scope, e))?;
+            .map_err(|e| format_reg_io_err(&format!("Failed to open {} environment key", scope), e))?;
 
         let vtype = if value.contains('%') {
             RegType::REG_EXPAND_SZ
@@ -553,7 +565,7 @@ pub fn write_env_var(scope: &str, name: &str, value: &str) -> Result<(), String>
             vtype,
         };
         key.set_raw_value(clean_name, &reg_val)
-            .map_err(|e| format!("Failed to write env var '{}': {}", clean_name, e))?;
+            .map_err(|e| format_reg_io_err(&format!("Failed to write env var '{}'", clean_name), e))?;
 
         broadcast_env_change();
         Ok(())
@@ -588,7 +600,12 @@ pub fn remove_env_var(scope: &str, name: &str) -> Result<(), String> {
         let key = match root.open_subkey_with_flags(subkey, KEY_WRITE) {
             Ok(k) => k,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("Failed to open {} environment key: {}", scope, e)),
+            Err(e) => {
+                return Err(format_reg_io_err(
+                    &format!("Failed to open {} environment key", scope),
+                    e,
+                ))
+            }
         };
 
         match key.delete_value(clean_name) {
@@ -597,7 +614,10 @@ pub fn remove_env_var(scope: &str, name: &str) -> Result<(), String> {
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("Failed to delete env var '{}': {}", clean_name, e)),
+            Err(e) => Err(format_reg_io_err(
+                &format!("Failed to delete env var '{}'", clean_name),
+                e,
+            )),
         }
     }
 
@@ -661,7 +681,9 @@ fn classify_app_category(name: &str, publisher: &str, uninstall_str: Option<&str
         Some("flutter".to_string())
     } else if hay.contains("node.js") || hay.contains("nodejs") || hay.contains("node-red") {
         Some("node_nodered".to_string())
-    } else if hay.contains("android studio") || hay.contains("android sdk") {
+    } else if hay.contains("android studio") {
+        Some("android_studio".to_string())
+    } else if hay.contains("android sdk") {
         Some("android_sdk".to_string())
     } else if hay.contains("python") || hay.contains("anaconda") || hay.contains("miniconda") {
         Some("python".to_string())
@@ -669,6 +691,32 @@ fn classify_app_category(name: &str, publisher: &str, uninstall_str: Option<&str
         Some("rust_cargo".to_string())
     } else if hay.contains("visual studio code") || hay.contains("vscode") {
         Some("vscode".to_string())
+    } else if hay.contains(".net sdk") || hay.contains("dotnet") {
+        Some("dotnet".to_string())
+    } else if hay.contains("jdk") || hay.contains("openjdk") || hay.contains("temurin") || hay.contains("adoptium") {
+        Some("java_jdk".to_string())
+    } else if hay.contains("go programming language") || hay.contains("golang") {
+        Some("golang".to_string())
+    } else if hay.contains("laragon") || hay.contains("xampp") || hay.contains("composer") {
+        Some("php_web".to_string())
+    } else if hay.contains("docker") {
+        Some("docker".to_string())
+    } else if hay.contains("cmake") || hay.contains("msys2") || hay.contains("mingw") || hay.contains("vcpkg") {
+        Some("cpp_toolchain".to_string())
+    } else if hay.contains("visual studio 20") || hay.contains("visual studio community") || hay.contains("visual studio professional") || hay.contains("visual studio enterprise") {
+        Some("visual_studio".to_string())
+    } else if hay.contains("jetbrains") || hay.contains("intellij") || hay.contains("pycharm") || hay.contains("webstorm") || hay.contains("clion") || hay.contains("rider") || hay.contains("goland") {
+        Some("jetbrains".to_string())
+    } else if hay.contains("git for windows") || hay.contains("github cli") {
+        Some("git_cli".to_string())
+    } else if hay.contains("cursor") {
+        Some("cursor_ide".to_string())
+    } else if hay.contains("ruby") {
+        Some("ruby".to_string())
+    } else if hay.contains("postgresql") || hay.contains("pgadmin") || hay.contains("mysql") || hay.contains("mongodb") {
+        Some("databases".to_string())
+    } else if hay.contains("unity hub") || hay.contains("godot") {
+        Some("gamedev".to_string())
     } else {
         None
     };
@@ -812,6 +860,14 @@ pub fn classify_app_group(
         "winscp",
         "wireshark",
         "figma",
+        "golang",
+        "go programming language",
+        "laragon",
+        "vcpkg",
+        "github cli",
+        "godot",
+        "unity hub",
+        "ruby",
         "git ",
         "git for windows",
         "jdk",

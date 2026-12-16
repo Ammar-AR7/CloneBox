@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   Archive,
   CheckCircle2,
+  ChevronDown,
   Database,
   FolderX,
   KeyRound,
@@ -11,6 +12,7 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
@@ -22,17 +24,50 @@ import { useJobStore } from '@/core/store/useJobStore';
 import type { AppFootprint, InstalledApp, PurgeResult } from '@/types/clonebox';
 import { formatBytes } from '../utils/format';
 
+function pathRequiresAdmin(paths: string[], regKeys: string[]): boolean {
+  const protectedRoots = [
+    '\\program files (x86)',
+    '\\program files',
+    '\\programdata',
+    '\\windows',
+  ];
+  const hasProtectedPath = paths.some((raw) => {
+    const normalized = raw.trim().replace(/\//g, '\\').toLowerCase();
+    return protectedRoots.some((root) => normalized.includes(root));
+  });
+  const hasHklmKey = regKeys.some((raw) => {
+    const upper = raw.trim().toUpperCase();
+    return upper.startsWith('HKLM\\') || upper.startsWith('HKEY_LOCAL_MACHINE\\');
+  });
+  return hasProtectedPath || hasHklmKey;
+}
+
+function isAdminRequiredError(errText?: string | null): boolean {
+  if (!errText) return false;
+  const lower = errText.toLowerCase();
+  return (
+    lower.includes('[admin_required]') ||
+    lower.includes('access is denied') ||
+    lower.includes('os error 5') ||
+    lower.includes('permissiondenied')
+  );
+}
+
 export const CleanPurgeTab: React.FC = () => {
   const language = useUIStore((s) => s.language);
   const isRtl = language === 'ar';
   const queryClient = useQueryClient();
   const addToast = useJobStore((s) => s.addToast);
+  const isAdmin = useJobStore((s) => s.isAdmin);
+
+  const inspectSeqRef = useRef(0);
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedApp, setSelectedApp] = useState<InstalledApp | null>(null);
   const [footprint, setFootprint] = useState<AppFootprint | null>(null);
   const [isInspecting, setIsInspecting] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
+  const [isElevating, setIsElevating] = useState(false);
 
   // Selected purge targets
   const [purgeInstallDir, setPurgeInstallDir] = useState(true);
@@ -70,14 +105,28 @@ export const CleanPurgeTab: React.FC = () => {
   }, [installedApps, searchTerm]);
 
   const handlePickApp = async (app: InstalledApp) => {
+    const seq = ++inspectSeqRef.current;
+
     setSelectedApp(app);
     setFootprint(null);
     setPurgeResult(null);
     setInspectError(null);
     setIsInspecting(true);
+    setPurgeInstallDir(false);
+    setSelectedMemoryPaths([]);
+    setSelectedCachePaths([]);
+    setSelectedRegKeys([]);
+    setSelectedEnvVars([]);
 
     try {
-      const [fp] = await cloneboxApi.inspectAppFootprint({ appIds: [app.id] });
+      const footprints = await cloneboxApi.inspectAppFootprint({ appIds: [app.id] });
+      if (seq !== inspectSeqRef.current) return;
+
+      const fp = footprints.find((item) => item.appId === app.id) ?? footprints[0];
+      if (fp && fp.appId !== app.id) {
+        return;
+      }
+
       if (fp) {
         setFootprint(fp);
         setPurgeInstallDir(Boolean(fp.installLocation || app.installLocation));
@@ -93,11 +142,38 @@ export const CleanPurgeTab: React.FC = () => {
         setSelectedEnvVars([]);
       }
     } catch (err) {
+      if (seq !== inspectSeqRef.current) return;
       setInspectError(err instanceof Error ? err.message : String(err));
       setPurgeInstallDir(Boolean(app.installLocation));
       setSelectedRegKeys(app.registryKey ? [app.registryKey] : []);
     } finally {
-      setIsInspecting(false);
+      if (seq === inspectSeqRef.current) {
+        setIsInspecting(false);
+      }
+    }
+  };
+
+  const handleRestartAsAdmin = async () => {
+    const state = useJobStore.getState();
+    if (
+      state.activeJob ||
+      state.packSession?.inProgress ||
+      state.restoreSession?.inProgress
+    ) {
+      state.requestAdminElevation([]);
+      return;
+    }
+    setIsElevating(true);
+    try {
+      await cloneboxApi.restartAsAdmin({ args: [] });
+    } catch (err) {
+      addToast({
+        title: isRtl ? 'تعذر إعادة التشغيل كمسؤول' : 'Elevation Failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'warning',
+      });
+    } finally {
+      setIsElevating(false);
     }
   };
 
@@ -125,6 +201,10 @@ export const CleanPurgeTab: React.FC = () => {
   const purgeMutation = useMutation({
     mutationFn: () => {
       if (!selectedApp) throw new Error('No app selected');
+      if (isInspecting) throw new Error('Footprint inspection is still running');
+      if (footprint && footprint.appId !== selectedApp.id) {
+        throw new Error('Footprint mismatch detected for selected app');
+      }
       const installLoc = purgeInstallDir
         ? footprint?.installLocation || selectedApp.installLocation || undefined
         : undefined;
@@ -156,7 +236,13 @@ export const CleanPurgeTab: React.FC = () => {
         });
       } else {
         addToast({
-          title: isRtl ? 'فشل الحذف النظيف' : 'Clean Purge Failed',
+          title: isAdminRequiredError(res.error)
+            ? isRtl
+              ? 'يتطلب الحذف صلاحيات المسؤول (UAC)'
+              : 'Administrator Privileges Required (UAC)'
+            : isRtl
+              ? 'فشل الحذف النظيف'
+              : 'Clean Purge Failed',
           description: res.error || '',
           variant: 'danger',
         });
@@ -164,13 +250,44 @@ export const CleanPurgeTab: React.FC = () => {
     },
     onError: (err) => {
       setConfirmOpen(false);
+      const msg = err instanceof Error ? err.message : String(err);
+      setPurgeResult({
+        success: false,
+        removedPaths: [],
+        removedRegistryKeys: [],
+        freedBytes: 0,
+        error: msg,
+      });
       addToast({
-        title: isRtl ? 'خطأ أثناء الحذف النظيف' : 'Clean Purge Error',
-        description: err instanceof Error ? err.message : String(err),
+        title: isAdminRequiredError(msg)
+          ? isRtl
+            ? 'يتطلب الحذف صلاحيات المسؤول (UAC)'
+            : 'Administrator Privileges Required (UAC)'
+          : isRtl
+            ? 'خطأ أثناء الحذف النظيف'
+            : 'Clean Purge Error',
+        description: msg,
         variant: 'danger',
       });
     },
   });
+
+  const footprintMatchesSelected =
+    Boolean(selectedApp) && (!footprint || footprint.appId === selectedApp!.id);
+
+  const selectedPathsForUac = useMemo(() => {
+    const list = [...selectedMemoryPaths, ...selectedCachePaths];
+    if (purgeInstallDir) {
+      const loc = footprint?.installLocation || selectedApp?.installLocation;
+      if (loc) list.push(loc);
+    }
+    return list;
+  }, [purgeInstallDir, footprint, selectedApp, selectedMemoryPaths, selectedCachePaths]);
+
+  const requiresAdmin = useMemo(
+    () => pathRequiresAdmin(selectedPathsForUac, selectedRegKeys),
+    [selectedPathsForUac, selectedRegKeys]
+  );
 
   const totalSelectedTargets =
     (purgeInstallDir && (footprint?.installLocation || selectedApp?.installLocation) ? 1 : 0) +
@@ -506,6 +623,39 @@ export const CleanPurgeTab: React.FC = () => {
             </div>
           </div>
 
+          {/* UAC Pre-Check Banner */}
+          {requiresAdmin && !isAdmin && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/12 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <ShieldAlert className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-amber-800 dark:text-amber-200">
+                    {isRtl
+                      ? 'يتطلب الحذف صلاحيات المسؤول (UAC)'
+                      : 'Administrator Privileges Required (UAC)'}
+                  </p>
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5 leading-relaxed">
+                    {isRtl
+                      ? 'تحتوي العناصر المحددة على مجلدات محمية داخل Program Files أو النظام أو مفاتيح HKLM. أعد التشغيل كمسؤول لتفادي خطأ رفض الوصول.'
+                      : 'Selected items include protected paths under Program Files / System or HKLM registry keys. Restart as Administrator to avoid Access Denied errors.'}
+                  </p>
+                </div>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                loading={isElevating}
+                onClick={() => void handleRestartAsAdmin()}
+                className="border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200 hover:bg-amber-500/25 shrink-0"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>
+                  {isRtl ? 'إعادة التشغيل كمسؤول (UAC)' : 'Restart as Admin (UAC)'}
+                </span>
+              </Button>
+            </div>
+          )}
+
           {/* Safety Snapshot Toggle & Execute */}
           <div className="pt-3 border-t border-[var(--surface-border,#DDE7F3)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex-1 min-w-0">
@@ -528,9 +678,18 @@ export const CleanPurgeTab: React.FC = () => {
             <Button
               variant="danger"
               size="md"
-              disabled={totalSelectedTargets === 0 || purgeMutation.isPending}
+              disabled={
+                isInspecting ||
+                !footprintMatchesSelected ||
+                totalSelectedTargets === 0 ||
+                purgeMutation.isPending
+              }
               loading={purgeMutation.isPending}
-              onClick={() => setConfirmOpen(true)}
+              onClick={() => {
+                if (!isInspecting && footprintMatchesSelected) {
+                  setConfirmOpen(true);
+                }
+              }}
             >
               <Trash2 className="w-4 h-4" />
               <span>{isRtl ? 'تنفيذ الحذف النظيف' : 'Run Clean Purge'}</span>
@@ -542,7 +701,7 @@ export const CleanPurgeTab: React.FC = () => {
       {/* Result Banner */}
       {purgeResult && (
         <Card
-          className={`p-4 space-y-2.5 border ${
+          className={`p-4 space-y-3 border ${
             purgeResult.success
               ? 'border-emerald-500/35 bg-emerald-500/10'
               : 'border-rose-500/35 bg-rose-500/10'
@@ -558,9 +717,13 @@ export const CleanPurgeTab: React.FC = () => {
                   ? isRtl
                     ? `تم تحرير ${formatBytes(purgeResult.freedBytes, true)} بنجاح`
                     : `Successfully freed ${formatBytes(purgeResult.freedBytes, false)}`
-                  : isRtl
-                    ? 'تعذر إتمام الحذف النظيف'
-                    : 'Clean Purge Failed'}
+                  : isAdminRequiredError(purgeResult.error)
+                    ? isRtl
+                      ? 'تعذر الحذف — يلزم تشغيل البرنامج بصلاحيات المسؤول'
+                      : 'Purge Blocked — Administrator Privileges Required'
+                    : isRtl
+                      ? 'تعذر إتمام الحذف النظيف'
+                      : 'Clean Purge Failed'}
               </span>
             </div>
             <Badge variant={purgeResult.success ? 'success' : 'danger'}>
@@ -585,10 +748,42 @@ export const CleanPurgeTab: React.FC = () => {
             </div>
           )}
 
+          {!purgeResult.success && isAdminRequiredError(purgeResult.error) && (
+            <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-xs text-amber-800 dark:text-amber-200 leading-relaxed">
+                {isRtl
+                  ? 'رفض نظام ويندوز الوصول إلى بعض الملفات أو مفاتيح الريجستري المحمية لأن التطبيق يعمل بصلاحيات مستخدم قياسي. اضغط على الزر لإعادة التشغيل كمسؤول ثم أعد المحاولة.'
+                  : 'Windows denied access to protected files or registry keys because CloneBox is running as a standard user. Restart as Administrator and retry.'}
+              </p>
+              <Button
+                variant="primary"
+                size="sm"
+                loading={isElevating}
+                onClick={() => void handleRestartAsAdmin()}
+                className="shrink-0"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>{isRtl ? 'إعادة التشغيل كمسؤول الآن' : 'Restart as Admin Now'}</span>
+              </Button>
+            </div>
+          )}
+
           {purgeResult.error && (
-            <p className="text-xs text-rose-600 dark:text-rose-400 break-words">
-              {purgeResult.error}
-            </p>
+            isAdminRequiredError(purgeResult.error) ? (
+              <details className="text-xs">
+                <summary className="cursor-pointer font-semibold text-rose-700 dark:text-rose-300 inline-flex items-center gap-1 select-none">
+                  <ChevronDown className="w-3.5 h-3.5" />
+                  <span>{isRtl ? 'عرض التفاصيل التقنية للخطأ' : 'Show technical error details'}</span>
+                </summary>
+                <pre className="mt-2 p-2.5 rounded-lg bg-slate-950/10 dark:bg-slate-950/40 font-mono text-[11px] whitespace-pre-wrap break-words text-rose-700 dark:text-rose-300 selectable-text">
+                  {purgeResult.error}
+                </pre>
+              </details>
+            ) : (
+              <p className="text-xs text-rose-600 dark:text-rose-400 break-words">
+                {purgeResult.error}
+              </p>
+            )
           )}
         </Card>
       )}

@@ -1,5 +1,5 @@
-import React from 'react';
-import { Link, useRouterState } from '@tanstack/react-router';
+import React, { useState } from 'react';
+import { Link, useNavigate, useRouterState } from '@tanstack/react-router';
 import {
   Archive,
   BookOpen,
@@ -19,9 +19,10 @@ import {
   X,
 } from 'lucide-react';
 import { useUIStore, isDarkTheme } from '@/core/store/useUIStore';
-import { useJobStore } from '@/core/store/useJobStore';
+import { getRouteForJobType, useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
+import { Button, Modal } from '@/shared/ui';
 import { TourContainer, useTourStore } from '@/features/tour';
 
 interface NavItem {
@@ -41,7 +42,20 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     toggleSidebarCollapsed,
   } = useUIStore();
 
-  const { activeJob, isAdmin, addToast } = useJobStore();
+  const {
+    activeJob,
+    isAdmin,
+    packSession,
+    restoreSession,
+    cancellingJobId,
+    pendingElevationArgs,
+    setCancellingJobId,
+    requestAdminElevation,
+    clearElevationRequest,
+    addToast,
+  } = useJobStore();
+  const [isSwitchingElevation, setIsSwitchingElevation] = useState(false);
+  const navigate = useNavigate();
   const openGuideModal = useTourStore((s) => s.openGuideModal);
   const isRtl = language === 'ar';
   const isDark = isDarkTheme(theme, customColors?.canvasBg);
@@ -69,7 +83,19 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   const ActiveIcon = activeNav.icon;
   const accent = customColors?.primaryAccent || '#00A0FF';
 
+  const hasActiveExecution = Boolean(
+    activeJob || packSession?.inProgress || restoreSession?.inProgress
+  );
+
+  const runningJobRoute = getRouteForJobType(
+    activeJob?.jobType || (restoreSession?.inProgress ? 'restore' : 'pack')
+  );
+
   const handleElevate = async () => {
+    if (hasActiveExecution) {
+      requestAdminElevation([]);
+      return;
+    }
     try {
       await cloneboxApi.restartAsAdmin({ args: [] });
     } catch (err) {
@@ -81,11 +107,56 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     }
   };
 
-  const handleCancelActiveJob = async () => {
+  const handleStayAndFinishJob = () => {
+    clearElevationRequest();
+    void navigate({ to: runningJobRoute });
+  };
+
+  const handleCancelAndSwitchAdmin = async () => {
+    const args = pendingElevationArgs ?? [];
+    setIsSwitchingElevation(true);
+    try {
+      if (activeJob?.jobId) {
+        setCancellingJobId(activeJob.jobId);
+        try {
+          await cloneboxApi.cancelJob({ jobId: activeJob.jobId });
+        } catch {
+          // Best-effort cancel before forced restart
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 250));
+      }
+      clearElevationRequest();
+      await cloneboxApi.restartAsAdmin({ args, force: true });
+    } catch (err) {
+      setCancellingJobId(null);
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'warning',
+      });
+    } finally {
+      setIsSwitchingElevation(false);
+    }
+  };
+
+  const handleOpenActiveJob = () => {
     if (!activeJob) return;
+    void navigate({ to: getRouteForJobType(activeJob.jobType) });
+  };
+
+  const handleCancelActiveJob = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!activeJob) return;
+    setCancellingJobId(activeJob.jobId);
     try {
       await cloneboxApi.cancelJob({ jobId: activeJob.jobId });
+      addToast({
+        title: t.topbar.cancellingJob,
+        description: activeJob.stage,
+        variant: 'info',
+      });
     } catch (err) {
+      setCancellingJobId(null);
       addToast({
         title: t.common.error,
         description: err instanceof Error ? err.message : String(err),
@@ -154,27 +225,41 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {activeJob && (
             <div
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-xs font-semibold max-w-[190px]"
+              className="flex items-center rounded-xl border text-xs font-semibold max-w-[260px] overflow-hidden shadow-2xs"
               style={{
                 backgroundColor: `${accent}14`,
                 borderColor: `${accent}35`,
                 color: accent,
               }}
-              title={`${activeJob.stage} (${Math.round(activeJob.percent)}%)`}
             >
-              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              <span className="truncate hidden sm:inline">{activeJob.stage}</span>
-              <span className="tabular-nums font-bold shrink-0">
-                {Math.round(activeJob.percent)}%
-              </span>
               <button
                 type="button"
+                onClick={handleOpenActiveJob}
+                title={`${t.topbar.openActiveJob}: ${activeJob.stage} (${Math.round(activeJob.percent)}%)`}
+                className="flex items-center gap-1.5 px-2.5 py-1 min-w-0 hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span className="truncate hidden sm:inline max-w-[110px]">
+                  {activeJob.stage}
+                </span>
+                <span className="tabular-nums font-bold shrink-0">
+                  {Math.round(activeJob.percent)}%
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={cancellingJobId === activeJob.jobId}
                 onClick={handleCancelActiveJob}
                 title={t.topbar.cancelJob}
                 aria-label={t.topbar.cancelJob}
-                className="p-0.5 rounded hover:bg-rose-500/20 text-rose-500 transition-colors shrink-0"
+                className="flex items-center gap-1 px-2 py-1 border-s border-current/20 text-rose-500 hover:bg-rose-500/15 transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
               >
-                <X className="w-3 h-3" />
+                <X className="w-3 h-3 shrink-0" />
+                <span className="hidden sm:inline text-[11px] font-bold">
+                  {cancellingJobId === activeJob.jobId
+                    ? t.topbar.cancellingJob
+                    : t.topbar.cancelJob}
+                </span>
               </button>
             </div>
           )}
@@ -336,6 +421,55 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       </div>
 
       <TourContainer />
+
+      {/* Active Job UAC Elevation Guard Modal */}
+      <Modal
+        open={pendingElevationArgs !== null}
+        onClose={() => {
+          if (!isSwitchingElevation) clearElevationRequest();
+        }}
+        title={t.topbar.elevationWarningTitle}
+        size="md"
+        footer={
+          <div className="flex flex-wrap items-center justify-end gap-2 w-full">
+            <Button
+              variant="danger"
+              size="sm"
+              loading={isSwitchingElevation}
+              onClick={() => void handleCancelAndSwitchAdmin()}
+            >
+              <ShieldAlert className="w-4 h-4" />
+              <span>{t.topbar.elevationCancelAndSwitch}</span>
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={isSwitchingElevation}
+              onClick={handleStayAndFinishJob}
+            >
+              <span>{t.topbar.elevationStayAndFinish}</span>
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 flex items-start gap-2.5 text-amber-800 dark:text-amber-200">
+            <ShieldAlert className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+            <div className="space-y-1.5 min-w-0">
+              <p className="leading-relaxed">{t.topbar.elevationWarningBody}</p>
+              {(activeJob?.stage || packSession?.packageName || restoreSession?.packagePath) && (
+                <p className="font-mono text-[11px] font-bold truncate">
+                  {activeJob?.stage
+                    ? `${activeJob.stage} (${Math.round(activeJob.percent)}%)`
+                    : packSession?.inProgress
+                      ? packSession.packageName
+                      : restoreSession?.packagePath}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      </Modal>
 
       {/* Compact Bottom Nav for narrow windows (< 768px) */}
       <nav

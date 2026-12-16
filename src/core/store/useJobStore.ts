@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { JobProgressEvent } from '@/types/clonebox';
+import type { JobProgressEvent, PackResult, RestoreResult } from '@/types/clonebox';
 
 export type ToastVariant = 'info' | 'success' | 'warning' | 'danger';
 
@@ -13,12 +13,37 @@ export interface ToastItem {
   createdAt: number;
 }
 
+export interface PackJobSession {
+  inProgress: boolean;
+  packageName: string;
+  outputPath: string;
+  result: PackResult | null;
+  error: string | null;
+}
+
+export interface RestoreJobSession {
+  inProgress: boolean;
+  packagePath: string;
+  result: RestoreResult | null;
+  error: string | null;
+}
+
+export function getRouteForJobType(jobType: string): '/pack' | '/restore' | '/mover' {
+  if (jobType === 'restore' || jobType === 'cache_merge') return '/restore';
+  if (jobType === 'move' || jobType === 'purge') return '/mover';
+  return '/pack';
+}
+
 interface JobState {
   activeJob: JobProgressEvent | null;
   recentJobs: JobProgressEvent[];
   toasts: ToastItem[];
   pendingPackagePath: string | null;
   isAdmin: boolean;
+  packSession: PackJobSession | null;
+  restoreSession: RestoreJobSession | null;
+  cancellingJobId: string | null;
+  pendingElevationArgs: string[] | null;
 
   updateJobProgress: (event: JobProgressEvent) => void;
   clearActiveJob: () => void;
@@ -27,6 +52,11 @@ interface JobState {
   clearToasts: () => void;
   setPendingPackagePath: (path: string | null) => void;
   setIsAdmin: (isAdmin: boolean) => void;
+  setPackSession: (session: PackJobSession | null) => void;
+  setRestoreSession: (session: RestoreJobSession | null) => void;
+  setCancellingJobId: (jobId: string | null) => void;
+  requestAdminElevation: (args?: string[]) => void;
+  clearElevationRequest: () => void;
 }
 
 export const useJobStore = create<JobState>((set) => ({
@@ -35,6 +65,10 @@ export const useJobStore = create<JobState>((set) => ({
   toasts: [],
   pendingPackagePath: null,
   isAdmin: false,
+  packSession: null,
+  restoreSession: null,
+  cancellingJobId: null,
+  pendingElevationArgs: null,
 
   updateJobProgress: (event) =>
     set((state) => {
@@ -45,10 +79,12 @@ export const useJobStore = create<JobState>((set) => ({
       return {
         activeJob: isFinished ? null : event,
         recentJobs: nextRecent,
+        cancellingJobId:
+          isFinished && state.cancellingJobId === event.jobId ? null : state.cancellingJobId,
       };
     }),
 
-  clearActiveJob: () => set({ activeJob: null }),
+  clearActiveJob: () => set({ activeJob: null, cancellingJobId: null }),
 
   addToast: (toast) => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -73,4 +109,21 @@ export const useJobStore = create<JobState>((set) => ({
   setPendingPackagePath: (pendingPackagePath) => set({ pendingPackagePath }),
 
   setIsAdmin: (isAdmin) => set({ isAdmin }),
+
+  setPackSession: (packSession) => set({ packSession }),
+
+  setRestoreSession: (restoreSession) => set({ restoreSession }),
+
+  setCancellingJobId: (cancellingJobId) => set({ cancellingJobId }),
+
+  requestAdminElevation: (args = []) =>
+    set((state) => {
+      const hasRunning = Boolean(
+        state.activeJob || state.packSession?.inProgress || state.restoreSession?.inProgress
+      );
+      if (!hasRunning) return state;
+      return { pendingElevationArgs: args };
+    }),
+
+  clearElevationRequest: () => set({ pendingElevationArgs: null }),
 }));

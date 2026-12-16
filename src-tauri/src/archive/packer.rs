@@ -15,11 +15,11 @@ use crate::models::{
 use glob::Pattern;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 struct RawBlockInput {
@@ -104,6 +104,143 @@ fn file_mtime_secs(meta: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
+const MAX_SKIPPED_LOCKED_REPORTED: usize = 100;
+
+fn is_locked_or_denied_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn read_once_shared(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (0x1) | FILE_SHARE_WRITE (0x2) | FILE_SHARE_DELETE (0x4)
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .open(path)?
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut file = File::open(path)?;
+
+    let mut buf = Vec::new();
+    if let Ok(meta) = file.metadata() {
+        let len = meta.len();
+        if len > 0 && len <= 64 * 1024 * 1024 {
+            buf.reserve(len as usize);
+        }
+    }
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Safely reads a live file in read-only mode using full Windows shared-read flags
+/// so files held open for writing by running programs (logs, DBs, active binaries)
+/// can be copied without disturbing the running app. Retries once after 30ms on
+/// sharing/lock/permission errors.
+fn read_file_shared_live(path: &Path) -> std::io::Result<Vec<u8>> {
+    match read_once_shared(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if is_locked_or_denied_error(&err) => {
+            std::thread::sleep(Duration::from_millis(30));
+            read_once_shared(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn record_skipped_locked(skipped_locked: &Mutex<Vec<String>>, path: &Path) {
+    if let Ok(mut list) = skipped_locked.lock() {
+        if list.len() < MAX_SKIPPED_LOCKED_REPORTED {
+            let display = path.display().to_string();
+            if !list.contains(&display) {
+                list.push(display);
+            }
+        }
+    }
+}
+
+struct CollectionProgressCtx<'a> {
+    app: Option<&'a tauri::AppHandle>,
+    job_id: &'a str,
+    start: Instant,
+    estimated_total_bytes: u64,
+    collected_bytes: AtomicU64,
+    collected_files: AtomicU64,
+    last_emit_ms: AtomicU64,
+}
+
+impl<'a> CollectionProgressCtx<'a> {
+    fn new(
+        app: Option<&'a tauri::AppHandle>,
+        job_id: &'a str,
+        start: Instant,
+        estimated_total_bytes: u64,
+    ) -> Self {
+        Self {
+            app,
+            job_id,
+            start,
+            estimated_total_bytes,
+            collected_bytes: AtomicU64::new(0),
+            collected_files: AtomicU64::new(0),
+            last_emit_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn on_file_read(&self, bytes: u64, current_item: &str) {
+        let done_bytes = self.collected_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let done_files = self.collected_files.fetch_add(1, Ordering::Relaxed) + 1;
+
+        let Some(handle) = self.app else {
+            return;
+        };
+
+        let now_ms = self.start.elapsed().as_millis() as u64;
+        let last_ms = self.last_emit_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last_ms) < 150 {
+            return;
+        }
+        if self
+            .last_emit_ms
+            .compare_exchange(last_ms, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+
+        let frac = if self.estimated_total_bytes > 0 {
+            (done_bytes as f64 / self.estimated_total_bytes as f64).clamp(0.0, 1.0)
+        } else {
+            1.0 - (1.0 / (1.0 + done_files as f64 / 200.0))
+        };
+        let pct = (5.0 + frac * 20.0).min(25.0);
+        let elapsed = self.start.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (done_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+
+        emit_job_progress(
+            handle,
+            JobProgressEvent {
+                job_id: self.job_id.to_string(),
+                job_type: "pack".to_string(),
+                stage: format!("Collecting files ({} read)", done_files),
+                current_block: None,
+                current_item: Some(current_item.to_string()),
+                percent: pct,
+                processed_bytes: done_bytes,
+                total_bytes: self.estimated_total_bytes.max(done_bytes),
+                speed_mbps,
+                compression_ratio: None,
+                eta_seconds: None,
+                done: false,
+                cancelled: false,
+                error: None,
+            },
+        );
+    }
+}
+
 struct RootSource<'a> {
     id: String,
     tokenized_root: String,
@@ -117,6 +254,8 @@ fn collect_roots_block_entries(
     globs: &[CompiledGlob],
     ctx: &TokenContext,
     cancel_flag: Option<&Arc<AtomicBool>>,
+    skipped_locked: &Mutex<Vec<String>>,
+    progress: Option<&CollectionProgressCtx<'_>>,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut root_metas: Vec<BlockRootMeta> = Vec::new();
     let mut entries: Vec<ArchiveEntry> = Vec::new();
@@ -126,8 +265,14 @@ fn collect_roots_block_entries(
         if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
             return Err("Pack operation cancelled by user".to_string());
         }
-        let Ok(meta) = fs::symlink_metadata(root.source_path) else {
-            continue;
+        let meta = match fs::symlink_metadata(root.source_path) {
+            Ok(m) => m,
+            Err(e) => {
+                if is_locked_or_denied_error(&e) {
+                    record_skipped_locked(skipped_locked, root.source_path);
+                }
+                continue;
+            }
         };
         if meta.file_type().is_symlink() {
             continue;
@@ -143,14 +288,24 @@ fn collect_roots_block_entries(
             if should_exclude(&file_name, &file_name, false, globs) {
                 continue;
             }
-            let bytes = fs::read(root.source_path).map_err(|e| {
-                format!(
-                    "Failed to read file '{}': {}",
-                    root.source_path.display(),
-                    e
-                )
-            })?;
+            let bytes = match read_file_shared_live(root.source_path) {
+                Ok(b) => b,
+                Err(e) if is_locked_or_denied_error(&e) => {
+                    record_skipped_locked(skipped_locked, root.source_path);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to read file '{}': {}",
+                        root.source_path.display(),
+                        e
+                    ));
+                }
+            };
             let processed = tokenize_config_bytes(&file_name, &bytes, ctx);
+            if let Some(p) = progress {
+                p.on_file_read(bytes.len() as u64, &file_name);
+            }
             let rel_path = if multi_root {
                 format!("{}/{}", root.id, file_name)
             } else {
@@ -207,8 +362,16 @@ fn collect_roots_block_entries(
             if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
                 return Err("Pack operation cancelled by user".to_string());
             }
-            let Ok(entry) = item else {
-                continue;
+            let entry = match item {
+                Ok(e) => e,
+                Err(walk_err) => {
+                    if let (Some(io_err), Some(path)) = (walk_err.io_error(), walk_err.path()) {
+                        if is_locked_or_denied_error(io_err) {
+                            record_skipped_locked(skipped_locked, path);
+                        }
+                    }
+                    continue;
+                }
             };
             if entry.depth() == 0 {
                 continue;
@@ -236,10 +399,18 @@ fn collect_roots_block_entries(
                     data: Vec::new(),
                 });
             } else if entry.file_type().is_file() {
-                let Ok(raw_bytes) = fs::read(entry.path()) else {
-                    continue;
+                let raw_bytes = match read_file_shared_live(entry.path()) {
+                    Ok(b) => b,
+                    Err(e) if is_locked_or_denied_error(&e) => {
+                        record_skipped_locked(skipped_locked, entry.path());
+                        continue;
+                    }
+                    Err(_) => continue,
                 };
                 let processed = tokenize_config_bytes(&rel_slash, &raw_bytes, ctx);
+                if let Some(p) = progress {
+                    p.on_file_read(raw_bytes.len() as u64, &rel_slash);
+                }
                 entries.push(ArchiveEntry {
                     entry_type: ENTRY_TYPE_FILE,
                     mtime_secs: file_mtime_secs(&md),
@@ -309,6 +480,33 @@ pub fn pack_bundle_with_job(
     let globs = compile_globs(&config.exclusion_globs);
     let ctx = TokenContext::from_current_env(footprints, &HashMap::new(), &HashMap::new());
 
+    let estimated_collect_bytes: u64 = footprints
+        .iter()
+        .map(|fp| {
+            let mut sum = 0u64;
+            if config.include_runtime {
+                sum = sum.saturating_add(fp.runtime_size_bytes);
+            }
+            let selected_subkeys = config.selected_memory_subkeys.get(&fp.app_id);
+            for mem in &fp.memory_items {
+                let is_selected = match selected_subkeys {
+                    Some(list) => list.iter().any(|s| s == &mem.subkey),
+                    None => mem.selected_by_default,
+                };
+                if is_selected {
+                    sum = sum.saturating_add(mem.size_bytes);
+                }
+            }
+            if config.include_cache {
+                for hd in &fp.cache_paths {
+                    sum = sum.saturating_add(hd.size_bytes);
+                }
+            }
+            sum
+        })
+        .sum();
+    let collect_progress = CollectionProgressCtx::new(app, job_id, start, estimated_collect_bytes);
+
     if let Some(handle) = app {
         emit_job_progress(
             handle,
@@ -318,9 +516,9 @@ pub fn pack_bundle_with_job(
                 stage: "Collecting files and metadata".to_string(),
                 current_block: None,
                 current_item: None,
-                percent: 2.0,
+                percent: 5.0,
                 processed_bytes: 0,
-                total_bytes: 0,
+                total_bytes: estimated_collect_bytes,
                 speed_mbps: 0.0,
                 compression_ratio: None,
                 eta_seconds: None,
@@ -332,6 +530,7 @@ pub fn pack_bundle_with_job(
     }
 
     let mut raw_blocks: Vec<RawBlockInput> = Vec::new();
+    let skipped_locked: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut app_summaries: Vec<PackageAppSummary> = Vec::new();
     let mut all_heavy_dirs: Vec<HeavyDirInfo> = Vec::new();
     let mut seen_heavy_ids: HashSet<String> = HashSet::new();
@@ -388,9 +587,14 @@ pub fn pack_bundle_with_job(
                         app_id: Some(fp.app_id.clone()),
                         source_path: install_path,
                     };
-                    if let Some(payload) =
-                        collect_roots_block_entries(&[root], &globs, &ctx, cancel_flag)?
-                    {
+                    if let Some(payload) = collect_roots_block_entries(
+                        &[root],
+                        &globs,
+                        &ctx,
+                        cancel_flag,
+                        &skipped_locked,
+                        Some(&collect_progress),
+                    )? {
                         raw_blocks.push(RawBlockInput {
                             key: format!("{}.runtime", fp.app_id),
                             app_id: fp.app_id.clone(),
@@ -425,9 +629,14 @@ pub fn pack_bundle_with_job(
                 app_id: Some(fp.app_id.clone()),
                 source_path: mem_path,
             };
-            if let Some(payload) =
-                collect_roots_block_entries(&[root], &globs, &ctx, cancel_flag)?
-            {
+            if let Some(payload) = collect_roots_block_entries(
+                &[root],
+                &globs,
+                &ctx,
+                cancel_flag,
+                &skipped_locked,
+                Some(&collect_progress),
+            )? {
                 raw_blocks.push(RawBlockInput {
                     key: format!("{}.memory.{}", fp.app_id, mem.subkey),
                     app_id: fp.app_id.clone(),
@@ -454,9 +663,14 @@ pub fn pack_bundle_with_job(
                 })
                 .collect();
             if !roots.is_empty() {
-                if let Some(payload) =
-                    collect_roots_block_entries(&roots, &globs, &ctx, cancel_flag)?
-                {
+                if let Some(payload) = collect_roots_block_entries(
+                    &roots,
+                    &globs,
+                    &ctx,
+                    cancel_flag,
+                    &skipped_locked,
+                    Some(&collect_progress),
+                )? {
                     raw_blocks.push(RawBlockInput {
                         key: format!("{}.cache", fp.app_id),
                         app_id: fp.app_id.clone(),
@@ -567,9 +781,14 @@ pub fn pack_bundle_with_job(
             })
             .collect();
         if !extra_roots.is_empty() {
-            if let Some(payload) =
-                collect_roots_block_entries(&extra_roots, &globs, &ctx, cancel_flag)?
-            {
+            if let Some(payload) = collect_roots_block_entries(
+                &extra_roots,
+                &globs,
+                &ctx,
+                cancel_flag,
+                &skipped_locked,
+                Some(&collect_progress),
+            )? {
                 raw_blocks.push(RawBlockInput {
                     key: "extra.memory.extra_paths".to_string(),
                     app_id: "extra".to_string(),
@@ -700,9 +919,33 @@ pub fn pack_bundle_with_job(
     let total_uncompressed_bytes: u64 = raw_blocks.iter().map(|b| b.payload.len() as u64).sum();
     let total_blocks = raw_blocks.len();
 
+    if let Some(handle) = app {
+        emit_job_progress(
+            handle,
+            JobProgressEvent {
+                job_id: job_id.to_string(),
+                job_type: "pack".to_string(),
+                stage: "Compressing blocks".to_string(),
+                current_block: None,
+                current_item: None,
+                percent: 25.0,
+                processed_bytes: 0,
+                total_bytes: total_uncompressed_bytes,
+                speed_mbps: 0.0,
+                compression_ratio: None,
+                eta_seconds: None,
+                done: false,
+                cancelled: false,
+                error: None,
+            },
+        );
+    }
+
     // Parallel compression + per-block AEAD encryption
+    let compress_start = Instant::now();
     let next_idx = AtomicUsize::new(0);
     let processed_bytes_atomic = AtomicU64::new(0);
+    let compressed_bytes_atomic = AtomicU64::new(0);
     let results_slots: Vec<Mutex<Option<PreparedBlock>>> =
         (0..total_blocks).map(|_| Mutex::new(None)).collect();
     let first_error: Mutex<Option<String>> = Mutex::new(None);
@@ -763,12 +1006,15 @@ pub fn pack_bundle_with_job(
                     compressed
                 };
 
+                let raw_len = raw.payload.len() as u64;
+                let comp_len = payload_on_disk.len() as u64;
+
                 let prepared = PreparedBlock {
                     key: raw.key.clone(),
                     app_id: raw.app_id.clone(),
                     layer: raw.layer.clone(),
                     subkey: raw.subkey.clone(),
-                    uncompressed_size: raw.payload.len() as u64,
+                    uncompressed_size: raw_len,
                     sha256_hex: sha_hex,
                     payload_on_disk,
                     encrypted,
@@ -776,18 +1022,37 @@ pub fn pack_bundle_with_job(
 
                 *results_slots[idx].lock().unwrap() = Some(prepared);
 
-                let done_now = processed_bytes_atomic
-                    .fetch_add(raw.payload.len() as u64, Ordering::SeqCst)
-                    + (raw.payload.len() as u64);
+                let done_uncompressed =
+                    processed_bytes_atomic.fetch_add(raw_len, Ordering::SeqCst) + raw_len;
+                let done_compressed =
+                    compressed_bytes_atomic.fetch_add(comp_len, Ordering::SeqCst) + comp_len;
 
                 if let Some(handle) = app {
                     let pct = if total_uncompressed_bytes > 0 {
-                        5.0 + (done_now as f64 / total_uncompressed_bytes as f64) * 85.0
+                        25.0 + (done_uncompressed as f64 / total_uncompressed_bytes as f64) * 67.0
                     } else {
-                        50.0
+                        60.0
                     };
-                    let elapsed = start.elapsed().as_secs_f64().max(0.001);
-                    let speed_mbps = (done_now as f64 / (1024.0 * 1024.0)) / elapsed;
+                    let elapsed = compress_start.elapsed().as_secs_f64().max(0.001);
+                    let speed_bps = done_uncompressed as f64 / elapsed;
+                    let speed_mbps = speed_bps / (1024.0 * 1024.0);
+                    let compression_ratio = if done_uncompressed > 0 {
+                        Some(
+                            (1.0 - (done_compressed as f64 / done_uncompressed as f64))
+                                .clamp(0.0, 0.99),
+                        )
+                    } else {
+                        None
+                    };
+                    let remaining_bytes =
+                        total_uncompressed_bytes.saturating_sub(done_uncompressed);
+                    let eta_seconds = if remaining_bytes == 0 {
+                        Some(0)
+                    } else if speed_bps > 1.0 {
+                        Some(((remaining_bytes as f64) / speed_bps).ceil().max(1.0) as u64)
+                    } else {
+                        None
+                    };
                     emit_job_progress(
                         handle,
                         JobProgressEvent {
@@ -797,11 +1062,11 @@ pub fn pack_bundle_with_job(
                             current_block: Some(raw.key.clone()),
                             current_item: None,
                             percent: pct.min(92.0),
-                            processed_bytes: done_now,
+                            processed_bytes: done_uncompressed,
                             total_bytes: total_uncompressed_bytes,
                             speed_mbps,
-                            compression_ratio: None,
-                            eta_seconds: None,
+                            compression_ratio,
+                            eta_seconds,
                             done: false,
                             cancelled: false,
                             error: None,
@@ -846,6 +1111,42 @@ pub fn pack_bundle_with_job(
         .into_iter()
         .map(|m| m.into_inner().unwrap().expect("block slot populated"))
         .collect();
+
+    if let Some(handle) = app {
+        let final_comp_bytes: u64 = prepared_blocks
+            .iter()
+            .map(|b| b.payload_on_disk.len() as u64)
+            .sum();
+        let live_ratio = if total_uncompressed_bytes > 0 {
+            Some(
+                (1.0 - (final_comp_bytes as f64 / total_uncompressed_bytes as f64))
+                    .clamp(0.0, 0.99),
+            )
+        } else {
+            None
+        };
+        let elapsed = compress_start.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (total_uncompressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+        emit_job_progress(
+            handle,
+            JobProgressEvent {
+                job_id: job_id.to_string(),
+                job_type: "pack".to_string(),
+                stage: "Writing package file".to_string(),
+                current_block: None,
+                current_item: Some(config.output_path.clone()),
+                percent: 94.0,
+                processed_bytes: total_uncompressed_bytes,
+                total_bytes: total_uncompressed_bytes,
+                speed_mbps,
+                compression_ratio: live_ratio,
+                eta_seconds: Some(1),
+                done: false,
+                cancelled: false,
+                error: None,
+            },
+        );
+    }
 
     // Write atomically to temp file and rename on success
     let out_path = PathBuf::from(&config.output_path);
@@ -956,6 +1257,8 @@ pub fn pack_bundle_with_job(
         );
     }
 
+    let skipped_locked_files = skipped_locked.into_inner().unwrap_or_default();
+
     Ok(PackResult {
         package_path: config.output_path.clone(),
         sfx_path,
@@ -965,6 +1268,7 @@ pub fn pack_bundle_with_job(
         block_count: total_blocks,
         duration_ms,
         encrypted,
+        skipped_locked_files,
     })
 }
 
@@ -976,4 +1280,98 @@ pub fn pack_bundle_sync(
 ) -> Result<PackResult, String> {
     let job_id = format!("pack-{}", uuid::Uuid::new_v4());
     pack_bundle_with_job(config, footprints, app, cancel_flag, &job_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_read_file_shared_live_reads_file_open_for_writing() {
+        let dir = std::env::temp_dir().join(format!(
+            "clonebox_shared_live_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let file_path = dir.join("live.log");
+
+        // Hold the file open for writing with FILE_SHARE_READ only (typical active writer/logger)
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0x1); // FILE_SHARE_READ
+        }
+        let mut writer = opts.open(&file_path).expect("open live writer handle");
+        writer
+            .write_all(b"live-process-payload-12345")
+            .expect("write live payload");
+        writer.flush().expect("flush live payload");
+
+        // Must succeed while `writer` is still open
+        let copied = read_file_shared_live(&file_path)
+            .expect("read_file_shared_live must read a file held open for writing");
+        assert_eq!(copied, b"live-process-payload-12345");
+
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_collect_roots_skips_exclusively_locked_file_safely() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "clonebox_locked_skip_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let ok_path = dir.join("readable.txt");
+        let locked_path = dir.join("strictly_locked.dat");
+        fs::write(&ok_path, b"safe-content").expect("write readable file");
+
+        // Hold strictly_locked.dat with share_mode(0) (exclusive lock like kernel/AV self-defense)
+        let mut exclusive_handle = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .expect("open exclusively locked file");
+        exclusive_handle
+            .write_all(b"secret-locked-bytes")
+            .expect("write locked file");
+        exclusive_handle.flush().expect("flush locked file");
+
+        let ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
+        let skipped_locked: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let root = RootSource {
+            id: "0".to_string(),
+            tokenized_root: "{{INSTALL_ROOT:test}}".to_string(),
+            dir_id: None,
+            app_id: Some("test".to_string()),
+            source_path: &dir,
+        };
+
+        let encoded =
+            collect_roots_block_entries(&[root], &[], &ctx, None, &skipped_locked, None)
+                .expect("collect_roots_block_entries must not fail on exclusively locked files")
+                .expect("block payload should be produced");
+
+        let decoded = format::decode_entries(&encoded).expect("archive block must remain valid");
+        let paths: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert!(paths.contains(&"readable.txt"));
+        assert!(!paths.contains(&"strictly_locked.dat"));
+
+        let skipped = skipped_locked.into_inner().unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0], locked_path.display().to_string());
+
+        drop(exclusive_handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

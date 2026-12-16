@@ -7,10 +7,13 @@ pub mod verifier;
 
 use crate::discovery::{inspect_app_footprint_sync, scan_dev_stacks_sync, scan_installed_apps_sync};
 use crate::models::{
-    HealthCheckItem, HealthCheckResult, JobRegistry, PackConfig, PackResult, PackageInspection,
-    PreflightReport, RestoreConfig, RestoreResult, VerifyPackageResult,
+    CompressionEstimateReport, CompressionTierEstimate, HealthCheckItem, HealthCheckResult,
+    JobRegistry, PackConfig, PackResult, PackageInspection, PreflightReport, RestoreConfig,
+    RestoreResult, VerifyPackageResult,
 };
 use std::collections::HashSet;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 pub use packer::pack_bundle_sync;
 pub use restorer::{health_check_stack_sync, preflight_restore_sync, restore_bundle_sync};
@@ -239,6 +242,335 @@ pub async fn health_check_stack(
 #[tauri::command]
 pub fn cancel_job(jobs: tauri::State<'_, JobRegistry>, job_id: String) -> Result<bool, String> {
     Ok(jobs.cancel(&job_id))
+}
+
+struct CpuCompressionBenchmark {
+    cpu_name: String,
+    logical_cores: u32,
+    cpu_mhz: u32,
+    benchmark_ran: bool,
+    fast_mbps_1c: f64,
+    balanced_mbps_1c: f64,
+    ultra_mbps_1c: f64,
+}
+
+static CPU_BENCHMARK_CACHE: OnceLock<CpuCompressionBenchmark> = OnceLock::new();
+
+fn detect_cpu_hardware() -> (String, u32, u32) {
+    let logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4)
+        .max(1);
+
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if let Ok(key) =
+            hklm.open_subkey(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+        {
+            let raw_name: String = key.get_value("ProcessorNameString").unwrap_or_default();
+            let cpu_name = raw_name
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cpu_mhz: u32 = key.get_value("~MHz").unwrap_or(0);
+            let final_name = if cpu_name.is_empty() {
+                std::env::var("PROCESSOR_IDENTIFIER")
+                    .unwrap_or_else(|_| format!("{} CPU", std::env::consts::ARCH))
+            } else {
+                cpu_name
+            };
+            return (final_name, logical_cores, cpu_mhz);
+        }
+    }
+
+    let fallback_name = std::env::var("PROCESSOR_IDENTIFIER")
+        .unwrap_or_else(|_| format!("{} CPU", std::env::consts::ARCH));
+    (fallback_name, logical_cores, 0)
+}
+
+fn build_benchmark_sample(size: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(size);
+    let text_target = size / 2;
+    let mut idx = 0u32;
+    while buf.len() < text_target {
+        let line = format!(
+            "{{\"id\":{},\"module\":\"clonebox.runtime.{}\",\"path\":\"C:\\\\Program Files\\\\App\\\\bin\\\\lib_{}.dll\",\"enabled\":true,\"flags\":[1,2,4,8]}}\n",
+            idx,
+            idx % 17,
+            idx % 53
+        );
+        let remaining = text_target - buf.len();
+        let bytes = line.as_bytes();
+        buf.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        idx = idx.wrapping_add(1);
+    }
+
+    // Mix realistic binary-like patterns (semi-compressible executable/data sections)
+    let mut state: u64 = 0x517cc1b727220a95;
+    while buf.len() < size {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let b = ((state >> 33) & 0xFF) as u8;
+        if (buf.len() & 0x1F) < 10 {
+            // Periodic structured zeros/headers like PE sections
+            buf.push(b & 0x0F);
+        } else {
+            buf.push(b);
+        }
+    }
+    buf
+}
+
+fn get_or_run_cpu_benchmark() -> &'static CpuCompressionBenchmark {
+    CPU_BENCHMARK_CACHE.get_or_init(|| {
+        let (cpu_name, logical_cores, cpu_mhz) = detect_cpu_hardware();
+        let sample = build_benchmark_sample(160 * 1024);
+        let ultra_slice = &sample[..64 * 1024];
+
+        let t0 = Instant::now();
+        let fast_ok = format::compress_payload(&sample, 3).is_ok();
+        let fast_secs = t0.elapsed().as_secs_f64().max(0.0002);
+
+        let t1 = Instant::now();
+        let bal_ok = format::compress_payload(&sample, 9).is_ok();
+        let bal_secs = t1.elapsed().as_secs_f64().max(0.0002);
+
+        let t2 = Instant::now();
+        let ultra_ok = format::compress_payload(ultra_slice, 17).is_ok();
+        let ultra_secs = t2.elapsed().as_secs_f64().max(0.0002);
+
+        let sample_mb = sample.len() as f64 / (1024.0 * 1024.0);
+        let ultra_mb = ultra_slice.len() as f64 / (1024.0 * 1024.0);
+
+        let fast_1c = if fast_ok {
+            (sample_mb / fast_secs).clamp(4.0, 260.0)
+        } else {
+            32.0
+        };
+        let bal_1c = if bal_ok {
+            (sample_mb / bal_secs).clamp(2.0, fast_1c * 0.85)
+        } else {
+            (fast_1c * 0.45).max(2.0)
+        };
+        let ultra_1c = if ultra_ok {
+            (ultra_mb / ultra_secs).clamp(0.4, bal_1c * 0.65)
+        } else {
+            (bal_1c * 0.25).max(0.5)
+        };
+
+        CpuCompressionBenchmark {
+            cpu_name,
+            logical_cores,
+            cpu_mhz,
+            benchmark_ran: fast_ok && bal_ok && ultra_ok,
+            fast_mbps_1c: fast_1c,
+            balanced_mbps_1c: bal_1c,
+            ultra_mbps_1c: ultra_1c,
+        }
+    })
+}
+
+fn estimate_tier_for_level(
+    bench: &CpuCompressionBenchmark,
+    total_bytes: u64,
+    runtime_bytes: u64,
+    memory_bytes: u64,
+    cache_bytes: u64,
+    remainder_bytes: u64,
+    level: u32,
+    encrypted: bool,
+    export_sfx: bool,
+) -> CompressionTierEstimate {
+    let lvl = level.clamp(1, 19);
+    let tier = if lvl <= 5 {
+        "fast"
+    } else if lvl <= 12 {
+        "balanced"
+    } else {
+        "ultra"
+    }
+    .to_string();
+
+    // Realistic layer compressibility scaled monotonically across levels 1..=19
+    let t = ((lvl - 1) as f64 / 18.0).clamp(0.0, 1.0);
+    let runtime_ratio = 0.68 - 0.10 * t; // 0.68 -> 0.58
+    let memory_ratio = 0.42 - 0.07 * t;  // 0.42 -> 0.35
+    let cache_ratio = 0.58 - 0.10 * t;   // 0.58 -> 0.48
+    let rem_ratio = 0.56 - 0.09 * t;     // 0.56 -> 0.47
+
+    let est_out_f = (runtime_bytes as f64 * runtime_ratio)
+        + (memory_bytes as f64 * memory_ratio)
+        + (cache_bytes as f64 * cache_ratio)
+        + (remainder_bytes as f64 * rem_ratio);
+    let estimated_output_bytes = if total_bytes == 0 {
+        0
+    } else {
+        (est_out_f.round() as u64).min(total_bytes)
+    };
+
+    let savings_percent = if total_bytes > 0 {
+        (((total_bytes.saturating_sub(estimated_output_bytes)) as f64 / total_bytes as f64) * 100.0)
+            .round()
+            .clamp(0.0, 99.0) as u32
+    } else {
+        0
+    };
+
+    // Interpolate single-core speed across levels 1..=19
+    let single_core_mbps = if lvl <= 3 {
+        bench.fast_mbps_1c * (1.0 + (3 - lvl) as f64 * 0.08)
+    } else if lvl <= 9 {
+        let f = (lvl - 3) as f64 / 6.0;
+        bench.fast_mbps_1c + (bench.balanced_mbps_1c - bench.fast_mbps_1c) * f
+    } else if lvl <= 17 {
+        let f = (lvl - 9) as f64 / 8.0;
+        // Geometric interpolation matches exponential Brotli quality cost curve
+        let ratio = (bench.ultra_mbps_1c / bench.balanced_mbps_1c.max(0.1)).clamp(0.01, 1.0);
+        bench.balanced_mbps_1c * ratio.powf(f)
+    } else {
+        let extra = (lvl - 17) as f64;
+        (bench.ultra_mbps_1c * (1.0 - extra * 0.12)).max(0.3)
+    };
+
+    // Scale conservatively by up to 4 cores * 0.72 and cap for real Windows SSD read + lock overhead
+    let parallel_scale = if bench.logical_cores <= 1 {
+        0.85
+    } else {
+        ((bench.logical_cores.min(4) as f64) * 0.72).max(1.0)
+    };
+    let io_cap_mbps = if lvl <= 5 {
+        180.0
+    } else if lvl <= 12 {
+        110.0
+    } else {
+        40.0
+    };
+    let mut throughput_mbps = (single_core_mbps * parallel_scale)
+        .min(io_cap_mbps)
+        .max(0.5);
+    if encrypted {
+        throughput_mbps = (throughput_mbps / 1.15).max(0.4);
+    }
+
+    let estimated_seconds = if total_bytes == 0 {
+        0
+    } else {
+        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        let raw_secs = (total_mb / throughput_mbps) + 0.4;
+        let sfx_extra = if export_sfx { 1.0 } else { 0.0 };
+        (raw_secs + sfx_extra).ceil().max(1.0) as u64
+    };
+
+    CompressionTierEstimate {
+        tier,
+        level: lvl,
+        estimated_output_bytes,
+        savings_percent,
+        estimated_seconds,
+        throughput_mbps: (throughput_mbps * 10.0).round() / 10.0,
+    }
+}
+
+pub fn estimate_compression_profile_sync(
+    total_bytes: u64,
+    runtime_bytes: Option<u64>,
+    memory_bytes: Option<u64>,
+    cache_bytes: Option<u64>,
+    level: u32,
+    encrypted: bool,
+    export_sfx: Option<bool>,
+) -> CompressionEstimateReport {
+    let bench = get_or_run_cpu_benchmark();
+    let sfx = export_sfx.unwrap_or(false);
+
+    let raw_r = runtime_bytes.unwrap_or(0);
+    let raw_m = memory_bytes.unwrap_or(0);
+    let raw_c = cache_bytes.unwrap_or(0);
+    let known = raw_r.saturating_add(raw_m).saturating_add(raw_c);
+
+    let (r_bytes, m_bytes, c_bytes, rem_bytes) = if total_bytes == 0 {
+        (0, 0, 0, 0)
+    } else if known == 0 {
+        let r = (total_bytes as f64 * 0.60).round() as u64;
+        let m = (total_bytes as f64 * 0.20).round() as u64;
+        let c = total_bytes.saturating_sub(r).saturating_sub(m);
+        (r, m, c, 0)
+    } else if known > total_bytes {
+        let scale = total_bytes as f64 / known as f64;
+        let r = (raw_r as f64 * scale).round() as u64;
+        let m = (raw_m as f64 * scale).round() as u64;
+        let c = total_bytes.saturating_sub(r).saturating_sub(m);
+        (r, m, c, 0)
+    } else {
+        (raw_r, raw_m, raw_c, total_bytes.saturating_sub(known))
+    };
+
+    let selected = estimate_tier_for_level(
+        bench,
+        total_bytes,
+        r_bytes,
+        m_bytes,
+        c_bytes,
+        rem_bytes,
+        level,
+        encrypted,
+        sfx,
+    );
+    let presets = [3u32, 9u32, 17u32]
+        .into_iter()
+        .map(|lvl| {
+            estimate_tier_for_level(
+                bench,
+                total_bytes,
+                r_bytes,
+                m_bytes,
+                c_bytes,
+                rem_bytes,
+                lvl,
+                encrypted,
+                sfx,
+            )
+        })
+        .collect();
+
+    CompressionEstimateReport {
+        cpu_name: bench.cpu_name.clone(),
+        logical_cores: bench.logical_cores,
+        cpu_mhz: bench.cpu_mhz,
+        benchmark_ran: bench.benchmark_ran,
+        selected,
+        presets,
+    }
+}
+
+#[tauri::command]
+pub async fn estimate_compression_profile(
+    total_bytes: u64,
+    runtime_bytes: Option<u64>,
+    memory_bytes: Option<u64>,
+    cache_bytes: Option<u64>,
+    level: u32,
+    encrypted: bool,
+    export_sfx: Option<bool>,
+) -> Result<CompressionEstimateReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        estimate_compression_profile_sync(
+            total_bytes,
+            runtime_bytes,
+            memory_bytes,
+            cache_bytes,
+            level,
+            encrypted,
+            export_sfx,
+        )
+    })
+    .await
+    .map_err(|e| format!("Compression estimator task panicked: {}", e))
 }
 
 #[cfg(test)]
@@ -706,5 +1038,60 @@ mod tests {
                 .unwrap();
         assert!(!tampered.valid);
         assert!(!tampered.failed_blocks.is_empty());
+    }
+
+    #[test]
+    fn estimate_compression_profile_returns_calibrated_ordered_presets() {
+        let total = 2 * 1024 * 1024 * 1024u64; // 2 GiB
+        let report = estimate_compression_profile_sync(
+            total,
+            Some(1200 * 1024 * 1024),
+            Some(300 * 1024 * 1024),
+            Some(548 * 1024 * 1024),
+            9,
+            false,
+            Some(false),
+        );
+
+        assert!(report.logical_cores >= 1);
+        assert!(!report.cpu_name.trim().is_empty());
+        assert!(report.benchmark_ran);
+        assert_eq!(report.presets.len(), 3);
+
+        let fast = &report.presets[0];
+        let balanced = &report.presets[1];
+        let ultra = &report.presets[2];
+
+        assert_eq!(fast.tier, "fast");
+        assert_eq!(fast.level, 3);
+        assert_eq!(balanced.tier, "balanced");
+        assert_eq!(balanced.level, 9);
+        assert_eq!(ultra.tier, "ultra");
+        assert_eq!(ultra.level, 17);
+
+        assert!(fast.throughput_mbps > 0.0);
+        assert!(balanced.throughput_mbps > 0.0);
+        assert!(ultra.throughput_mbps > 0.0);
+        assert!(ultra.estimated_output_bytes <= balanced.estimated_output_bytes);
+        assert!(balanced.estimated_output_bytes <= fast.estimated_output_bytes);
+        assert!(fast.estimated_seconds <= balanced.estimated_seconds);
+        assert!(balanced.estimated_seconds <= ultra.estimated_seconds);
+        assert_eq!(report.selected.level, 9);
+        assert_eq!(
+            report.selected.estimated_output_bytes,
+            balanced.estimated_output_bytes
+        );
+
+        // Encryption + SFX should not decrease duration
+        let enc_sfx = estimate_compression_profile_sync(
+            total,
+            Some(1200 * 1024 * 1024),
+            Some(300 * 1024 * 1024),
+            Some(548 * 1024 * 1024),
+            9,
+            true,
+            Some(true),
+        );
+        assert!(enc_sfx.selected.estimated_seconds >= report.selected.estimated_seconds);
     }
 }

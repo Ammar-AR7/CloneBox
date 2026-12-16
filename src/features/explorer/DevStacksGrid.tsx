@@ -2,11 +2,18 @@ import React from 'react';
 import {
   AlertTriangle,
   Boxes,
+  Braces,
   Code2,
+  Container,
   Cpu,
+  Database,
   FileCode2,
   FolderOpen,
+  Gamepad2,
+  GitBranch,
+  Globe,
   HardDrive,
+  Layers,
   Link2,
   PackagePlus,
   Plus,
@@ -15,6 +22,7 @@ import {
   Smartphone,
   Terminal,
   Trash2,
+  Wrench,
 } from 'lucide-react';
 import { Badge, Button, Card, EmptyState } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
@@ -39,8 +47,16 @@ interface DevStacksGridProps {
 function getStackIcon(iconKey: string): React.ComponentType<{ className?: string }> {
   const key = iconKey.toLowerCase();
   if (key.includes('flutter') || key.includes('android')) return Smartphone;
-  if (key.includes('node') || key.includes('code') || key.includes('vscode')) return Code2;
-  if (key.includes('python') || key.includes('rust')) return Cpu;
+  if (key.includes('node') || key.includes('vscode') || key.includes('cursor')) return Code2;
+  if (key.includes('dotnet') || key.includes('visual_studio')) return Layers;
+  if (key.includes('java') || key.includes('jetbrains')) return Braces;
+  if (key.includes('docker')) return Container;
+  if (key.includes('git')) return GitBranch;
+  if (key.includes('php')) return Globe;
+  if (key.includes('cpp')) return Wrench;
+  if (key.includes('database') || key.includes('postgres') || key.includes('mysql') || key.includes('mongo')) return Database;
+  if (key.includes('gamedev') || key.includes('unity') || key.includes('godot') || key.includes('unreal')) return Gamepad2;
+  if (key.includes('python') || key.includes('rust') || key.includes('golang') || key.includes('ruby')) return Cpu;
   if (key.includes('dotfile') || key.includes('config')) return FileCode2;
   return Terminal;
 }

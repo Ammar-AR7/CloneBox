@@ -137,6 +137,7 @@ export interface PackResult {
   blockCount: number;
   durationMs: number;
   encrypted: boolean;
+  skippedLockedFiles?: string[];
 }
 
 export type PackageLayerType =
@@ -225,6 +226,15 @@ export interface RuntimeCheck {
   version?: string;
 }
 
+export interface ExistingAppStatus {
+  appId: string;
+  appName: string;
+  alreadyInstalled: boolean;
+  installedVersion?: string;
+  installLocation?: string;
+  isRunning: boolean;
+}
+
 export interface PreflightReport {
   osArch: string;
   targetArch: string;
@@ -237,6 +247,7 @@ export interface PreflightReport {
   conflicts: ConflictItem[];
   warnings: string[];
   canProceed: boolean;
+  existingApps?: ExistingAppStatus[];
 }
 
 export interface RestoreConfig {
@@ -348,6 +359,7 @@ export interface VaultPackageSummary {
   appNames: string[];
   totalLayerCount: number;
   hasSfxSibling: boolean;
+  isStandaloneSfx?: boolean;
 }
 
 export type ActivityAction =
@@ -412,4 +424,22 @@ export interface UacStatus {
 export interface FileAssociationStatus {
   enabled: boolean;
   registeredCommand?: string;
+}
+
+export interface CompressionTierEstimate {
+  tier: 'fast' | 'balanced' | 'ultra';
+  level: number;
+  estimatedOutputBytes: number;
+  savingsPercent: number;
+  estimatedSeconds: number;
+  throughputMbps: number;
+}
+
+export interface CompressionEstimateReport {
+  cpuName: string;
+  logicalCores: number;
+  cpuMhz: number;
+  benchmarkRan: boolean;
+  selected: CompressionTierEstimate;
+  presets: CompressionTierEstimate[];
 }

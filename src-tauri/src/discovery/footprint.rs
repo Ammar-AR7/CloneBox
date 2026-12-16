@@ -310,6 +310,19 @@ pub fn read_windows_shortcut(lnk_path: &Path, location_label: &str) -> Option<Sh
     }
 }
 
+fn path_starts_with_dir(candidate_lower: &str, dir_lower: &str) -> bool {
+    if candidate_lower == dir_lower {
+        return true;
+    }
+    if dir_lower.ends_with('\\') {
+        candidate_lower.starts_with(dir_lower)
+    } else if let Some(rest) = candidate_lower.strip_prefix(dir_lower) {
+        rest.starts_with('\\')
+    } else {
+        false
+    }
+}
+
 fn find_matching_shortcuts(app_name: &str, install_location: Option<&str>) -> Vec<ShortcutEntry> {
     let mut roots: Vec<(PathBuf, &str)> = Vec::new();
     if let Ok(up) = std::env::var("USERPROFILE") {
@@ -384,7 +397,7 @@ fn find_matching_shortcuts(app_name: &str, install_location: Option<&str>) -> Ve
                 let target_lower = shortcut.target_path.replace('/', "\\").to_ascii_lowercase();
                 let target_matches = install_lower
                     .as_ref()
-                    .is_some_and(|inst| target_lower.starts_with(inst));
+                    .is_some_and(|inst| path_starts_with_dir(&target_lower, inst));
                 if name_matches || target_matches {
                     let key = shortcut.lnk_path.to_ascii_lowercase();
                     if seen_lnk.insert(key) {
@@ -449,7 +462,7 @@ fn candidate_folder_names(app_name: &str, publisher: &str) -> Vec<String> {
         .trim();
 
     for raw in [clean_name, short_name] {
-        if raw.len() >= 2 && !names.iter().any(|x: &String| x.eq_ignore_ascii_case(raw)) {
+        if raw.len() >= 3 && !names.iter().any(|x: &String| x.eq_ignore_ascii_case(raw)) {
             names.push(raw.to_string());
         }
     }
@@ -472,7 +485,7 @@ fn candidate_folder_names(app_name: &str, publisher: &str) -> Vec<String> {
             .next()
             .unwrap_or(publisher)
             .trim();
-        if pub_short.len() >= 2 {
+        if pub_short.len() >= 3 {
             names.push(format!("{}\\{}", pub_short, short_name));
         }
     }
@@ -601,7 +614,12 @@ fn match_env_vars_for_target(
     recipe_env_names: &[String],
 ) -> Vec<EnvVarEntry> {
     let inst_lower = install_location
-        .map(|s| s.trim().replace('/', "\\").to_ascii_lowercase())
+        .map(|s| {
+            s.trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        })
         .filter(|s| !s.is_empty());
     let short_name = app_name
         .split(&['(', '['][..])
@@ -619,10 +637,18 @@ fn match_env_vars_for_target(
             {
                 return true;
             }
-            let val_lower = ev.value.replace('/', "\\").to_ascii_lowercase();
             if let Some(ref inst) = inst_lower {
-                if val_lower.contains(inst) {
-                    return true;
+                let segments = ev.value.split(';');
+                for seg in segments {
+                    let seg_norm = seg
+                        .trim()
+                        .trim_matches('"')
+                        .replace('/', "\\")
+                        .trim_end_matches('\\')
+                        .to_ascii_lowercase();
+                    if !seg_norm.is_empty() && path_starts_with_dir(&seg_norm, inst) {
+                        return true;
+                    }
                 }
             }
             if short_name.len() >= 4 && ev.name.to_ascii_lowercase().contains(&short_name) {
@@ -640,15 +666,19 @@ pub fn collect_app_footprint(
     apps: &[InstalledApp],
     stacks: &[DevStack],
 ) -> Option<AppFootprint> {
+    if app_id.trim().is_empty() {
+        return None;
+    }
     let matched_app = apps.iter().find(|a| a.id == app_id);
-    let matched_stack = stacks
-        .iter()
-        .find(|s| s.id == app_id || s.recipe_id == app_id)
-        .or_else(|| {
-            matched_app
-                .and_then(|a| a.recipe_id.as_deref())
-                .and_then(|rid| stacks.iter().find(|s| s.recipe_id == rid || s.id == rid))
-        });
+    let matched_stack = if matched_app.is_some() {
+        matched_app
+            .and_then(|a| a.recipe_id.as_deref())
+            .and_then(|rid| stacks.iter().find(|s| s.recipe_id == rid || s.id == rid))
+    } else {
+        stacks
+            .iter()
+            .find(|s| s.id == app_id || s.recipe_id == app_id)
+    };
 
     if matched_app.is_none() && matched_stack.is_none() {
         return None;
@@ -950,6 +980,96 @@ mod tests {
         assert_eq!(fp.runtime_size_bytes, 512);
         assert!(fp.total_size_bytes >= 512);
         assert!(!fp.relocation_items.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_app_footprint_has_zero_cross_app_contamination() {
+        let root = make_temp_test_dir("fp_isolation");
+        let dir_a = root.join("Demo");
+        let dir_b = root.join("DemoPro");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("a.exe"), vec![1u8; 128]).unwrap();
+        std::fs::write(dir_b.join("b.exe"), vec![2u8; 2048]).unwrap();
+
+        let app_a = InstalledApp {
+            id: "demo-app-a".to_string(),
+            name: "CloneBoxUniqueAlphaApp".to_string(),
+            version: "1.0".to_string(),
+            publisher: "VendorA".to_string(),
+            install_location: dir_a.to_string_lossy().to_string(),
+            display_icon: String::new(),
+            icon_base64: None,
+            uninstall_string: Some("unins000.exe".to_string()),
+            estimated_size_bytes: 128,
+            install_date: None,
+            category: AppCategory::App,
+            registry_key: None,
+            linked_app_ids: vec![],
+            recipe_id: None,
+            app_group: "apps".to_string(),
+            is_running: false,
+        };
+        let app_b = InstalledApp {
+            id: "demo-app-b".to_string(),
+            name: "CloneBoxUniqueBetaApp".to_string(),
+            version: "2.0".to_string(),
+            publisher: "VendorB".to_string(),
+            install_location: dir_b.to_string_lossy().to_string(),
+            display_icon: String::new(),
+            icon_base64: None,
+            uninstall_string: Some("unins000.exe".to_string()),
+            estimated_size_bytes: 2048,
+            install_date: None,
+            category: AppCategory::App,
+            registry_key: None,
+            linked_app_ids: vec![],
+            recipe_id: None,
+            app_group: "apps".to_string(),
+            is_running: false,
+        };
+
+        let fp_a = collect_app_footprint("demo-app-a", &[app_a.clone(), app_b.clone()], &[])
+            .expect("footprint for app A");
+        assert_eq!(fp_a.app_id, "demo-app-a");
+        assert_eq!(fp_a.app_name, "CloneBoxUniqueAlphaApp");
+        assert_eq!(fp_a.runtime_size_bytes, 128);
+        assert_eq!(
+            fp_a.install_location.as_deref(),
+            Some(dir_a.to_string_lossy().as_ref())
+        );
+        assert!(fp_a
+            .relocation_items
+            .iter()
+            .all(|r| !r.path.contains("DemoPro")));
+        assert!(collect_app_footprint("", &[app_a, app_b], &[]).is_none());
+
+        let env_list = vec![
+            EnvVarEntry {
+                scope: "user".to_string(),
+                name: "OTHER_APP_HOME".to_string(),
+                value: dir_b.to_string_lossy().to_string(),
+                is_path_list: false,
+                matched_tokens: vec![],
+            },
+            EnvVarEntry {
+                scope: "user".to_string(),
+                name: "ALPHA_HOME".to_string(),
+                value: dir_a.to_string_lossy().to_string(),
+                is_path_list: false,
+                matched_tokens: vec![],
+            },
+        ];
+        let matched_envs = match_env_vars_for_target(
+            &env_list,
+            "CloneBoxUniqueAlphaApp",
+            Some(dir_a.to_string_lossy().as_ref()),
+            &[],
+        );
+        assert_eq!(matched_envs.len(), 1);
+        assert_eq!(matched_envs[0].name, "ALPHA_HOME");
 
         let _ = std::fs::remove_dir_all(&root);
     }

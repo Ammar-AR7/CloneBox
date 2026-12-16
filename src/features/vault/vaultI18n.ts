@@ -68,6 +68,7 @@ export const vaultTexts = {
       encrypted: 'مشفّرة',
       plain: 'عادية',
       sfxReady: 'يتوفر SFX .exe',
+      standaloneSfx: 'SFX .exe مستقل',
       apps: 'برامج',
       layers: 'طبقات',
       actions: {
@@ -157,6 +158,7 @@ export const vaultTexts = {
       encrypted: 'Encrypted',
       plain: 'Standard',
       sfxReady: 'SFX .exe Ready',
+      standaloneSfx: 'Standalone .exe',
       apps: 'apps',
       layers: 'layers',
       actions: {

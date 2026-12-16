@@ -43,7 +43,7 @@ pub struct DevStackRecipe {
     pub app_match_keywords: Vec<String>,
 }
 
-/// Returns all 7 built-in JSON-serializable Dev Stack recipes.
+/// Returns all 21 built-in JSON-serializable Dev Stack recipes.
 pub fn builtin_recipes() -> Vec<DevStackRecipe> {
     vec![
         DevStackRecipe {
@@ -521,7 +521,7 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
             executable_probes: vec!["git".to_string(), "wt".to_string()],
             version_command: Some(("git".to_string(), vec!["--version".to_string()])),
             root_env_vars: vec![],
-            candidate_root_paths: vec![r"%USERPROFILE%".to_string()],
+            candidate_root_paths: vec![],
             heavy_dirs: vec![
                 HeavyDirRecipe {
                     id: "dotfile_gitconfig".to_string(),
@@ -585,6 +585,622 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
             linked_stack_ids: vec![],
             app_match_keywords: vec!["git".to_string(), "windows terminal".to_string()],
         },
+        DevStackRecipe {
+            id: "dotnet".to_string(),
+            name: ".NET SDK & NuGet".to_string(),
+            description: ".NET SDKs, global tools, and NuGet package & HTTP v3 caches"
+                .to_string(),
+            icon_key: "dotnet".to_string(),
+            executable_probes: vec!["dotnet".to_string()],
+            version_command: Some(("dotnet".to_string(), vec!["--version".to_string()])),
+            root_env_vars: vec!["DOTNET_ROOT".to_string(), "DOTNET_ROOT(x86)".to_string()],
+            candidate_root_paths: vec![
+                r"%ProgramFiles%\dotnet".to_string(),
+                r"%USERPROFILE%\.dotnet".to_string(),
+            ],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "dotnet_nuget_packages".to_string(),
+                    label: "NuGet Packages Cache".to_string(),
+                    path_template: r"%USERPROFILE%\.nuget\packages".to_string(),
+                    env_var_name: Some("NUGET_PACKAGES".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Downloaded NuGet package cache".to_string(),
+                    is_cache: true,
+                },
+                HeavyDirRecipe {
+                    id: "dotnet_nuget_v3".to_string(),
+                    label: "NuGet HTTP v3 Cache".to_string(),
+                    path_template: r"%LOCALAPPDATA%\NuGet\v3-cache".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "NuGet feed HTTP v3 cache".to_string(),
+                    is_cache: true,
+                },
+                HeavyDirRecipe {
+                    id: "dotnet_tools".to_string(),
+                    label: ".NET Global Tools".to_string(),
+                    path_template: r"%USERPROFILE%\.dotnet\tools".to_string(),
+                    env_var_name: Some("DOTNET_CLI_HOME".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Globally installed dotnet CLI tools".to_string(),
+                    is_cache: false,
+                },
+            ],
+            env_var_names: vec![
+                "DOTNET_ROOT".to_string(),
+                "DOTNET_ROOT(x86)".to_string(),
+                "NUGET_PACKAGES".to_string(),
+                "DOTNET_CLI_HOME".to_string(),
+                "DOTNET_CLI_TELEMETRY_OPTOUT".to_string(),
+            ],
+            linked_stack_ids: vec![
+                "visual_studio".to_string(),
+                "vscode".to_string(),
+                "dev_dotfiles".to_string(),
+            ],
+            app_match_keywords: vec![
+                ".net sdk".to_string(),
+                "microsoft .net".to_string(),
+                "dotnet".to_string(),
+            ],
+        },
+        DevStackRecipe {
+            id: "java_jdk".to_string(),
+            name: "Java / JDK & Maven".to_string(),
+            description: "Java Development Kits (Temurin/OpenJDK/Oracle), Maven local repo, and Gradle cache"
+                .to_string(),
+            icon_key: "java_jdk".to_string(),
+            executable_probes: vec!["java".to_string(), "javac".to_string(), "mvn".to_string()],
+            version_command: Some(("java".to_string(), vec!["-version".to_string()])),
+            root_env_vars: vec![
+                "JAVA_HOME".to_string(),
+                "JDK_HOME".to_string(),
+                "M2_HOME".to_string(),
+                "MAVEN_HOME".to_string(),
+            ],
+            candidate_root_paths: vec![
+                r"%ProgramFiles%\Java".to_string(),
+                r"%ProgramFiles%\Eclipse Adoptium".to_string(),
+                r"%ProgramFiles%\Microsoft".to_string(),
+                r"%ProgramFiles%\Zulu".to_string(),
+            ],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "maven_repo".to_string(),
+                    label: "Maven Local Repository (~/.m2)".to_string(),
+                    path_template: r"%USERPROFILE%\.m2\repository".to_string(),
+                    env_var_name: Some("MAVEN_REPO_LOCAL".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Maven downloaded JARs and POM artifacts".to_string(),
+                    is_cache: true,
+                },
+                HeavyDirRecipe {
+                    id: "java_gradle_cache".to_string(),
+                    label: "Gradle Cache (~/.gradle)".to_string(),
+                    path_template: r"%USERPROFILE%\.gradle".to_string(),
+                    env_var_name: Some("GRADLE_USER_HOME".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Gradle build wrappers and dependency cache".to_string(),
+                    is_cache: true,
+                },
+            ],
+            env_var_names: vec![
+                "JAVA_HOME".to_string(),
+                "JDK_HOME".to_string(),
+                "M2_HOME".to_string(),
+                "MAVEN_HOME".to_string(),
+                "GRADLE_USER_HOME".to_string(),
+            ],
+            linked_stack_ids: vec![
+                "flutter".to_string(),
+                "android_sdk".to_string(),
+                "android_studio".to_string(),
+                "jetbrains".to_string(),
+            ],
+            app_match_keywords: vec![
+                "jdk".to_string(),
+                "openjdk".to_string(),
+                "temurin".to_string(),
+                "adoptium".to_string(),
+                "zulu".to_string(),
+                "java".to_string(),
+                "maven".to_string(),
+            ],
+        },
+        DevStackRecipe {
+            id: "golang".to_string(),
+            name: "Go (Golang)".to_string(),
+            description: "Go compiler toolchain, module cache (GOMODCACHE), and build cache"
+                .to_string(),
+            icon_key: "golang".to_string(),
+            executable_probes: vec!["go".to_string()],
+            version_command: Some(("go".to_string(), vec!["version".to_string()])),
+            root_env_vars: vec!["GOROOT".to_string(), "GOPATH".to_string()],
+            candidate_root_paths: vec![r"%ProgramFiles%\Go".to_string(), r"C:\Go".to_string()],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "go_mod_cache".to_string(),
+                    label: "Go Module Cache".to_string(),
+                    path_template: r"%USERPROFILE%\go\pkg\mod".to_string(),
+                    env_var_name: Some("GOMODCACHE".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Downloaded Go module dependencies".to_string(),
+                    is_cache: true,
+                },
+                HeavyDirRecipe {
+                    id: "go_build_cache".to_string(),
+                    label: "Go Build Cache".to_string(),
+                    path_template: r"%LOCALAPPDATA%\go-build".to_string(),
+                    env_var_name: Some("GOCACHE".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Compiled Go build artifacts cache".to_string(),
+                    is_cache: true,
+                },
+            ],
+            env_var_names: vec![
+                "GOROOT".to_string(),
+                "GOPATH".to_string(),
+                "GOMODCACHE".to_string(),
+                "GOCACHE".to_string(),
+                "GOBIN".to_string(),
+            ],
+            linked_stack_ids: vec!["vscode".to_string(), "dev_dotfiles".to_string()],
+            app_match_keywords: vec!["go programming language".to_string(), "golang".to_string()],
+        },
+        DevStackRecipe {
+            id: "php_web".to_string(),
+            name: "PHP / Composer / Laragon / XAMPP".to_string(),
+            description: "PHP runtime, Composer global packages/cache, and local Laragon/XAMPP stacks"
+                .to_string(),
+            icon_key: "php_web".to_string(),
+            executable_probes: vec!["php".to_string(), "composer".to_string()],
+            version_command: Some(("php".to_string(), vec!["-v".to_string()])),
+            root_env_vars: vec!["PHP_HOME".to_string(), "COMPOSER_HOME".to_string()],
+            candidate_root_paths: vec![
+                r"C:\laragon".to_string(),
+                r"C:\xampp".to_string(),
+                r"C:\php".to_string(),
+            ],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "composer_home".to_string(),
+                    label: "Composer Global Config".to_string(),
+                    path_template: r"%APPDATA%\Composer".to_string(),
+                    env_var_name: Some("COMPOSER_HOME".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Global Composer packages and auth.json".to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "composer_cache".to_string(),
+                    label: "Composer Package Cache".to_string(),
+                    path_template: r"%LOCALAPPDATA%\Composer".to_string(),
+                    env_var_name: Some("COMPOSER_CACHE_DIR".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Cached PHP Composer archives".to_string(),
+                    is_cache: true,
+                },
+            ],
+            env_var_names: vec![
+                "COMPOSER_HOME".to_string(),
+                "COMPOSER_CACHE_DIR".to_string(),
+                "PHP_HOME".to_string(),
+            ],
+            linked_stack_ids: vec![
+                "node_nodered".to_string(),
+                "vscode".to_string(),
+                "databases".to_string(),
+            ],
+            app_match_keywords: vec![
+                "laragon".to_string(),
+                "xampp".to_string(),
+                "wamp".to_string(),
+                "php".to_string(),
+                "composer".to_string(),
+            ],
+        },
+        DevStackRecipe {
+            id: "docker".to_string(),
+            name: "Docker Desktop & Containers".to_string(),
+            description: "Docker CLI config, plugins, and Docker Desktop WSL2 data stores"
+                .to_string(),
+            icon_key: "docker".to_string(),
+            executable_probes: vec!["docker".to_string()],
+            version_command: Some(("docker".to_string(), vec!["--version".to_string()])),
+            root_env_vars: vec!["DOCKER_CONFIG".to_string()],
+            candidate_root_paths: vec![r"%ProgramFiles%\Docker\Docker".to_string()],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "docker_config".to_string(),
+                    label: "Docker Config (~/.docker)".to_string(),
+                    path_template: r"%USERPROFILE%\.docker".to_string(),
+                    env_var_name: Some("DOCKER_CONFIG".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Docker CLI contexts, config.json, and CLI plugins"
+                        .to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "docker_wsl_data".to_string(),
+                    label: "Docker Desktop WSL Data".to_string(),
+                    path_template: r"%LOCALAPPDATA%\Docker\wsl".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Pinned,
+                    description: "Docker Desktop WSL2 virtual disk images (vhdx)".to_string(),
+                    is_cache: false,
+                },
+            ],
+            env_var_names: vec!["DOCKER_CONFIG".to_string(), "DOCKER_HOST".to_string()],
+            linked_stack_ids: vec!["dev_dotfiles".to_string()],
+            app_match_keywords: vec!["docker desktop".to_string(), "docker".to_string()],
+        },
+        DevStackRecipe {
+            id: "cpp_toolchain".to_string(),
+            name: "C/C++ (CMake / MSYS2 / vcpkg)".to_string(),
+            description: "CMake, MinGW/MSYS2 toolchains, and vcpkg package/binary caches"
+                .to_string(),
+            icon_key: "cpp_toolchain".to_string(),
+            executable_probes: vec![
+                "cmake".to_string(),
+                "g++".to_string(),
+                "gcc".to_string(),
+                "vcpkg".to_string(),
+            ],
+            version_command: Some(("cmake".to_string(), vec!["--version".to_string()])),
+            root_env_vars: vec!["VCPKG_ROOT".to_string(), "MINGW_HOME".to_string()],
+            candidate_root_paths: vec![
+                r"C:\msys64".to_string(),
+                r"C:\vcpkg".to_string(),
+                r"%ProgramFiles%\CMake".to_string(),
+            ],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "vcpkg_cache".to_string(),
+                    label: "vcpkg Binary Cache".to_string(),
+                    path_template: r"%LOCALAPPDATA%\vcpkg".to_string(),
+                    env_var_name: Some("VCPKG_DEFAULT_BINARY_CACHE".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "vcpkg compiled binary & archive cache".to_string(),
+                    is_cache: true,
+                },
+                HeavyDirRecipe {
+                    id: "vcpkg_root".to_string(),
+                    label: "vcpkg Root".to_string(),
+                    path_template: r"C:\vcpkg".to_string(),
+                    env_var_name: Some("VCPKG_ROOT".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "vcpkg ports and installed packages".to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "msys2_root".to_string(),
+                    label: "MSYS2 / MinGW64".to_string(),
+                    path_template: r"C:\msys64".to_string(),
+                    env_var_name: Some("MINGW_HOME".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "MSYS2 pacman packages and MinGW compilers".to_string(),
+                    is_cache: false,
+                },
+            ],
+            env_var_names: vec![
+                "VCPKG_ROOT".to_string(),
+                "MINGW_HOME".to_string(),
+                "VCPKG_DEFAULT_BINARY_CACHE".to_string(),
+                "CMAKE_PREFIX_PATH".to_string(),
+            ],
+            linked_stack_ids: vec!["visual_studio".to_string(), "vscode".to_string()],
+            app_match_keywords: vec![
+                "cmake".to_string(),
+                "msys2".to_string(),
+                "mingw".to_string(),
+                "llvm".to_string(),
+                "vcpkg".to_string(),
+            ],
+        },
+        DevStackRecipe {
+            id: "visual_studio".to_string(),
+            name: "Visual Studio IDE".to_string(),
+            description: "Microsoft Visual Studio 2022/2019 IDE, components cache, and local settings"
+                .to_string(),
+            icon_key: "visual_studio".to_string(),
+            executable_probes: vec!["devenv".to_string()],
+            version_command: None,
+            root_env_vars: vec!["VSINSTALLDIR".to_string(), "VCINSTALLDIR".to_string()],
+            candidate_root_paths: vec![
+                r"%ProgramFiles%\Microsoft Visual Studio\2022".to_string(),
+                r"%ProgramFiles%\Microsoft Visual Studio\2019".to_string(),
+                r"%ProgramFiles(x86)%\Microsoft Visual Studio\2019".to_string(),
+            ],
+            heavy_dirs: vec![HeavyDirRecipe {
+                id: "vs_local_data".to_string(),
+                label: "Visual Studio Local Cache".to_string(),
+                path_template: r"%LOCALAPPDATA%\Microsoft\VisualStudio".to_string(),
+                env_var_name: None,
+                safety: RelocationSafety::Relocatable,
+                description: "Visual Studio extensions metadata and component cache".to_string(),
+                is_cache: true,
+            }],
+            env_var_names: vec!["VSINSTALLDIR".to_string(), "VCINSTALLDIR".to_string()],
+            linked_stack_ids: vec!["dotnet".to_string(), "cpp_toolchain".to_string()],
+            app_match_keywords: vec![
+                "visual studio 2022".to_string(),
+                "visual studio 2019".to_string(),
+                "visual studio community".to_string(),
+                "visual studio professional".to_string(),
+                "visual studio enterprise".to_string(),
+            ],
+        },
+        DevStackRecipe {
+            id: "jetbrains".to_string(),
+            name: "JetBrains IDEs".to_string(),
+            description: "IntelliJ IDEA, PyCharm, WebStorm, Rider, CLion, GoLand, and Toolbox"
+                .to_string(),
+            icon_key: "jetbrains".to_string(),
+            executable_probes: vec![
+                "idea64".to_string(),
+                "pycharm64".to_string(),
+                "webstorm64".to_string(),
+                "clion64".to_string(),
+                "rider64".to_string(),
+                "goland64".to_string(),
+            ],
+            version_command: None,
+            root_env_vars: vec![],
+            candidate_root_paths: vec![r"%LOCALAPPDATA%\JetBrains\Toolbox".to_string()],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "jetbrains_config".to_string(),
+                    label: "JetBrains IDE Config & Plugins".to_string(),
+                    path_template: r"%APPDATA%\JetBrains".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "JetBrains IDE settings, keymaps, and plugins".to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "jetbrains_cache".to_string(),
+                    label: "JetBrains IDE System Cache".to_string(),
+                    path_template: r"%LOCALAPPDATA%\JetBrains".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "JetBrains IDE indexes, caches, and logs".to_string(),
+                    is_cache: true,
+                },
+            ],
+            env_var_names: vec!["JETBRAINS_CLIENT_JDK".to_string()],
+            linked_stack_ids: vec![
+                "java_jdk".to_string(),
+                "python".to_string(),
+                "dotnet".to_string(),
+                "node_nodered".to_string(),
+            ],
+            app_match_keywords: vec![
+                "jetbrains".to_string(),
+                "intellij".to_string(),
+                "pycharm".to_string(),
+                "webstorm".to_string(),
+                "clion".to_string(),
+                "rider".to_string(),
+                "goland".to_string(),
+                "phpstorm".to_string(),
+                "datagrip".to_string(),
+            ],
+        },
+        DevStackRecipe {
+            id: "git_cli".to_string(),
+            name: "Git & GitHub CLI".to_string(),
+            description: "Git for Windows, GitHub CLI (gh), .gitconfig, and SSH keys (~/.ssh)"
+                .to_string(),
+            icon_key: "git_cli".to_string(),
+            executable_probes: vec!["git".to_string(), "gh".to_string()],
+            version_command: Some(("git".to_string(), vec!["--version".to_string()])),
+            root_env_vars: vec![],
+            candidate_root_paths: vec![r"%ProgramFiles%\Git".to_string()],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "git_cli_gitconfig".to_string(),
+                    label: "Global .gitconfig".to_string(),
+                    path_template: r"%USERPROFILE%\.gitconfig".to_string(),
+                    env_var_name: Some("GIT_CONFIG_GLOBAL".to_string()),
+                    safety: RelocationSafety::Pinned,
+                    description: "Global Git configuration and aliases".to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "gh_cli_config".to_string(),
+                    label: "GitHub CLI Config".to_string(),
+                    path_template: r"%APPDATA%\GitHub CLI".to_string(),
+                    env_var_name: Some("GH_CONFIG_DIR".to_string()),
+                    safety: RelocationSafety::Relocatable,
+                    description: "GitHub CLI hosts and auth configuration".to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "git_ssh_keys".to_string(),
+                    label: "SSH Keys & Config (~/.ssh)".to_string(),
+                    path_template: r"%USERPROFILE%\.ssh".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Pinned,
+                    description: "SSH keys, config, and known_hosts".to_string(),
+                    is_cache: false,
+                },
+            ],
+            env_var_names: vec![
+                "GIT_CONFIG_GLOBAL".to_string(),
+                "GH_CONFIG_DIR".to_string(),
+                "GIT_SSH".to_string(),
+            ],
+            linked_stack_ids: vec!["dev_dotfiles".to_string()],
+            app_match_keywords: vec!["git for windows".to_string(), "github cli".to_string()],
+        },
+        DevStackRecipe {
+            id: "cursor_ide".to_string(),
+            name: "Cursor AI IDE".to_string(),
+            description: "Cursor editor settings, rules, extensions, and local workspace state"
+                .to_string(),
+            icon_key: "cursor_ide".to_string(),
+            executable_probes: vec!["cursor".to_string()],
+            version_command: None,
+            root_env_vars: vec![],
+            candidate_root_paths: vec![r"%LOCALAPPDATA%\Programs\cursor".to_string()],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "cursor_user_data".to_string(),
+                    label: "Cursor Settings & Profiles".to_string(),
+                    path_template: r"%APPDATA%\Cursor\User".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "Cursor settings.json, keybindings, and profiles".to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "cursor_extensions".to_string(),
+                    label: "Cursor Extensions".to_string(),
+                    path_template: r"%USERPROFILE%\.cursor\extensions".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "Installed Cursor extensions".to_string(),
+                    is_cache: false,
+                },
+            ],
+            env_var_names: vec![],
+            linked_stack_ids: vec!["vscode".to_string(), "dev_dotfiles".to_string()],
+            app_match_keywords: vec!["cursor".to_string()],
+        },
+        DevStackRecipe {
+            id: "ruby".to_string(),
+            name: "Ruby & Gems".to_string(),
+            description: "RubyInstaller runtime, Bundler, and local RubyGems cache".to_string(),
+            icon_key: "ruby".to_string(),
+            executable_probes: vec!["ruby".to_string(), "gem".to_string(), "bundle".to_string()],
+            version_command: Some(("ruby".to_string(), vec!["-v".to_string()])),
+            root_env_vars: vec!["RUBY_HOME".to_string(), "GEM_HOME".to_string()],
+            candidate_root_paths: vec![
+                r"C:\Ruby33-x64".to_string(),
+                r"C:\Ruby32-x64".to_string(),
+                r"C:\Ruby31-x64".to_string(),
+            ],
+            heavy_dirs: vec![HeavyDirRecipe {
+                id: "ruby_gems".to_string(),
+                label: "Ruby Gems (~/.gem)".to_string(),
+                path_template: r"%USERPROFILE%\.gem".to_string(),
+                env_var_name: Some("GEM_HOME".to_string()),
+                safety: RelocationSafety::RelocatableWithRemap,
+                description: "Installed user Ruby gems and spec cache".to_string(),
+                is_cache: true,
+            }],
+            env_var_names: vec![
+                "GEM_HOME".to_string(),
+                "GEM_PATH".to_string(),
+                "RUBYOPT".to_string(),
+            ],
+            linked_stack_ids: vec!["vscode".to_string()],
+            app_match_keywords: vec!["ruby".to_string(), "rubyinstaller".to_string()],
+        },
+        DevStackRecipe {
+            id: "databases".to_string(),
+            name: "Local DB Tools (Postgres / MySQL / MongoDB / SQLite)".to_string(),
+            description: "Local database engines, CLI clients (psql/mysql/mongosh), and pgAdmin profiles"
+                .to_string(),
+            icon_key: "databases".to_string(),
+            executable_probes: vec![
+                "psql".to_string(),
+                "mysql".to_string(),
+                "mongosh".to_string(),
+                "sqlite3".to_string(),
+            ],
+            version_command: Some(("psql".to_string(), vec!["--version".to_string()])),
+            root_env_vars: vec!["PGDATA".to_string(), "MYSQL_HOME".to_string()],
+            candidate_root_paths: vec![
+                r"%ProgramFiles%\PostgreSQL".to_string(),
+                r"%ProgramFiles%\MySQL".to_string(),
+                r"%ProgramFiles%\MongoDB".to_string(),
+            ],
+            heavy_dirs: vec![HeavyDirRecipe {
+                id: "pgadmin_data".to_string(),
+                label: "pgAdmin Config & Servers".to_string(),
+                path_template: r"%APPDATA%\pgAdmin".to_string(),
+                env_var_name: None,
+                safety: RelocationSafety::Relocatable,
+                description: "Saved pgAdmin server connections and query history".to_string(),
+                is_cache: false,
+            }],
+            env_var_names: vec![
+                "PGDATA".to_string(),
+                "MYSQL_HOME".to_string(),
+                "MONGO_URI".to_string(),
+            ],
+            linked_stack_ids: vec![
+                "docker".to_string(),
+                "php_web".to_string(),
+                "dotnet".to_string(),
+            ],
+            app_match_keywords: vec![
+                "postgresql".to_string(),
+                "pgadmin".to_string(),
+                "mysql".to_string(),
+                "mongodb".to_string(),
+                "dbeaver".to_string(),
+                "sqlite".to_string(),
+            ],
+        },
+        DevStackRecipe {
+            id: "gamedev".to_string(),
+            name: "Game Dev Engines (Unity / Godot / Unreal)".to_string(),
+            description: "Unity Hub, Unity asset/package caches, Godot templates, and Unreal Engine"
+                .to_string(),
+            icon_key: "gamedev".to_string(),
+            executable_probes: vec!["godot".to_string(), "godot4".to_string()],
+            version_command: None,
+            root_env_vars: vec!["UE_ROOT".to_string()],
+            candidate_root_paths: vec![
+                r"%ProgramFiles%\Unity Hub".to_string(),
+                r"%ProgramFiles%\Epic Games\UE_5.4".to_string(),
+                r"%ProgramFiles%\Epic Games\UE_5.3".to_string(),
+            ],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "unity_hub_data".to_string(),
+                    label: "Unity Hub Config".to_string(),
+                    path_template: r"%APPDATA%\UnityHub".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "Unity Hub editor registry and project history".to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "unity_cache".to_string(),
+                    label: "Unity Asset & Package Cache".to_string(),
+                    path_template: r"%LOCALAPPDATA%\Unity\cache".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "Unity UPM package and asset store cache".to_string(),
+                    is_cache: true,
+                },
+                HeavyDirRecipe {
+                    id: "godot_data".to_string(),
+                    label: "Godot Settings & Templates".to_string(),
+                    path_template: r"%APPDATA%\Godot".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "Godot editor settings and export templates".to_string(),
+                    is_cache: false,
+                },
+            ],
+            env_var_names: vec!["UE_ROOT".to_string()],
+            linked_stack_ids: vec![
+                "dotnet".to_string(),
+                "visual_studio".to_string(),
+                "cpp_toolchain".to_string(),
+            ],
+            app_match_keywords: vec![
+                "unity hub".to_string(),
+                "unity".to_string(),
+                "godot".to_string(),
+                "unreal engine".to_string(),
+            ],
+        },
     ]
 }
 
@@ -619,6 +1235,8 @@ pub fn classify_relocation_safety(
         || lower.ends_with("debug.keystore")
         || lower.ends_with("settings.json")
         || lower.ends_with("_profile.ps1")
+        || lower.contains(r"\.ssh")
+        || lower.contains(r"\docker\wsl")
     {
         return RelocationSafety::Pinned;
     }
@@ -631,6 +1249,11 @@ pub fn classify_relocation_safety(
         || lower.contains(r"\.gradle")
         || lower.contains(r"\npm-cache")
         || lower.contains(r"\pip\cache")
+        || lower.contains(r"\.nuget\packages")
+        || lower.contains(r"\.m2\repository")
+        || lower.contains(r"\go\pkg\mod")
+        || lower.contains(r"\go-build")
+        || lower.contains(r"\vcpkg")
         || lower.contains(r"\program files")
     {
         return RelocationSafety::RelocatableWithRemap;
@@ -746,6 +1369,41 @@ pub fn expand_path_template(template: &str) -> String {
     out
 }
 
+/// Returns true only if `path` is an existing non-empty file or a directory containing at least one entry.
+pub fn dir_has_real_content(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.is_file() {
+        return meta.len() > 0;
+    }
+    if !meta.is_dir() {
+        return false;
+    }
+    std::fs::read_dir(path)
+        .map(|mut rd| rd.next().is_some())
+        .unwrap_or(false)
+}
+
+fn is_windowsapps_alias_stub(candidate: &Path) -> bool {
+    let lower = candidate.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    if lower.contains(r"\microsoft\windowsapps\") {
+        if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+            if meta.len() == 0 {
+                return true;
+            }
+        }
+        // Python / wt / etc. App Execution Aliases live under WindowsApps; ignore python/python3 stubs there
+        if let Some(fname) = candidate.file_name().and_then(|n| n.to_str()) {
+            let f_lower = fname.to_ascii_lowercase();
+            if f_lower.starts_with("python") || f_lower.starts_with("pip") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn find_executable_in_path(exe: &str) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
     let exts: Vec<String> = if cfg!(target_os = "windows") {
@@ -762,7 +1420,7 @@ fn find_executable_in_path(exe: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(&path_env) {
         for ext in &exts {
             let candidate = dir.join(format!("{}{}", exe, ext));
-            if candidate.is_file() {
+            if candidate.is_file() && !is_windowsapps_alias_stub(&candidate) {
                 return Some(candidate);
             }
         }
@@ -790,10 +1448,18 @@ fn run_command_with_timeout(program: &str, args: &[&str], timeout_ms: u64) -> Op
 
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take();
-    let reader_handle = stdout.map(|mut out| {
+    let stderr = child.stderr.take();
+    let out_handle = stdout.map(|mut out| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_handle = stderr.map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
             buf
         })
     });
@@ -803,11 +1469,15 @@ fn run_command_with_timeout(program: &str, args: &[&str], timeout_ms: u64) -> Op
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let bytes = reader_handle
-                    .and_then(|h| h.join().ok())
-                    .unwrap_or_default();
-                if status.success() || !bytes.is_empty() {
-                    return Some(String::from_utf8_lossy(&bytes).trim().to_string());
+                let out_bytes = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let err_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let primary = if !out_bytes.is_empty() {
+                    out_bytes
+                } else {
+                    err_bytes
+                };
+                if status.success() || !primary.is_empty() {
+                    return Some(String::from_utf8_lossy(&primary).trim().to_string());
                 }
                 return None;
             }
@@ -841,13 +1511,68 @@ fn extract_clean_version(raw: &str) -> Option<String> {
     Some(first_line.chars().take(32).collect())
 }
 
+fn is_valid_candidate_root(recipe_id: &str, path: &Path) -> bool {
+    if !dir_has_real_content(path) {
+        return false;
+    }
+    match recipe_id {
+        "java_jdk" => {
+            // `C:\Program Files\Microsoft` always exists; only count if it actually holds a `jdk*` dir with `bin/java.exe`
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            if lower.ends_with(r"\microsoft") {
+                return std::fs::read_dir(path)
+                    .map(|rd| {
+                        rd.flatten().any(|e| {
+                            let p = e.path();
+                            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                            p.is_dir() && name.starts_with("jdk") && p.join("bin").join("java.exe").is_file()
+                        })
+                    })
+                    .unwrap_or(false);
+            }
+            std::fs::read_dir(path)
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        let p = e.path();
+                        p.join("bin").join("java.exe").is_file()
+                            || (p.is_dir() && dir_has_real_content(&p))
+                    })
+                })
+                .unwrap_or(false)
+        }
+        "visual_studio" => std::fs::read_dir(path)
+            .map(|rd| {
+                rd.flatten().any(|e| {
+                    let p = e.path();
+                    p.is_dir()
+                        && (p.join("Common7").join("IDE").join("devenv.exe").is_file()
+                            || dir_has_real_content(&p))
+                })
+            })
+            .unwrap_or(false),
+        "jetbrains" => {
+            // Toolbox dir must contain real apps/bin, not just an empty folder
+            dir_has_real_content(&path.join("apps")) || dir_has_real_content(&path.join("bin"))
+        }
+        "databases" => std::fs::read_dir(path)
+            .map(|rd| {
+                rd.flatten().any(|e| {
+                    let p = e.path();
+                    p.is_file() || (p.is_dir() && dir_has_real_content(&p))
+                })
+            })
+            .unwrap_or(false),
+        _ => true,
+    }
+}
+
 fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) -> DevStack {
     // 1. Resolve root_path from env vars, candidate paths, or PATH executable
     let mut root_path: Option<String> = None;
     for env_name in &recipe.root_env_vars {
         if let Ok(val) = std::env::var(env_name) {
             let trimmed = val.trim().to_string();
-            if !trimmed.is_empty() && Path::new(&trimmed).exists() {
+            if !trimmed.is_empty() && dir_has_real_content(Path::new(&trimmed)) {
                 root_path = Some(trimmed);
                 break;
             }
@@ -857,9 +1582,12 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
     if root_path.is_none() {
         for tmpl in &recipe.candidate_root_paths {
             let expanded = expand_path_template(tmpl);
-            if !expanded.is_empty() && Path::new(&expanded).exists() {
-                root_path = Some(expanded);
-                break;
+            if !expanded.is_empty() && !expanded.contains('%') {
+                let p = Path::new(&expanded);
+                if is_valid_candidate_root(&recipe.id, p) {
+                    root_path = Some(expanded);
+                    break;
+                }
             }
         }
     }
@@ -886,7 +1614,9 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
         }
     }
 
-    // 2. Resolve heavy dirs & sizes
+    let root_found = root_path.is_some();
+
+    // 2. Resolve heavy dirs & sizes (requiring real non-empty content for detection)
     let mut heavy_dirs: Vec<HeavyDirInfo> = Vec::new();
     let mut any_heavy_exists = false;
     for hd in &recipe.heavy_dirs {
@@ -898,11 +1628,11 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
             .unwrap_or_else(|| expand_path_template(&hd.path_template));
 
         let p = Path::new(&resolved_path);
-        let exists = p.exists();
-        if exists {
+        let has_content = !resolved_path.contains('%') && dir_has_real_content(p);
+        if has_content {
             any_heavy_exists = true;
         }
-        let size_bytes = if exists {
+        let size_bytes = if has_content {
             super::footprint::dir_size_safe(p)
         } else {
             0
@@ -919,7 +1649,13 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
         });
     }
 
-    let detected = exe_found || root_path.is_some() || any_heavy_exists;
+    // `dev_dotfiles` is only detected when at least one dotfile/config actually exists;
+    // `android_studio` & `jetbrains` & `visual_studio` refine detection in `resolve_dynamic_stack_dirs`.
+    let detected = if recipe.id == "dev_dotfiles" {
+        any_heavy_exists
+    } else {
+        exe_found || root_found || any_heavy_exists
+    };
 
     // 3. Probe version only when executable/root is detected (with short timeout)
     let version = if exe_found {
@@ -953,7 +1689,7 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
         .cloned()
         .collect();
 
-    DevStack {
+    let mut stack = DevStack {
         id: recipe.id.clone(),
         recipe_id: recipe.id.clone(),
         name: recipe.name.clone(),
@@ -966,27 +1702,77 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
         linked_stack_ids: recipe.linked_stack_ids.clone(),
         icon_key: recipe.icon_key.clone(),
         is_custom: false,
-    }
+    };
+
+    resolve_dynamic_stack_dirs(&mut stack, exe_found, root_found);
+    stack
 }
 
-/// Narrow `%APPDATA%\Google` / `%LOCALAPPDATA%\Google` specifically to `AndroidStudio*` folders when present
-/// so we don't accidentally include Chrome user data inside the Android Studio stack.
-fn resolve_android_studio_dirs(stack: &mut DevStack) {
-    if stack.recipe_id != "android_studio" {
-        return;
-    }
-    let mut refined: Vec<HeavyDirInfo> = Vec::new();
-    for hd in &stack.heavy_dirs {
-        if hd.id == "android_studio_config" || hd.id == "android_studio_cache" {
-            let parent = Path::new(&hd.path);
-            if parent.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(parent) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        let fname = entry.file_name().to_string_lossy().to_string();
-                        if p.is_dir() && fname.to_ascii_lowercase().starts_with("androidstudio") {
+/// Narrow shared vendor parent directories (`%APPDATA%\Google`, `%APPDATA%\JetBrains`,
+/// `%LOCALAPPDATA%\Microsoft\VisualStudio`, `PGDATA`) to concrete app-specific subdirectories
+/// so unrelated apps (e.g. Chrome under `Google`) or empty leftover folders NEVER trigger false positives.
+fn resolve_dynamic_stack_dirs(stack: &mut DevStack, exe_found: bool, root_found: bool) {
+    match stack.recipe_id.as_str() {
+        "android_studio" => {
+            let mut refined: Vec<HeavyDirInfo> = Vec::new();
+            let mut found_studio_dir = false;
+            for hd in &stack.heavy_dirs {
+                if hd.id == "android_studio_config" || hd.id == "android_studio_cache" {
+                    let parent = Path::new(&hd.path);
+                    if parent.is_dir() {
+                        if let Ok(entries) = std::fs::read_dir(parent) {
+                            for entry in entries.flatten() {
+                                let p = entry.path();
+                                let fname = entry.file_name().to_string_lossy().to_string();
+                                if p.is_dir()
+                                    && fname.to_ascii_lowercase().starts_with("androidstudio")
+                                    && dir_has_real_content(&p)
+                                {
+                                    refined.push(HeavyDirInfo {
+                                        id: format!("{}_{}", hd.id, fname.to_ascii_lowercase()),
+                                        label: format!("{} ({})", hd.label, fname),
+                                        path: p.to_string_lossy().to_string(),
+                                        size_bytes: super::footprint::dir_size_safe(&p),
+                                        safety: hd.safety,
+                                        env_var_name: hd.env_var_name.clone(),
+                                        description: hd.description.clone(),
+                                    });
+                                    found_studio_dir = true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    refined.push(hd.clone());
+                }
+            }
+            if !refined.is_empty() {
+                stack.heavy_dirs = refined;
+            }
+            stack.detected = exe_found || root_found || found_studio_dir;
+        }
+        "jetbrains" => {
+            let mut refined: Vec<HeavyDirInfo> = Vec::new();
+            let mut found_ide_dir = false;
+            for hd in &stack.heavy_dirs {
+                let parent = Path::new(&hd.path);
+                if parent.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(parent) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            let fname = entry.file_name().to_string_lossy().to_string();
+                            let lower = fname.to_ascii_lowercase();
+                            if !p.is_dir() || !dir_has_real_content(&p) {
+                                continue;
+                            }
+                            if lower == "toolbox"
+                                && !dir_has_real_content(&p.join("apps"))
+                                && !dir_has_real_content(&p.join("bin"))
+                            {
+                                continue;
+                            }
                             refined.push(HeavyDirInfo {
-                                id: format!("{}_{}", hd.id, fname.to_ascii_lowercase()),
+                                id: format!("{}_{}", hd.id, lower),
                                 label: format!("{} ({})", hd.label, fname),
                                 path: p.to_string_lossy().to_string(),
                                 size_bytes: super::footprint::dir_size_safe(&p),
@@ -994,17 +1780,61 @@ fn resolve_android_studio_dirs(stack: &mut DevStack) {
                                 env_var_name: hd.env_var_name.clone(),
                                 description: hd.description.clone(),
                             });
-                            stack.detected = true;
+                            found_ide_dir = true;
                         }
                     }
                 }
             }
-        } else {
-            refined.push(hd.clone());
+            if !refined.is_empty() {
+                stack.heavy_dirs = refined;
+            }
+            stack.detected = exe_found || root_found || found_ide_dir;
         }
-    }
-    if !refined.is_empty() {
-        stack.heavy_dirs = refined;
+        "java_jdk" => {
+            // `.gradle` is shared with Android/Flutter; only mark Java/JDK detected if a JDK, `java` CLI, or `.m2/repository` exists.
+            let has_maven_repo = stack
+                .heavy_dirs
+                .iter()
+                .any(|hd| hd.id == "maven_repo" && hd.size_bytes > 0);
+            stack.detected = exe_found || root_found || has_maven_repo;
+        }
+        "visual_studio" => {
+            let mut has_real_vs_instance = false;
+            for hd in &stack.heavy_dirs {
+                let p = Path::new(&hd.path);
+                if p.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(p) {
+                        has_real_vs_instance = entries.flatten().any(|e| {
+                            let ep = e.path();
+                            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                            ep.is_dir()
+                                && (name.starts_with("17.") || name.starts_with("16.") || name.starts_with("15."))
+                                && dir_has_real_content(&ep)
+                        });
+                    }
+                }
+            }
+            stack.detected = exe_found || root_found || has_real_vs_instance;
+        }
+        "databases" => {
+            if let Ok(pgdata) = std::env::var("PGDATA") {
+                let trimmed = pgdata.trim();
+                let p = Path::new(trimmed);
+                if !trimmed.is_empty() && dir_has_real_content(p) {
+                    stack.heavy_dirs.push(HeavyDirInfo {
+                        id: "pg_data_dir".to_string(),
+                        label: "PostgreSQL Data (PGDATA)".to_string(),
+                        path: trimmed.to_string(),
+                        size_bytes: super::footprint::dir_size_safe(p),
+                        safety: RelocationSafety::RelocatableWithRemap,
+                        env_var_name: Some("PGDATA".to_string()),
+                        description: Some("PostgreSQL database cluster directory".to_string()),
+                    });
+                    stack.detected = true;
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1128,11 +1958,7 @@ pub fn scan_dev_stacks_with_recipes() -> Vec<DevStack> {
             .iter()
             .map(|recipe| {
                 let env_ref = &all_env;
-                s.spawn(move || {
-                    let mut st = probe_single_recipe(recipe, env_ref);
-                    resolve_android_studio_dirs(&mut st);
-                    st
-                })
+                s.spawn(move || probe_single_recipe(recipe, env_ref))
             })
             .collect();
 
@@ -1257,7 +2083,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_recipes_include_all_seven_stacks_and_serialize_to_json() {
+    fn builtin_recipes_include_all_stacks_and_serialize_to_json() {
         let recipes = builtin_recipes();
         let ids: Vec<&str> = recipes.iter().map(|r| r.id.as_str()).collect();
         for expected in [
@@ -1269,10 +2095,32 @@ mod tests {
             "rust_cargo",
             "vscode",
             "dev_dotfiles",
+            "dotnet",
+            "java_jdk",
+            "golang",
+            "php_web",
+            "docker",
+            "cpp_toolchain",
+            "visual_studio",
+            "jetbrains",
+            "git_cli",
+            "cursor_ide",
+            "ruby",
+            "databases",
+            "gamedev",
         ] {
             assert!(ids.contains(&expected), "Missing recipe: {}", expected);
         }
-        assert_eq!(recipes.len(), 8);
+        assert_eq!(recipes.len(), 21);
+
+        let dotnet = recipes.iter().find(|r| r.id == "dotnet").unwrap();
+        assert_eq!(dotnet.icon_key, "dotnet");
+        assert!(dotnet.root_env_vars.contains(&"DOTNET_ROOT".to_string()));
+        assert!(dotnet
+            .heavy_dirs
+            .iter()
+            .any(|h| h.env_var_name.as_deref() == Some("NUGET_PACKAGES")));
+        assert!(dotnet.linked_stack_ids.contains(&"visual_studio".to_string()));
 
         let flutter = recipes.iter().find(|r| r.id == "flutter").unwrap();
         let flutter_dir_ids: Vec<&str> = flutter.heavy_dirs.iter().map(|h| h.id.as_str()).collect();
@@ -1297,7 +2145,49 @@ mod tests {
 
         let json = serde_json::to_string(&recipes).expect("serialize recipes");
         let parsed: Vec<DevStackRecipe> = serde_json::from_str(&json).expect("deserialize recipes");
-        assert_eq!(parsed.len(), 8);
+        assert_eq!(parsed.len(), 21);
+    }
+
+    #[test]
+    fn empty_parent_dirs_do_not_cause_false_positive_detection() {
+        let dir = std::env::temp_dir().join(format!(
+            "clonebox_empty_probe_test_{}",
+            std::process::id()
+        ));
+        let empty_sub = dir.join("EmptyIDE");
+        std::fs::create_dir_all(&empty_sub).unwrap();
+
+        assert!(!dir_has_real_content(&empty_sub));
+        assert!(!is_valid_candidate_root("jetbrains", &dir));
+        assert!(!is_valid_candidate_root("java_jdk", &empty_sub));
+
+        let fake_recipe = DevStackRecipe {
+            id: "fake_stack".to_string(),
+            name: "Fake Stack".to_string(),
+            description: "Should not detect empty dirs".to_string(),
+            icon_key: "fake".to_string(),
+            executable_probes: vec!["__clonebox_nonexistent_exe_999__".to_string()],
+            version_command: None,
+            root_env_vars: vec![],
+            candidate_root_paths: vec![empty_sub.to_string_lossy().to_string()],
+            heavy_dirs: vec![HeavyDirRecipe {
+                id: "empty_cache".to_string(),
+                label: "Empty Cache".to_string(),
+                path_template: empty_sub.to_string_lossy().to_string(),
+                env_var_name: None,
+                safety: RelocationSafety::Relocatable,
+                description: "Empty".to_string(),
+                is_cache: true,
+            }],
+            env_var_names: vec![],
+            linked_stack_ids: vec![],
+            app_match_keywords: vec![],
+        };
+
+        let probed = probe_single_recipe(&fake_recipe, &[]);
+        assert!(!probed.detected);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

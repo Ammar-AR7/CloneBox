@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import {
   ArrowLeft,
   ArrowRight,
@@ -34,14 +34,28 @@ export const PackPage: React.FC = () => {
   const copy = getPackCopy(language);
   const addToast = useJobStore((s) => s.addToast);
   const globalActiveJob = useJobStore((s) => s.activeJob);
+  const recentJobs = useJobStore((s) => s.recentJobs);
+  const packSession = useJobStore((s) => s.packSession ?? null);
+  const setPackSession = useJobStore((s) => s.setPackSession);
 
   const [initialHandoff] = useState(() => peekPackHandoff());
 
+  const hasActiveOrFinishedPackSession =
+    globalActiveJob?.jobType === 'pack' ||
+    Boolean(packSession?.inProgress) ||
+    (!initialHandoff && (Boolean(packSession?.result) || Boolean(packSession?.error)));
+
   useEffect(() => {
     clearPackHandoff();
+    if (initialHandoff && !packSession?.inProgress && globalActiveJob?.jobType !== 'pack') {
+      setPackSession?.(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const [currentStep, setCurrentStep] = useState<1 | 2 | 3 | 4>(1);
+  const [currentStep, setCurrentStep] = useState<1 | 2 | 3 | 4>(() =>
+    hasActiveOrFinishedPackSession ? 4 : 1
+  );
   const [handoffMode, setHandoffMode] = useState<'full' | 'memory_only'>(
     initialHandoff?.mode ?? 'full'
   );
@@ -85,8 +99,6 @@ export const PackPage: React.FC = () => {
 
   // Step 4 state
   const [localProgress, setLocalProgress] = useState<JobProgressEvent | null>(null);
-  const [packResult, setPackResult] = useState<PackResult | null>(null);
-  const [packError, setPackError] = useState<string | null>(null);
 
   // Catalog & Settings queries
   const settingsQuery = useQuery({
@@ -240,16 +252,39 @@ export const PackPage: React.FC = () => {
     return Array.from(set);
   }, [footprints, extraPaths, includeRuntime, includeCache, selectedMemorySubkeys]);
 
-  const packMutation = useMutation({
-    mutationFn: (config: PackConfig) => cloneboxApi.packBundle({ config }),
-    onSuccess: (res) => {
-      setPackResult(res);
-      setPackError(null);
-    },
-    onError: (err) => {
-      setPackError(err instanceof Error ? err.message : String(err));
-    },
-  });
+  const uncompressedBreakdown = useMemo(() => {
+    let runtimeBytes = 0;
+    let memoryBytes = 0;
+    let cacheBytes = 0;
+    for (const fp of footprints) {
+      if (includeRuntime) {
+        runtimeBytes += fp.runtimeSizeBytes || 0;
+      }
+      const selectedSubs = new Set(selectedMemorySubkeys[fp.appId] ?? []);
+      for (const mem of fp.memoryItems) {
+        if (selectedSubs.has(mem.subkey)) {
+          memoryBytes += mem.sizeBytes || 0;
+        }
+      }
+      if (includeCache) {
+        for (const c of fp.cachePaths) {
+          cacheBytes += c.sizeBytes || 0;
+        }
+      }
+    }
+    const totalBytes = runtimeBytes + memoryBytes + cacheBytes;
+    return { totalBytes, runtimeBytes, memoryBytes, cacheBytes };
+  }, [footprints, includeRuntime, selectedMemorySubkeys, includeCache]);
+
+  const isPackRunning = Boolean(packSession?.inProgress) || globalActiveJob?.jobType === 'pack';
+  const packResult: PackResult | null = packSession?.result ?? null;
+  const packError: string | null = packSession?.error ?? null;
+
+  useEffect(() => {
+    if (isPackRunning) {
+      setCurrentStep(4);
+    }
+  }, [isPackRunning]);
 
   const handlePackageNameChange = (name: string) => {
     userEditedNameRef.current = true;
@@ -302,16 +337,55 @@ export const PackPage: React.FC = () => {
       includeRuntimeSnapshot,
     };
 
-    setPackResult(null);
-    setPackError(null);
     setLocalProgress(null);
     setCurrentStep(4);
-    packMutation.mutate(config);
+    setPackSession?.({
+      inProgress: true,
+      packageName: config.packageName,
+      outputPath: config.outputPath,
+      result: null,
+      error: null,
+    });
+
+    void cloneboxApi
+      .packBundle({ config })
+      .then((res) => {
+        const store = useJobStore.getState();
+        store.setPackSession?.({
+          inProgress: false,
+          packageName: config.packageName,
+          outputPath: res.packagePath || config.outputPath,
+          result: res,
+          error: null,
+        });
+        store.addToast({
+          title: copy.step4.completedTitle,
+          description: res.packagePath,
+          variant: 'success',
+          route: '/pack',
+        });
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        const store = useJobStore.getState();
+        store.setPackSession?.({
+          inProgress: false,
+          packageName: config.packageName,
+          outputPath: config.outputPath,
+          result: null,
+          error: msg,
+        });
+        store.addToast({
+          title: copy.step4.failedTitle,
+          description: msg,
+          variant: 'danger',
+          route: '/pack',
+        });
+      });
   };
 
   const handleResetWizard = () => {
-    setPackResult(null);
-    setPackError(null);
+    setPackSession?.(null);
     setLocalProgress(null);
     setCurrentStep(1);
     setHandoffMode('full');
@@ -319,7 +393,10 @@ export const PackPage: React.FC = () => {
 
   const effectiveLiveProgress =
     localProgress ??
-    (globalActiveJob?.jobType === 'pack' ? globalActiveJob : null);
+    (globalActiveJob?.jobType === 'pack' ? globalActiveJob : null) ??
+    (packSession && !packSession.inProgress && packSession.error
+      ? recentJobs.find((j) => j.jobType === 'pack') ?? null
+      : null);
 
   return (
     <div className="space-y-4 pb-8 min-w-0">
@@ -357,7 +434,7 @@ export const PackPage: React.FC = () => {
             const isActive = currentStep === stepNum;
             const isDone = currentStep > stepNum || (stepNum === 4 && Boolean(packResult));
             const isClickable =
-              stepNum < currentStep && !packMutation.isPending && currentStep !== 4;
+              stepNum < currentStep && !isPackRunning && currentStep !== 4;
 
             return (
               <button
@@ -455,17 +532,24 @@ export const PackPage: React.FC = () => {
           exportSfxExe={exportSfxExe}
           onToggleExportSfx={setExportSfxExe}
           targetPathsForGuard={targetPathsForGuard}
+          uncompressedBreakdown={uncompressedBreakdown}
         />
       )}
 
       {currentStep === 4 && (
         <StepProgress
-          isPacking={packMutation.isPending}
+          isPacking={isPackRunning}
           liveProgress={effectiveLiveProgress}
           packResult={packResult}
           packError={packError}
+          packageName={packSession?.packageName}
+          outputPath={packSession?.outputPath}
           onRetry={startPacking}
-          onBackToSettings={() => setCurrentStep(3)}
+          onBackToSettings={() => {
+            setPackSession?.(null);
+            setLocalProgress(null);
+            setCurrentStep(canGoStep2 ? 3 : 1);
+          }}
           onResetWizard={handleResetWizard}
         />
       )}

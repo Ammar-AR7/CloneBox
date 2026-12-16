@@ -52,6 +52,8 @@ export const RestorePage: React.FC = () => {
   const navigate = useNavigate();
 
   const activeJob = useJobStore((s) => s.activeJob);
+  const restoreSession = useJobStore((s) => s.restoreSession ?? null);
+  const setRestoreSession = useJobStore((s) => s.setRestoreSession);
   const pendingPackagePath = useJobStore((s) => s.pendingPackagePath);
   const setPendingPackagePath = useJobStore((s) => s.setPendingPackagePath);
   const addToast = useJobStore((s) => s.addToast);
@@ -100,6 +102,22 @@ export const RestorePage: React.FC = () => {
   const [healthCheckResults, setHealthCheckResults] = useState<HealthCheckResult[]>([]);
   const [runningHealthChecks, setRunningHealthChecks] = useState(false);
 
+  const isRestoreJobActive =
+    activeJob?.jobType === 'restore' || activeJob?.jobType === 'cache_merge';
+  const isRestoringActive =
+    restoring || Boolean(restoreSession?.inProgress) || isRestoreJobActive;
+  const effectiveRestoreResult = restoreResult ?? restoreSession?.result ?? null;
+  const effectiveRestoreError = restoreError ?? restoreSession?.error ?? null;
+  const showPersistedExecutionView =
+    !inspection?.manifest &&
+    (isRestoringActive || Boolean(effectiveRestoreResult) || Boolean(effectiveRestoreError));
+
+  useEffect(() => {
+    if (isRestoringActive && inspection?.manifest) {
+      setCurrentStep(4);
+    }
+  }, [isRestoringActive, inspection?.manifest]);
+
   const handoffConsumedRef = useRef(false);
 
   const drivesQuery = useQuery({
@@ -136,6 +154,7 @@ export const RestorePage: React.FC = () => {
       setPreflightError(null);
       setRestoreResult(null);
       setRestoreError(null);
+      setRestoreSession?.(null);
       setHealthCheckResults([]);
       setHeavyDirOverrides({});
       setInstallRootOverrides({});
@@ -169,7 +188,7 @@ export const RestorePage: React.FC = () => {
         setConflictPolicy('overwrite_with_backup');
       }
     },
-    [applyModeDefaults]
+    [applyModeDefaults, setRestoreSession]
   );
 
   const loadAndInspectPackage = useCallback(
@@ -236,6 +255,9 @@ export const RestorePage: React.FC = () => {
         sessionStorage.removeItem(RESTORE_HANDOFF_KEY);
         const parsed = JSON.parse(raw) as RestoreHandoffPayload;
         if (parsed?.path) {
+          if (!isRestoreJobActive && !restoreSession?.inProgress) {
+            setRestoreSession?.(null);
+          }
           setPathInput(parsed.path);
           void loadAndInspectPackage(parsed.path, undefined, parsed.mode);
         }
@@ -243,16 +265,26 @@ export const RestorePage: React.FC = () => {
     } catch {
       // Ignore malformed sessionStorage payload
     }
-  }, [loadAndInspectPackage]);
+  }, [isRestoreJobActive, loadAndInspectPackage, restoreSession?.inProgress, setRestoreSession]);
 
   // Consume useJobStore.pendingPackagePath (from double-clicking .clonebox or IPC event)
   useEffect(() => {
     if (!pendingPackagePath) return;
     const target = pendingPackagePath;
     setPendingPackagePath(null);
+    if (!isRestoreJobActive && !restoreSession?.inProgress) {
+      setRestoreSession?.(null);
+    }
     setPathInput(target);
     void loadAndInspectPackage(target);
-  }, [pendingPackagePath, setPendingPackagePath, loadAndInspectPackage]);
+  }, [
+    isRestoreJobActive,
+    pendingPackagePath,
+    restoreSession?.inProgress,
+    setPendingPackagePath,
+    setRestoreSession,
+    loadAndInspectPackage,
+  ]);
 
   // Listen to Tauri native drag-drop events when available
   useEffect(() => {
@@ -273,7 +305,10 @@ export const RestorePage: React.FC = () => {
             setIsDraggingOver(false);
             const paths = event.payload.paths ?? [];
             const cloneboxFile =
-              paths.find((p) => p.toLowerCase().endsWith('.clonebox')) ?? paths[0];
+              paths.find((p) => {
+                const low = p.toLowerCase();
+                return low.endsWith('.clonebox') || low.endsWith('.exe');
+              }) ?? paths[0];
             if (cloneboxFile) {
               setPathInput(cloneboxFile);
               void loadAndInspectPackage(cloneboxFile);
@@ -376,39 +411,63 @@ export const RestorePage: React.FC = () => {
     setRestoreError(null);
     setHealthCheckResults([]);
 
+    const config = buildRestoreConfig();
+    setRestoreSession?.({
+      inProgress: true,
+      packagePath: config.packagePath,
+      result: null,
+      error: null,
+    });
+
     try {
-      const config = buildRestoreConfig();
       const res = await cloneboxApi.restoreBundle({ config });
       setRestoreResult(res);
       setHealthCheckResults(res.healthChecks ?? []);
+      const store = useJobStore.getState();
+      store.setRestoreSession?.({
+        inProgress: false,
+        packagePath: config.packagePath,
+        result: res,
+        error: null,
+      });
       if (res.success) {
-        addToast({
+        store.addToast({
           title: txt.step4.completedSuccess,
           description: `${res.restoredFilesCount} ${txt.step4.filesRestored}`,
           variant: 'success',
+          route: '/restore',
         });
       } else {
-        addToast({
+        store.addToast({
           title: txt.step4.completedFailed,
           description: res.rollbackMessage || res.error,
           variant: res.rolledBack ? 'warning' : 'danger',
+          route: '/restore',
         });
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setRestoreError(msg);
-      addToast({
+      const store = useJobStore.getState();
+      store.setRestoreSession?.({
+        inProgress: false,
+        packagePath: config.packagePath,
+        result: null,
+        error: msg,
+      });
+      store.addToast({
         title: t.common.error,
         description: msg,
         variant: 'danger',
+        route: '/restore',
       });
     } finally {
       setRestoring(false);
       setCancelling(false);
     }
   }, [
-    addToast,
     buildRestoreConfig,
+    setRestoreSession,
     t.common.error,
     txt.step4.completedFailed,
     txt.step4.completedSuccess,
@@ -420,7 +479,7 @@ export const RestorePage: React.FC = () => {
       const picked = await openDialog({
         multiple: false,
         directory: false,
-        filters: [{ name: 'CloneBox Package', extensions: ['clonebox'] }],
+        filters: [{ name: 'CloneBox Package', extensions: ['clonebox', 'exe'] }],
       });
       if (typeof picked === 'string' && picked.trim()) {
         setPathInput(picked);
@@ -453,9 +512,15 @@ export const RestorePage: React.FC = () => {
   };
 
   const handleElevateAdmin = async () => {
+    const state = useJobStore.getState();
+    const args = packagePath ? [packagePath] : [];
+    if (state.activeJob || state.packSession?.inProgress || state.restoreSession?.inProgress) {
+      state.requestAdminElevation(args);
+      return;
+    }
     setElevating(true);
     try {
-      await cloneboxApi.restartAsAdmin({ args: packagePath ? [packagePath] : [] });
+      await cloneboxApi.restartAsAdmin({ args });
     } catch (err) {
       addToast({
         title: t.common.error,
@@ -481,6 +546,50 @@ export const RestorePage: React.FC = () => {
       });
     } finally {
       setTerminating(false);
+    }
+  };
+
+  const handleSkipExistingApps = async () => {
+    const installedIds = new Set(
+      (preflightReport?.existingApps ?? [])
+        .filter((a) => a.alreadyInstalled)
+        .map((a) => a.appId)
+    );
+    const allIds = inspection?.manifest?.apps.map((a) => a.id) ?? selectedAppIds;
+    const remainingIds = allIds.filter((id) => !installedIds.has(id));
+    if (remainingIds.length === 0) {
+      addToast({
+        title: txt.step3.existingAppsTitle,
+        description: txt.step3.allAppsSkippedWarning,
+        variant: 'warning',
+      });
+      return;
+    }
+
+    setMode('custom');
+    setSelectedAppIds(remainingIds);
+    setPreflightLoading(true);
+    setPreflightError(null);
+    try {
+      const base = buildRestoreConfig();
+      const report = await cloneboxApi.preflightRestore({
+        config: {
+          ...base,
+          mode: 'custom',
+          selectedAppIds: remainingIds,
+        },
+      });
+      setPreflightReport(report);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPreflightError(msg);
+      addToast({
+        title: t.common.error,
+        description: msg,
+        variant: 'danger',
+      });
+    } finally {
+      setPreflightLoading(false);
     }
   };
 
@@ -564,14 +673,14 @@ export const RestorePage: React.FC = () => {
   };
 
   const handlePrevStep = () => {
-    if (restoring) return;
+    if (isRestoringActive) return;
     if (currentStep === 2) setCurrentStep(1);
     else if (currentStep === 3) setCurrentStep(2);
     else if (currentStep === 4) setCurrentStep(3);
   };
 
   const resetPackageSelection = () => {
-    if (restoring) return;
+    if (isRestoringActive) return;
     setInspection(null);
     setPackagePath('');
     setPackagePassword('');
@@ -580,6 +689,7 @@ export const RestorePage: React.FC = () => {
     setPreflightReport(null);
     setRestoreResult(null);
     setRestoreError(null);
+    setRestoreSession?.(null);
   };
 
   const NextArrow = isRtl ? ArrowLeft : ArrowRight;
@@ -598,7 +708,7 @@ export const RestorePage: React.FC = () => {
           </p>
         </div>
 
-        {inspection?.manifest && !restoring && (
+        {(inspection?.manifest || showPersistedExecutionView) && !isRestoringActive && (
           <Button size="sm" variant="outline" onClick={resetPackageSelection}>
             <FolderSearch className="w-3.5 h-3.5" />
             {txt.picker.changePackage}
@@ -606,8 +716,46 @@ export const RestorePage: React.FC = () => {
         )}
       </div>
 
+      {/* Persisted Live / Completed Restore View (when returning via route navigation) */}
+      {showPersistedExecutionView && (
+        <div className="space-y-4">
+          {restoreSession?.packagePath && (
+            <Card className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <FileArchive className="w-4 h-4 text-[var(--color-primary,#00A0FF)] shrink-0" />
+                <span
+                  dir="ltr"
+                  className="text-xs font-mono text-[var(--color-title,#0E284D)] truncate selectable-text"
+                >
+                  {restoreSession.packagePath}
+                </span>
+              </div>
+              <Badge variant="primary">{txt.steps[3].short}</Badge>
+            </Card>
+          )}
+          <Step4Execution
+            language={language}
+            running={isRestoringActive}
+            cancelling={cancelling}
+            activeJob={isRestoreJobActive ? activeJob : null}
+            result={effectiveRestoreResult}
+            error={effectiveRestoreError}
+            healthCheckResults={
+              healthCheckResults.length > 0
+                ? healthCheckResults
+                : effectiveRestoreResult?.healthChecks ?? []
+            }
+            runningHealthChecks={runningHealthChecks}
+            onSafeCancel={() => void handleSafeCancel()}
+            onRunHealthChecks={(checks) => void handleRunHealthChecks(checks)}
+            onRestoreAnother={resetPackageSelection}
+            onGoToVault={() => void navigate({ to: '/vault' })}
+          />
+        </div>
+      )}
+
       {/* Package Picker & Drag-Drop Zone (shown when no manifest loaded yet) */}
-      {!inspection?.manifest && (
+      {!inspection?.manifest && !showPersistedExecutionView && (
         <Card className="space-y-4">
           <div
             onDragOver={(e) => {
@@ -801,6 +949,7 @@ export const RestorePage: React.FC = () => {
               onRerunPreflight={() => void runPreflight()}
               onElevateAdmin={() => void handleElevateAdmin()}
               onKillLockingProcesses={(pids) => void handleKillLockingProcesses(pids)}
+              onSkipExistingApps={() => void handleSkipExistingApps()}
             />
           )}
 
@@ -808,12 +957,16 @@ export const RestorePage: React.FC = () => {
             <Step4Execution
               language={language}
               manifest={inspection.manifest}
-              running={restoring}
+              running={isRestoringActive}
               cancelling={cancelling}
-              activeJob={activeJob}
-              result={restoreResult}
-              error={restoreError}
-              healthCheckResults={healthCheckResults}
+              activeJob={isRestoreJobActive ? activeJob : null}
+              result={effectiveRestoreResult}
+              error={effectiveRestoreError}
+              healthCheckResults={
+                healthCheckResults.length > 0
+                  ? healthCheckResults
+                  : effectiveRestoreResult?.healthChecks ?? []
+              }
               runningHealthChecks={runningHealthChecks}
               onSafeCancel={() => void handleSafeCancel()}
               onRunHealthChecks={(checks) => void handleRunHealthChecks(checks)}

@@ -210,6 +210,30 @@ pub struct PackResult {
     pub block_count: usize,
     pub duration_ms: u64,
     pub encrypted: bool,
+    #[serde(default)]
+    pub skipped_locked_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompressionTierEstimate {
+    pub tier: String, // "fast" | "balanced" | "ultra"
+    pub level: u32,
+    pub estimated_output_bytes: u64,
+    pub savings_percent: u32,
+    pub estimated_seconds: u64,
+    pub throughput_mbps: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompressionEstimateReport {
+    pub cpu_name: String,
+    pub logical_cores: u32,
+    pub cpu_mhz: u32,
+    pub benchmark_ran: bool,
+    pub selected: CompressionTierEstimate,
+    pub presets: Vec<CompressionTierEstimate>, // Fast L3, Balanced L9, Ultra L17
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +332,17 @@ pub struct RuntimeCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExistingAppStatus {
+    pub app_id: String,
+    pub app_name: String,
+    pub already_installed: bool,
+    pub installed_version: Option<String>,
+    pub install_location: Option<String>,
+    pub is_running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreflightReport {
     pub os_arch: String,
     pub target_arch: String,
@@ -320,6 +355,8 @@ pub struct PreflightReport {
     pub conflicts: Vec<ConflictItem>,
     pub warnings: Vec<String>,
     pub can_proceed: bool,
+    #[serde(default)]
+    pub existing_apps: Vec<ExistingAppStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -453,6 +490,8 @@ pub struct VaultPackageSummary {
     pub app_names: Vec<String>,
     pub total_layer_count: usize,
     pub has_sfx_sibling: bool,
+    #[serde(default)]
+    pub is_standalone_sfx: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

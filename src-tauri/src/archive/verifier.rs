@@ -5,8 +5,8 @@ use crate::models::{
     VerifyPackageResult,
 };
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{Read, Seek};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -98,13 +98,8 @@ pub fn inspect_package_sync(
     path: &str,
     password: Option<&str>,
 ) -> Result<PackageInspection, String> {
-    let file =
-        File::open(path).map_err(|e| format!("Failed to open package '{}': {}", path, e))?;
-    let file_size_bytes = file
-        .metadata()
-        .map(|m| m.len())
-        .map_err(|e| format!("Failed to read metadata for '{}': {}", path, e))?;
-    let mut reader = BufReader::new(file);
+    let (mut reader, file_size_bytes, _is_sfx) =
+        crate::archive::sfx::open_package_reader(Path::new(path))?;
     inspect_reader(&mut reader, path, file_size_bytes, password)
 }
 
@@ -116,9 +111,8 @@ pub fn verify_package_integrity_with_job(
     job_id: &str,
 ) -> Result<VerifyPackageResult, String> {
     let start = Instant::now();
-    let file =
-        File::open(path).map_err(|e| format!("Failed to open package '{}': {}", path, e))?;
-    let mut reader = BufReader::new(file);
+    let (mut reader, _file_size_bytes, _is_sfx) =
+        crate::archive::sfx::open_package_reader(Path::new(path))?;
     let (header, index) = format::read_archive_metadata(&mut reader)?;
 
     let key = if header.is_encrypted() {

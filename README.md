@@ -1,5 +1,7 @@
 <div align="center">
-  <img src="public/logo.png" alt="CloneBox Logo" width="128" />
+  <img src="docs/images/clonebox-hero-banner.jpg" alt="CloneBox Hero Banner" width="100%" />
+  <br /><br />
+  <img src="public/logo.png" alt="CloneBox Logo" width="96" />
   <h1>CloneBox</h1>
   <p>
     <strong>تطبيق سطح مكتب متكامل لتغليف واستنساخ ونقل واستعادة برامج Windows وبيئات التطوير البرمجية</strong><br />
@@ -11,12 +13,23 @@
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-00A0FF?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Core-Tauri%20v2%20%2B%20Rust-0E284D?style=flat-square&logo=rust" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20TanStack-00A0FF?style=flat-square&logo=react" alt="React 19 + TanStack" />
-    <img src="https://img.shields.io/badge/Tests-64%20Passing%20(44%20Rust%20%2B%2020%20Vitest)-10B981?style=flat-square" alt="64 Tests Passing" />
+    <img src="https://img.shields.io/badge/Automated%20Tests-Rust%20Unit%2FE2E%20%2B%20Vitest-10B981?style=flat-square" alt="Automated Tests" />
     <img src="https://img.shields.io/badge/Docs-DOCUMENTATION.md-10B981?style=flat-square" alt="Documentation" />
   </p>
 
   <p>
-    <a href="DOCUMENTATION.md">📘 الدليل والتوثيق الشامل (DOCUMENTATION.md)</a>
+    <a href="https://github.com/Ammar-AR7/CloneBox/releases/latest">
+      <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20Download%20Latest%20Installer%20(NSIS%20%2F%20MSI)-00A0FF?style=for-the-badge&logo=windows" alt="Download Latest Release" />
+    </a>
+    &nbsp;
+    <a href="https://github.com/Ammar-AR7/CloneBox/releases/latest">
+      <img src="https://img.shields.io/badge/%F0%9F%93%A6%20Portable%20%26%20SFX%20Releases-0E284D?style=for-the-badge" alt="GitHub Releases" />
+    </a>
+  </p>
+
+  <p>
+    <a href="DOCUMENTATION.md">📘 الدليل والتوثيق الشامل (DOCUMENTATION.md)</a> •
+    <a href="https://github.com/Ammar-AR7/CloneBox/releases/latest">🚀 أحدث الإصدارات (Releases)</a>
   </p>
 </div>
 
@@ -30,10 +43,18 @@
 | المشكلة التقليدية | كيف يعالجها CloneBox |
 | :--- | :--- |
 | **تبعثر ملفات البرامج** بين `Program Files` و`AppData` و`ProgramData` والريجستري والاختصارات | **محلل البصمة العميقة (Deep Footprint Analyzer):** يجمع تلقائياً مجلد التثبيت، بيانات الذاكرة، مفاتيح `HKCU`/`HKLM`، الاختصارات `.lnk`، ومتغيرات البيئة في لقطة واحدة مترابطة. |
-| **تشعب بيئات التطوير** (`Flutter`, `Android Studio`, `Android SDK`, `Gradle`, `Node.js`, `Python`, `Rust`, `VS Code`) | **تكامل مترابط ذكي + بيئات مخصصة:** يربط تلقائياً بين Flutter و`PUB_CACHE` و`~/.gradle` و`Android SDK` و`~/.android`، ويربط **Android Studio ديناميكياً عند وجوده** فقط، مع دعم إضافة **بيئات تطوير مخصصة (`Custom Dev Stacks`)** بالكامل. |
+| **تشعب بيئات التطوير** (`.NET`, `Java`, `Go`, `PHP`, `Docker`, `Flutter`, `Android Studio`, `Python`, `Rust`, `VS Code`, `JetBrains`...) | **21 وصفة مدمجة + بيئات مخصصة:** رصد دقيق بدون إيجابيات كاذبة، عرض المكتشفة فعلياً على جهازك افتراضياً، ربط تلقائي للمسارات الثقيلة والـ `ENV`، ودعم كامل لـ **Custom Dev Stacks**. |
 | **صعوبة الفهم والمصطلحات المعقدة** مثل `NTFS Junction` و`ENV Remap` و`Cache Merge` | **جولة إرشادية تفاعلية + شرح ثنائي المستوى:** جولة Spotlight خطوة بخطوة، ودليل داخلي مبسط، وتلميحات `PlainTechHint` تشرح لكل مستخدم ما الذي سيحدث بلغة بسيطة مع قسم تقني اختياري قابل للطي للمطورين والذكاء الاصطناعي. |
 | **جمود الحزم التقليدية** (فك الكل أو ترك الكل) | **التغليف والفك الطبقي (Modular Layers):** كتل مضغوطة ومفهرسة بشكل مستقل تسمح بفك التشغيل فقط، حقن الذاكرة فقط، تجاهل الكاش، أو **دمج الكاش فقط (Smart Cache Merge)**. |
 | **مخاطر الفشل أو تلف الملفات أثناء النقل/الاستعادة** | **حماية شاملة قبل وأثناء وبعد التنفيذ:** `Preflight Guard`، `Dry-Run`، حارس العمليات المفتوحة، تراجع تلقائي (`Transactional Rollback`)، تحقق `SHA-256` لكل كتلة، وتشفير اختياري `AES-256-GCM`. |
+
+---
+
+## 🖼️ نظرة بصرية على المنظومة (Features Showcase)
+
+<div align="center">
+  <img src="docs/images/clonebox-features-showcase.jpg" alt="CloneBox Features & Architecture Showcase" width="100%" />
+</div>
 
 ---
 
@@ -42,23 +63,27 @@
 ### 1. المستكشف الذكي والفلاتر والأيقونات عالية الدقة (`Smart Discovery Engine`)
 - **فلاتر ذكية للبرامج (`Smart App Filters`):** تصفية فورية بأزرار بعدّادات حية لعرض **الشغالة الآن (`Running Now`)** مع نقطة خضراء حية، **الألعاب (`Games`)**، **برامج النظام والتعريفات (`System`)**، **أدوات التطوير (`Dev Tools`)**، **المتصفحات والوسائط (`Browsers & Media`)**، و**البرامج الضخمة (`>500MB`)**.
 - **أيقونات أوضح حتى `96×96` بكسل:** استخراج الأيقونات الحقيقية من `.png` / `.ico` (أعلى إطار دقة) وWin32 `PrivateExtractIconsW` (`96/64/48px`) مع تنعيم RGBA مسبق الضرب بألفا.
-- **8 وصفات مدمجة لبيئات التطوير + بيئات مخصصة (`Custom Dev Stacks`):**
-  - `Flutter Complete Ecosystem`: SDK + `PUB_CACHE` + `FVM` + `~/.gradle` (`GRADLE_USER_HOME`) + `Android SDK` (`ANDROID_HOME`) + `~/.android` (`AVDs` و`debug.keystore`) + الترابط الديناميكي مع **Android Studio** إن كان مثبتاً.
-  - `Android Studio & JDK / AVD` (يرصد مجلدات `AndroidStudio*` تلقائياً دون خلط ملفات Chrome).
-  - `Node.js & Node-RED` (`npm`, `%APPDATA%\npm`, `~/.node-red`, `pnpm`)، `Android SDK & Gradle`، `Python & Pip/uv`، `Rust & Cargo`، `Visual Studio Code`، و`Developer Dotfiles & Terminal`.
+- **21 وصفة مدمجة لبيئات التطوير + بيئات مخصصة (`Custom Dev Stacks`):**
+  - يعرض تبويب **بيئات التطوير** افتراضياً البيئات **المكتشفة فعلياً على جهازك فقط (`Detected on This PC`)** مع إمكانية التبديل لعرض كل الـ 21 بيئة المدعومة.
+  - **البيئات الـ 21 المدعومة:** `Flutter Complete Ecosystem`، `Android Studio & JDK / AVD`، `Android SDK & Gradle`، `Node.js & Node-RED`، `Python & Pip/uv`، `Rust & Cargo`، `Visual Studio Code`، `Developer Dotfiles & Terminal`، إضافةً إلى **`.NET SDK & NuGet`**، **`Java / JDK & Maven`**، **`Go (Golang)`**، **`PHP / Composer / Laragon / XAMPP`**، **`Docker Desktop & Containers`**، **`C/C++ (CMake / MinGW / MSYS2 / vcpkg)`**، **`Visual Studio IDE`**، **`JetBrains IDEs & Toolbox`**، **`Git & GitHub CLI`**، **`Cursor AI IDE`**، **`Ruby & Gems`**، **`Local DB Tools (PostgreSQL/MySQL/MongoDB)`**، و**`Game Dev Engines (Unity/Godot/Unreal)`**.
   - **بيئات التطوير المخصصة:** أضف أي بيئة عمل خاصة بك، عدّلها أو احذفها، انقلها بين الأقراص، أو غلّفها في `.clonebox`.
 - **تصنيف أمان نقل المسارات (`Relocation Safety`):** 🟢 آمن للنقل | 🟡 آمن مع تحديث `ENV`/الريجستري | 🔴 مثبّت في مساره.
 
-### 2. واجهة مريحة، قائمة جانبية ثابتة، وجولة تعريفية
+### 2. واجهة مريحة، جلسات عمل مستمرة، وجولة تعريفية
 - **قائمة جانبية وشريط علوي ثابتان:** التمرير يحدث داخل محتوى الصفحة فقط (`#clonebox-main-scroll`) دون تحرك القائمة الجانبية.
+- **شريط تقدم علوي قابل للنقر وجلسات مستمرة (`Persistent Job Sessions`):** تستمر عمليات التغليف والاستعادة في العمل بسلاسة عند التنقل بين الصفحات، ويمكنك النقر على مؤشر العملية في الشريط العلوي للعودة فوراً إلى شاشة التقدم أو الضغط مباشرةً على زر **إلغاء**، مع نافذة حماية (`UAC Guard Modal`) تمنع فقدان العملية الجارية إذا طلبت التبديل لصلاحيات المسؤول أثناء التنفيذ.
 - **جولة إرشادية تفاعلية (`Guided Tour`) + الدليل المبسط:** جولة سريعة أو كاملة تسلط الضوء على كل شاشة مع إمكانية إعادة تشغيلها في أي وقت من الشريط العلوي أو الإعدادات، إضافةً إلى شروحات يومية مبسطة داخل المعالجات مع تفاصيل تقنية قابلة للفتح عند الحاجة.
 
-### 3. التغليف الطبقي ومعالج "نكست نكست" وناقل الأقراص وتكامل Windows
-- **التغليف الطبقي:** فصل `runtime`، `memory.<subkey>`، `cache`، `registry`، `env`، `shortcuts` بضغط `flate2` (`1–9`) و`brotli` (`10–19`)، تشفير اختياري `AES-256-GCM` (`PBKDF2-HMAC-SHA256` + `zeroize`)، وتصدير كمثبّت ذاتي **`.exe` (`CBXSFX01`)**.
-- **ناقل الأقراص المحلي والحذف النظيف:** نقل البرامج ومجلدات الكاش الثقيلة بين الأقراص (`C:` ← `D:`) عبر `NTFS Directory Junction` أو تحديث الريجستري و`ENV` مع تحقق `SHA-256`، وحارس العمليات المقفولة (`Process Guard`).
-- **تكامل Windows الأصلي:** منع فتح التطبيق أكثر من مرة (`Single Instance IPC 127.0.0.1:47839`)، ربط امتداد `.clonebox`، شريط التقدم على شريط المهام (`ITaskbarList3`)، صينية النظام (`System Tray`)، إشعارات `WinRT`، والرفع الذكي لصلاحيات `UAC`.
+### 3. التغليف الطبقي الآمن ومعالج "نكست نكست" وناقل الأقراص وتكامل Windows
+- **التغليف الطبقي الآمن (Read-Only Live Packing & Lossless Compression):** فصل `runtime`، `memory.<subkey>`، `cache`، `registry`، `env`، `shortcuts` بضغط غير فاقد (`Lossless`: `flate2` `1–9` و`brotli` `10–19` يحفظ الملفات مطابقة 100% بايت-ببايت)، تشفير اختياري `AES-256-GCM` (`PBKDF2-HMAC-SHA256` + `zeroize`)، وتصدير كمثبّت ذاتي **`.exe` (`CBXSFX01`)**. كما يستخدم التغليف وضع القراءة المشتركة (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) لنسخ ملفات البرامج المفتوحة بأمان دون إضرارها، ويتخطى الملفات المحمية من النواة/مكافح الفيروسات مع عرض قائمة `skippedLockedFiles` بشفافية دون إفساد الحزمة.
+- **معالج التثبيت المرئي للـ `.exe` المستقل وحماية البرامج المثبتة (`Visual SFX Wizard & Existing App Guard`):**
+  - عند تشغيل ملف **`.exe` (`CBXSFX01`)** بالنقر المزدوج (دون نافذة موجه أوامر سوداء!)، يسلم الملف تلقائياً إلى واجهة CloneBox Next-Next إذا كان مثبتاً على الجهاز، وإلا يفتح **معالج تثبيت مرئي Win32 من 3 صفحات** لاختيار الطبقات (`Runtime`/`Memory`/`Cache`)، تخطي البرامج المثبتة/الشغالة مسبقاً، تحديد المجلد الهدف، ومتابعة شريط التقدم المباشر.
+  - تتعرف **خزنة الحزم (`Box Vault`)** ومعالج الاستعادة على ملفات `.exe` المستقلة (`isStandaloneSfx`) حتى بعد حذف ملف `.clonebox` الأصلي، مع بطاقة حماية في `Preflight` (`existingApps`) ترصد البرامج المثبتة مسبقاً أو الشغالة حالياً وتتيح تخطيها بنقرة واحدة.
+- **مقدّر الضغط المعايَر بالمعالج وبث ETA/% الحي:** يقيس قدرات معالجك فعلياً عبر اختبار مصغّر (`estimate_compression_profile`) ليعرض قبل بدء التغليف **الحجم المتوقع بعد الضغط والوقت التقريبي** لكل من `Fast (3)` و`Balanced (9)` و`Ultra (17)`، مع بث حي لنسبة الإنجاز (`%`)، نسبة الضغط، والوقت المتبقي (`etaSeconds`) طوال مرحلتي الجمع والضغط.
+- **ناقل الأقراص المحلي والحذف النظيف:** نقل البرامج ومجلدات الكاش الثقيلة بين الأقراص (`C:` ← `D:`) عبر `NTFS Directory Junction` أو تحديث الريجستري و`ENV` مع تحقق `SHA-256`، وحارس العمليات المقفولة (`Process Guard`). يتضمن **الحذف النظيف (`Clean Purge`)** حماية من التداخل السريع (`Monotonic Race Guard`) عند التبديل بين البرامج بسرعة، وفحصاً مسبقاً لصلاحيات `UAC` + رصد `[ADMIN_REQUIRED]` مع زر رفع صلاحيات بنقرة واحدة.
+- **تكامل Windows الأصلي:** منع فتح التطبيق أكثر من مرة (`Single Instance IPC 127.0.0.1:47839`)، ربط امتداد `.clonebox`، شريط التقدم على شريط المهام (`ITaskbarList3`)، صينية النظام (`System Tray`)، إشعارات `WinRT`، والرفع الذكي لصلاحيات `UAC` مع نافذة حماية تمنع مقاطعة العمليات النشطة.
 
-> للتفاصيل المعمارية الكاملة ومواصفات الصيغة الثنائية وجدول الـ 33 أمر IPC راجع [**DOCUMENTATION.md**](DOCUMENTATION.md).
+> للتفاصيل المعمارية الكاملة ومواصفات الصيغة الثنائية وجدول الـ 34 أمر IPC راجع [**DOCUMENTATION.md**](DOCUMENTATION.md).
 
 ---
 

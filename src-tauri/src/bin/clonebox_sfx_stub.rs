@@ -1,69 +1,28 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use clonebox_lib::archive::format::{
     self, BlockRootMeta, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE, ENTRY_TYPE_META, ROOTS_META_PATH,
 };
-use clonebox_lib::archive::sfx;
+use clonebox_lib::archive::restorer::detect_existing_apps_for_manifest;
+use clonebox_lib::archive::sfx::{self, PayloadSliceReader};
 use clonebox_lib::archive::tokens::{detokenize_config_bytes, detokenize_string, TokenContext};
-use clonebox_lib::models::PackageManifest;
-use std::collections::HashMap;
+use clonebox_lib::models::{ExistingAppStatus, PackageManifest};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
-struct PayloadSliceReader {
-    file: File,
-    start: u64,
-    len: u64,
-    pos: u64,
-}
-
-impl PayloadSliceReader {
-    fn new(file: File, start: u64, len: u64) -> Self {
-        Self {
-            file,
-            start,
-            len,
-            pos: 0,
-        }
-    }
-}
-
-impl Read for PayloadSliceReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.len {
-            return Ok(0);
-        }
-        let remaining = (self.len - self.pos) as usize;
-        let to_read = buf.len().min(remaining);
-        self.file.seek(SeekFrom::Start(self.start + self.pos))?;
-        let n = self.file.read(&mut buf[..to_read])?;
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seek for PayloadSliceReader {
-    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
-        let next: i128 = match style {
-            SeekFrom::Start(offset) => offset as i128,
-            SeekFrom::End(delta) => (self.len as i128) + (delta as i128),
-            SeekFrom::Current(delta) => (self.pos as i128) + (delta as i128),
-        };
-        if next < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Negative seek position",
-            ));
-        }
-        self.pos = next as u64;
-        Ok(self.pos)
-    }
-}
+const SINGLE_INSTANCE_PORT: u16 = 47839;
 
 struct CliArgs {
     target: Option<PathBuf>,
     password: Option<String>,
     verify_only: bool,
     help: bool,
+    force_standalone: bool,
+    has_cli_action: bool,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -71,6 +30,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut password = None;
     let mut verify_only = false;
     let mut help = false;
+    let mut force_standalone = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -78,6 +38,8 @@ fn parse_args() -> Result<CliArgs, String> {
             help = true;
         } else if arg == "--verify-only" {
             verify_only = true;
+        } else if arg == "--force-standalone" {
+            force_standalone = true;
         } else if let Some(val) = arg.strip_prefix("--target=") {
             target = Some(PathBuf::from(val));
         } else if arg == "--target" {
@@ -97,11 +59,15 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
 
+    let has_cli_action = help || verify_only || target.is_some() || password.is_some();
+
     Ok(CliArgs {
         target,
         password,
         verify_only,
         help,
+        force_standalone,
+        has_cli_action,
     })
 }
 
@@ -119,37 +85,103 @@ fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-fn run() -> Result<(), String> {
-    let cli = parse_args()?;
-    if cli.help {
-        println!(
-            "CloneBox Self-Extracting Package\n\
-             Usage: <sfx.exe> [--target <dir>] [--password <pw>] [--verify-only]"
-        );
-        return Ok(());
-    }
+#[derive(Clone)]
+struct ExtractOptions {
+    target: Option<PathBuf>,
+    password: Option<String>,
+    verify_only: bool,
+    include_runtime: bool,
+    include_memory: bool,
+    include_cache: bool,
+    skip_existing_apps: bool,
+}
 
-    let exe_path = std::env::current_exe()
-        .map_err(|e| format!("Failed to locate running executable: {}", e))?;
+struct ExtractSummary {
+    package_name: String,
+    app_count: usize,
+    block_count: usize,
+    extracted_files: u64,
+    skipped_app_names: Vec<String>,
+}
+
+fn open_self_payload(exe_path: &Path) -> Result<PayloadSliceReader, String> {
     let exe_file =
-        File::open(&exe_path).map_err(|e| format!("Failed to open self executable: {}", e))?;
+        File::open(exe_path).map_err(|e| format!("Failed to open self executable: {}", e))?;
     let mut trailer_reader = BufReader::new(&exe_file);
     let (payload_offset, trailer_offset) = sfx::read_sfx_trailer(&mut trailer_reader)?;
-
     let payload_file =
-        File::open(&exe_path).map_err(|e| format!("Failed to reopen self executable: {}", e))?;
-    let mut reader = PayloadSliceReader::new(
+        File::open(exe_path).map_err(|e| format!("Failed to reopen self executable: {}", e))?;
+    Ok(PayloadSliceReader::new(
         payload_file,
         payload_offset,
         trailer_offset - payload_offset,
-    );
+    ))
+}
 
+struct SfxPreview {
+    package_name: String,
+    encrypted: bool,
+    block_count: usize,
+    manifest: Option<PackageManifest>,
+    existing_apps: Vec<ExistingAppStatus>,
+}
+
+fn load_sfx_preview(exe_path: &Path) -> Result<SfxPreview, String> {
+    let mut reader = open_self_payload(exe_path)?;
+    let (header, index) = format::read_archive_metadata(&mut reader)?;
+    let encrypted = header.is_encrypted();
+    let block_count = index.blocks.len();
+
+    let mut package_name = exe_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("CloneBox Package")
+        .to_string();
+    let mut manifest = None;
+    let mut existing_apps = Vec::new();
+
+    if !encrypted {
+        if let Some((idx, blk)) = index
+            .blocks
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.key == "manifest.json" || b.layer == "manifest")
+        {
+            if let Ok(bytes) = format::read_block_verified(&mut reader, &header, idx, blk, None) {
+                if let Ok(m) = serde_json::from_slice::<PackageManifest>(&bytes) {
+                    package_name = m.package_name.clone();
+                    existing_apps = detect_existing_apps_for_manifest(&m);
+                    manifest = Some(m);
+                }
+            }
+        }
+    }
+
+    Ok(SfxPreview {
+        package_name,
+        encrypted,
+        block_count,
+        manifest,
+        existing_apps,
+    })
+}
+
+fn extract_sfx_archive<F>(
+    exe_path: &Path,
+    opts: &ExtractOptions,
+    prompt_stdin_if_missing_pw: bool,
+    mut on_progress: F,
+) -> Result<ExtractSummary, String>
+where
+    F: FnMut(u32, &str),
+{
+    let mut reader = open_self_payload(exe_path)?;
     let (header, index) = format::read_archive_metadata(&mut reader)?;
 
     let key = if header.is_encrypted() {
-        let pw = match cli.password {
-            Some(p) if !p.is_empty() => p,
-            _ => {
+        let pw = match opts.password.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => p.to_string(),
+            None if prompt_stdin_if_missing_pw => {
                 print!("Enter archive password: ");
                 let _ = io::stdout().flush();
                 let mut line = String::new();
@@ -162,6 +194,9 @@ fn run() -> Result<(), String> {
                 }
                 trimmed
             }
+            None => {
+                return Err("Password is required for this encrypted SFX package.".to_string());
+            }
         };
         let salt = header
             .salt
@@ -172,7 +207,15 @@ fn run() -> Result<(), String> {
         None
     };
 
-    // Verify & display manifest
+    let mut package_name = exe_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("CloneBox Package")
+        .to_string();
+    let mut app_count = 0usize;
+    let mut skip_app_ids: HashSet<String> = HashSet::new();
+    let mut skipped_app_names: Vec<String> = Vec::new();
+
     if let Some((idx, blk)) = index
         .blocks
         .iter()
@@ -183,23 +226,42 @@ fn run() -> Result<(), String> {
             format::read_block_verified(&mut reader, &header, idx, blk, key.as_deref())?;
         let manifest: PackageManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| format!("Failed to parse manifest.json: {}", e))?;
-        println!(
-            "CloneBox SFX: '{}' ({} app(s), {} block(s))",
-            manifest.package_name,
-            manifest.apps.len(),
-            index.blocks.len()
-        );
+        package_name = manifest.package_name.clone();
+        app_count = manifest.apps.len();
+
+        if opts.skip_existing_apps && !opts.verify_only {
+            for st in detect_existing_apps_for_manifest(&manifest) {
+                if st.already_installed || st.is_running {
+                    skip_app_ids.insert(st.app_id);
+                    skipped_app_names.push(st.app_name);
+                }
+            }
+        }
     }
 
     let ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
     let mut extracted_files = 0u64;
+    let total_blocks = index.blocks.len().max(1);
 
     for (idx, blk) in index.blocks.iter().enumerate() {
-        let plain = format::read_block_verified(&mut reader, &header, idx, blk, key.as_deref())?;
-        if cli.verify_only {
-            continue;
+        let pct = ((idx as f64 / total_blocks as f64) * 95.0).round() as u32;
+        on_progress(pct, &format!("Processing {} ({}/{})...", blk.key, idx + 1, index.blocks.len()));
+
+        if !opts.verify_only {
+            if skip_app_ids.contains(&blk.app_id) {
+                continue;
+            }
+            match blk.layer.as_str() {
+                "runtime" if !opts.include_runtime => continue,
+                "memory" if !opts.include_memory => continue,
+                "cache" if !opts.include_cache => continue,
+                "runtime" | "memory" | "cache" => {}
+                _ => continue,
+            }
         }
-        if !matches!(blk.layer.as_str(), "runtime" | "memory" | "cache") {
+
+        let plain = format::read_block_verified(&mut reader, &header, idx, blk, key.as_deref())?;
+        if opts.verify_only {
             continue;
         }
 
@@ -213,7 +275,7 @@ fn run() -> Result<(), String> {
 
         let mut root_map: HashMap<String, PathBuf> = HashMap::new();
         for rm in &roots_meta {
-            let dest_root = if let Some(ref base_target) = cli.target {
+            let dest_root = if let Some(ref base_target) = opts.target {
                 let layer_folder = match &blk.subkey {
                     Some(sub) => format!("{}_{}", blk.layer, sub),
                     None => blk.layer.clone(),
@@ -226,7 +288,13 @@ fn run() -> Result<(), String> {
                 }
             } else {
                 let resolved = detokenize_string(&rm.tokenized_root, &ctx, false);
-                PathBuf::from(resolved)
+                if resolved.contains("{{INSTALL_ROOT:") {
+                    let pf = std::env::var("ProgramFiles")
+                        .unwrap_or_else(|_| "C:\\Program Files".to_string());
+                    PathBuf::from(pf).join(&blk.app_id)
+                } else {
+                    PathBuf::from(resolved)
+                }
             };
             root_map.insert(rm.id.clone(), dest_root);
         }
@@ -270,22 +338,1247 @@ fn run() -> Result<(), String> {
         }
     }
 
+    on_progress(100, "Complete");
+
+    Ok(ExtractSummary {
+        package_name,
+        app_count,
+        block_count: index.blocks.len(),
+        extracted_files,
+        skipped_app_names,
+    })
+}
+
+/// STEP A: Try handing off this SFX `.exe` to a running or installed CloneBox GUI.
+fn try_handoff_to_clonebox_gui(self_exe: &Path) -> bool {
+    let self_str = self_exe.to_string_lossy().to_string();
+
+    // 1. Try running CloneBox single-instance TCP IPC first
+    let addr = SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT));
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+        let msg = format!("OPEN:{}\n", self_str);
+        if stream.write_all(msg.as_bytes()).is_ok() && stream.flush().is_ok() {
+            return true;
+        }
+    }
+
+    // 2. Locate installed clonebox.exe on disk or in Windows Registry
+    let Some(cb_exe) = find_installed_clonebox_exe(self_exe) else {
+        return false;
+    };
+
+    std::process::Command::new(cb_exe)
+        .arg(&self_str)
+        .spawn()
+        .is_ok()
+}
+
+fn same_path_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn find_installed_clonebox_exe(self_exe: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(dir) = self_exe.parent() {
+        candidates.push(dir.join("clonebox.exe"));
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(&local_app).join("CloneBox").join("clonebox.exe"));
+        candidates.push(
+            PathBuf::from(&local_app)
+                .join("Programs")
+                .join("CloneBox")
+                .join("clonebox.exe"),
+        );
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(PathBuf::from(pf).join("CloneBox").join("clonebox.exe"));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(pf86).join("CloneBox").join("clonebox.exe"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(cmd_key) =
+            hkcu.open_subkey(r"Software\Classes\CloneBox.Package\shell\open\command")
+        {
+            if let Ok(cmd) = cmd_key.get_value::<String, _>("") {
+                if let Some(exe) = extract_exe_from_command(&cmd) {
+                    candidates.push(exe);
+                }
+            }
+        }
+
+        for (hive, sub) in [
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+            (
+                HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            ),
+        ] {
+            let root = RegKey::predef(hive);
+            let Ok(uninst) = root.open_subkey_with_flags(sub, KEY_READ) else {
+                continue;
+            };
+            for key_name in uninst.enum_keys().flatten() {
+                let Ok(entry) = uninst.open_subkey_with_flags(&key_name, KEY_READ) else {
+                    continue;
+                };
+                let Ok(display_name) = entry.get_value::<String, _>("DisplayName") else {
+                    continue;
+                };
+                if !display_name.to_ascii_lowercase().contains("clonebox") {
+                    continue;
+                }
+                if let Ok(loc) = entry.get_value::<String, _>("InstallLocation") {
+                    let trimmed = loc.trim().trim_matches('"');
+                    if !trimmed.is_empty() {
+                        candidates.push(PathBuf::from(trimmed).join("clonebox.exe"));
+                    }
+                }
+                if let Ok(icon) = entry.get_value::<String, _>("DisplayIcon") {
+                    let clean = icon.split(',').next().unwrap_or("").trim().trim_matches('"');
+                    if clean.to_ascii_lowercase().ends_with("clonebox.exe") {
+                        candidates.push(PathBuf::from(clean));
+                    }
+                }
+            }
+        }
+    }
+
+    for cand in candidates {
+        if cand.is_file() && !same_path_ci(&cand, self_exe) && !sfx::is_sfx_executable(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn extract_exe_from_command(cmd: &str) -> Option<PathBuf> {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some(PathBuf::from(&rest[..end]));
+    }
+    let first = trimmed.split_whitespace().next()?;
+    Some(PathBuf::from(first))
+}
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_available() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn run_cli(cli: CliArgs) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_available();
+
+    if cli.help {
+        println!(
+            "CloneBox Self-Extracting Package\n\
+             Usage: <sfx.exe> [--target <dir>] [--password <pw>] [--verify-only] [--force-standalone]"
+        );
+        return Ok(());
+    }
+
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate running executable: {}", e))?;
+
+    let opts = ExtractOptions {
+        target: cli.target,
+        password: cli.password,
+        verify_only: cli.verify_only,
+        include_runtime: true,
+        include_memory: true,
+        include_cache: true,
+        skip_existing_apps: false,
+    };
+
+    let summary = extract_sfx_archive(&exe_path, &opts, true, |_, _| {})?;
+    println!(
+        "CloneBox SFX: '{}' ({} app(s), {} block(s))",
+        summary.package_name, summary.app_count, summary.block_count
+    );
+
     if cli.verify_only {
-        println!("Verified {} block(s) successfully.", index.blocks.len());
+        println!("Verified {} block(s) successfully.", summary.block_count);
     } else {
         println!(
             "Extraction complete: {} file(s) restored across {} block(s).",
-            extracted_files,
-            index.blocks.len()
+            summary.extracted_files, summary.block_count
         );
     }
 
     Ok(())
 }
 
+// =============================================================================
+// STEP B: Native Win32 GUI Visual Setup Wizard (Zero Console Window)
+// =============================================================================
+#[cfg(target_os = "windows")]
+mod win32_wizard {
+    use super::*;
+    use std::cell::RefCell;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+        InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT,
+        DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT,
+        HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    };
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
+        GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MessageBoxW, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowTextW, ShowWindow,
+        TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
+        BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD,
+        ES_READONLY, HMENU, IDC_ARROW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, SM_CXSCREEN,
+        SM_CYSCREEN, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+        WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_PAINT, WM_SETFONT,
+        WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX,
+        WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    };
+
+    const ID_BTN_BACK: usize = 1001;
+    const ID_BTN_NEXT: usize = 1002;
+    const ID_BTN_CANCEL: usize = 1003;
+    const ID_CHK_RUNTIME: usize = 1101;
+    const ID_CHK_MEMORY: usize = 1102;
+    const ID_CHK_CACHE: usize = 1103;
+    const ID_CHK_SKIP_EXISTING: usize = 1104;
+    const ID_EDIT_TARGET: usize = 1201;
+    const ID_BTN_BROWSE: usize = 1202;
+    const ID_EDIT_PASSWORD: usize = 1203;
+
+    const WM_WIZARD_PROGRESS: u32 = WM_APP + 10;
+    const WM_WIZARD_DONE: u32 = WM_APP + 11;
+
+    const WIN_W: i32 = 620;
+    const WIN_H: i32 = 475;
+
+    // CloneBox Brand Colors (0x00BBGGRR)
+    const COL_CANVAS: u32 = 0x00FC_F7_F3; // #F3F7FC
+    const COL_NAVY: u32 = 0x004D_28_0E;   // #0E284D
+    const COL_CYAN: u32 = 0x00FF_A0_00;   // #00A0FF
+    const COL_WHITE: u32 = 0x00FF_FF_FF;  // #FFFFFF
+    const COL_BORDER: u32 = 0x00F3_E7_DD; // #DDE7F3
+    const COL_TEXT: u32 = 0x004D_28_0E;   // #0E284D
+    const COL_MUTED: u32 = 0x007A_5E_47;  // #475E7A
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lpModuleName: *const u16) -> *mut std::ffi::c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnableWindow(hWnd: *mut std::ffi::c_void, bEnable: i32) -> i32;
+    }
+
+    fn set_enabled(ctrl: HWND, enabled: bool) {
+        unsafe {
+            let _ = EnableWindow(ctrl.0, if enabled { 1 } else { 0 });
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn show_msg(hwnd: HWND, title: &str, body: &str, is_error: bool) {
+        let t = to_wide(title);
+        let b = to_wide(body);
+        unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                PCWSTR(b.as_ptr()),
+                PCWSTR(t.as_ptr()),
+                if is_error {
+                    MB_OK | MB_ICONERROR
+                } else {
+                    MB_OK | MB_ICONINFORMATION
+                },
+            );
+        }
+    }
+
+    struct WizardState {
+        exe_path: PathBuf,
+        preview: SfxPreview,
+        page: usize, // 0 = Page 1, 1 = Page 2, 2 = Page 3
+        running: bool,
+        finished: bool,
+        progress_pct: u32,
+        progress_text: String,
+
+        // GDI resources
+        font_title: HFONT,
+        font_sub: HFONT,
+        font_ui: HFONT,
+        font_bold: HFONT,
+        brush_canvas: HBRUSH,
+        brush_white: HBRUSH,
+
+        // Controls
+        hwnd: HWND,
+        btn_back: HWND,
+        btn_next: HWND,
+        btn_cancel: HWND,
+
+        // Page 1 controls
+        p1_summary: HWND,
+        p1_apps_box: HWND,
+        p1_chk_runtime: HWND,
+        p1_chk_memory: HWND,
+        p1_chk_cache: HWND,
+        p1_chk_skip_existing: HWND,
+
+        // Page 2 controls
+        p2_target_lbl: HWND,
+        p2_target_hint: HWND,
+        p2_target_edit: HWND,
+        p2_browse_btn: HWND,
+        p2_pw_lbl: HWND,
+        p2_pw_edit: HWND,
+
+        // Page 3 controls
+        p3_status_lbl: HWND,
+        p3_log_box: HWND,
+    }
+
+    thread_local! {
+        static WIZARD_STATE: RefCell<Option<WizardState>> = const { RefCell::new(None) };
+    }
+
+    fn set_font(ctrl: HWND, font: HFONT) {
+        unsafe {
+            SendMessageW(ctrl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        }
+    }
+
+    fn set_visible(ctrl: HWND, visible: bool) {
+        unsafe {
+            let _ = ShowWindow(ctrl, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    fn get_checked(ctrl: HWND) -> bool {
+        unsafe { SendMessageW(ctrl, BM_GETCHECK, None, None).0 == 1 }
+    }
+
+    fn set_checked(ctrl: HWND, checked: bool) {
+        unsafe {
+            SendMessageW(ctrl, BM_SETCHECK, Some(WPARAM(if checked { 1 } else { 0 })), None);
+        }
+    }
+
+    fn get_text(ctrl: HWND) -> String {
+        unsafe {
+            let len = GetWindowTextLengthW(ctrl);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let read = GetWindowTextW(ctrl, &mut buf);
+            String::from_utf16_lossy(&buf[..read as usize])
+        }
+    }
+
+    fn set_text(ctrl: HWND, text: &str) {
+        let wide = to_wide(text);
+        unsafe {
+            let _ = SetWindowTextW(ctrl, PCWSTR(wide.as_ptr()));
+        }
+    }
+
+    fn browse_for_folder(owner: HWND) -> Option<String> {
+        unsafe {
+            let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let title = to_wide("Select target extraction folder");
+            let mut display_buf = [0u16; 260];
+            let bi = BROWSEINFOW {
+                hwndOwner: owner,
+                pszDisplayName: PWSTR(display_buf.as_mut_ptr()),
+                lpszTitle: PCWSTR(title.as_ptr()),
+                ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+                ..Default::default()
+            };
+            let pidl = SHBrowseForFolderW(&bi);
+            let result = if !pidl.is_null() {
+                let mut path_buf = [0u16; 260];
+                if SHGetPathFromIDListW(pidl, &mut path_buf).as_bool() {
+                    let nul = path_buf
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(path_buf.len());
+                    let s = String::from_utf16_lossy(&path_buf[..nul]);
+                    if !s.trim().is_empty() {
+                        Some(s)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !pidl.is_null() {
+                CoTaskMemFree(Some(pidl as *const std::ffi::c_void));
+            }
+            if co_hr.is_ok() {
+                CoUninitialize();
+            }
+            result
+        }
+    }
+
+    fn sync_page_visibility(st: &WizardState) {
+        let p0 = st.page == 0;
+        let p1 = st.page == 1;
+        let p2 = st.page == 2;
+
+        set_visible(st.p1_summary, p0);
+        set_visible(st.p1_apps_box, p0);
+        set_visible(st.p1_chk_runtime, p0);
+        set_visible(st.p1_chk_memory, p0);
+        set_visible(st.p1_chk_cache, p0);
+        set_visible(st.p1_chk_skip_existing, p0);
+
+        set_visible(st.p2_target_lbl, p1);
+        set_visible(st.p2_target_hint, p1);
+        set_visible(st.p2_target_edit, p1);
+        set_visible(st.p2_browse_btn, p1);
+        set_visible(st.p2_pw_lbl, p1);
+        set_visible(st.p2_pw_edit, p1);
+
+        set_visible(st.p3_status_lbl, p2);
+        set_visible(st.p3_log_box, p2);
+
+        set_enabled(st.btn_back, p1 && !st.running);
+        set_enabled(st.btn_cancel, !st.running && !st.finished);
+        if p0 {
+            set_text(st.btn_next, "Next >");
+            set_enabled(st.btn_next, true);
+        } else if p1 {
+            set_text(st.btn_next, "Install Now >");
+            set_enabled(st.btn_next, true);
+        } else {
+            set_text(st.btn_next, "Finish");
+            set_enabled(st.btn_next, st.finished);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(st.hwnd), None, true);
+        }
+    }
+
+    fn start_extraction_worker(st: &mut WizardState) {
+        let target_raw = get_text(st.p2_target_edit).trim().to_string();
+        let pw_raw = get_text(st.p2_pw_edit);
+        if st.preview.encrypted && pw_raw.is_empty() {
+            show_msg(
+                st.hwnd,
+                "Password Required",
+                "This CloneBox SFX package is AES-256 encrypted. Please enter the password before installing.",
+                true,
+            );
+            return;
+        }
+
+        let opts = ExtractOptions {
+            target: if target_raw.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(target_raw))
+            },
+            password: if pw_raw.is_empty() {
+                None
+            } else {
+                Some(pw_raw)
+            },
+            verify_only: false,
+            include_runtime: get_checked(st.p1_chk_runtime),
+            include_memory: get_checked(st.p1_chk_memory),
+            include_cache: get_checked(st.p1_chk_cache),
+            skip_existing_apps: get_checked(st.p1_chk_skip_existing),
+        };
+
+        st.page = 2;
+        st.running = true;
+        st.finished = false;
+        st.progress_pct = 2;
+        st.progress_text = "Starting extraction...".to_string();
+        set_text(st.p3_status_lbl, "Starting extraction (2%)...");
+        set_text(st.p3_log_box, "Verifying SHA-256 integrity and extracting files...\r\n");
+        sync_page_visibility(st);
+
+        let hwnd_raw = st.hwnd.0 as isize;
+        let exe_path = st.exe_path.clone();
+
+        std::thread::spawn(move || {
+            let res = extract_sfx_archive(&exe_path, &opts, false, |pct, msg| {
+                let boxed = Box::new(msg.to_string());
+                let ptr = Box::into_raw(boxed) as isize;
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut std::ffi::c_void)),
+                        WM_WIZARD_PROGRESS,
+                        WPARAM(pct as usize),
+                        LPARAM(ptr),
+                    );
+                }
+            });
+
+            let result_box = Box::new(res);
+            let ptr = Box::into_raw(result_box) as isize;
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut std::ffi::c_void)),
+                    WM_WIZARD_DONE,
+                    WPARAM(0),
+                    LPARAM(ptr),
+                );
+            }
+        });
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+
+                WIZARD_STATE.with(|cell| {
+                    if let Some(ref st) = *cell.borrow() {
+                        // Canvas fill
+                        let full = RECT {
+                            left: 0,
+                            top: 0,
+                            right: WIN_W,
+                            bottom: WIN_H,
+                        };
+                        FillRect(hdc, &full, st.brush_canvas);
+
+                        // Header bar (#0E284D)
+                        let navy_brush = CreateSolidBrush(COLORREF(COL_NAVY));
+                        let header_rect = RECT {
+                            left: 0,
+                            top: 0,
+                            right: WIN_W,
+                            bottom: 72,
+                        };
+                        FillRect(hdc, &header_rect, navy_brush);
+                        let _ = DeleteObject(HGDIOBJ(navy_brush.0));
+
+                        // Cyan accent stripe (#00A0FF)
+                        let cyan_brush = CreateSolidBrush(COLORREF(COL_CYAN));
+                        let stripe_rect = RECT {
+                            left: 0,
+                            top: 72,
+                            right: WIN_W,
+                            bottom: 76,
+                        };
+                        FillRect(hdc, &stripe_rect, cyan_brush);
+
+                        // Footer separator
+                        let border_brush = CreateSolidBrush(COLORREF(COL_BORDER));
+                        let sep_rect = RECT {
+                            left: 0,
+                            top: 382,
+                            right: WIN_W,
+                            bottom: 384,
+                        };
+                        FillRect(hdc, &sep_rect, border_brush);
+
+                        // Header text
+                        SetBkMode(hdc, TRANSPARENT);
+                        SetTextColor(hdc, COLORREF(COL_WHITE));
+                        let old_font = SelectObject(hdc, HGDIOBJ(st.font_title.0));
+                        let mut title_w = to_wide("CloneBox Setup Wizard");
+                        let title_len = title_w.len() - 1;
+                        let mut title_rc = RECT {
+                            left: 22,
+                            top: 12,
+                            right: WIN_W - 22,
+                            bottom: 40,
+                        };
+                        DrawTextW(
+                            hdc,
+                            &mut title_w[..title_len],
+                            &mut title_rc,
+                            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                        );
+
+                        let step_label = match st.page {
+                            0 => format!("Step 1 of 3  •  {}  •  Select Components", st.preview.package_name),
+                            1 => format!("Step 2 of 3  •  {}  •  Destination & Security", st.preview.package_name),
+                            _ => format!("Step 3 of 3  •  {}  •  Installing", st.preview.package_name),
+                        };
+                        SetTextColor(hdc, COLORREF(0x00FA_E2_C8));
+                        SelectObject(hdc, HGDIOBJ(st.font_sub.0));
+                        let mut sub_w = to_wide(&step_label);
+                        let sub_len = sub_w.len() - 1;
+                        let mut sub_rc = RECT {
+                            left: 22,
+                            top: 42,
+                            right: WIN_W - 22,
+                            bottom: 64,
+                        };
+                        DrawTextW(
+                            hdc,
+                            &mut sub_w[..sub_len],
+                            &mut sub_rc,
+                            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                        );
+
+                        // Page 3 custom crisp GDI progress bar
+                        if st.page == 2 {
+                            let track_rc = RECT {
+                                left: 24,
+                                top: 132,
+                                right: WIN_W - 40,
+                                bottom: 154,
+                            };
+                            FillRect(hdc, &track_rc, border_brush);
+                            let track_w = track_rc.right - track_rc.left;
+                            let fill_w = ((track_w as u32 * st.progress_pct.min(100)) / 100) as i32;
+                            if fill_w > 0 {
+                                let fill_rc = RECT {
+                                    left: track_rc.left,
+                                    top: track_rc.top,
+                                    right: track_rc.left + fill_w,
+                                    bottom: track_rc.bottom,
+                                };
+                                FillRect(hdc, &fill_rc, cyan_brush);
+                            }
+                        }
+
+                        SelectObject(hdc, old_font);
+                        let _ = DeleteObject(HGDIOBJ(cyan_brush.0));
+                        let _ = DeleteObject(HGDIOBJ(border_brush.0));
+                    }
+                });
+
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, COLORREF(COL_TEXT));
+                SetBkColor(hdc, COLORREF(COL_CANVAS));
+                let mut ret = LRESULT(0);
+                WIZARD_STATE.with(|cell| {
+                    if let Some(ref st) = *cell.borrow() {
+                        if HWND(lparam.0 as *mut std::ffi::c_void) == st.p2_target_hint {
+                            SetTextColor(hdc, COLORREF(COL_MUTED));
+                        }
+                        ret = LRESULT(st.brush_canvas.0 as isize);
+                    }
+                });
+                ret
+            }
+            WM_COMMAND => {
+                let ctrl_id = wparam.0 & 0xFFFF;
+                WIZARD_STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        match ctrl_id {
+                            ID_BTN_CANCEL => {
+                                if !st.running {
+                                    PostQuitMessage(0);
+                                }
+                            }
+                            ID_BTN_BACK => {
+                                if st.page == 1 && !st.running {
+                                    st.page = 0;
+                                    sync_page_visibility(st);
+                                }
+                            }
+                            ID_BTN_BROWSE => {
+                                if let Some(folder) = browse_for_folder(st.hwnd) {
+                                    set_text(st.p2_target_edit, &folder);
+                                }
+                            }
+                            ID_BTN_NEXT => {
+                                if st.page == 0 {
+                                    st.page = 1;
+                                    sync_page_visibility(st);
+                                } else if st.page == 1 {
+                                    start_extraction_worker(st);
+                                } else if st.page == 2 && st.finished {
+                                    PostQuitMessage(0);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_WIZARD_PROGRESS => {
+                let pct = wparam.0 as u32;
+                let msg_ptr = lparam.0 as *mut String;
+                let status_str = if !msg_ptr.is_null() {
+                    *Box::from_raw(msg_ptr)
+                } else {
+                    String::new()
+                };
+                WIZARD_STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        st.progress_pct = pct.min(100);
+                        st.progress_text = format!("{} ({}%)", status_str, st.progress_pct);
+                        set_text(st.p3_status_lbl, &st.progress_text);
+                        let _ = InvalidateRect(Some(st.hwnd), None, false);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_WIZARD_DONE => {
+                let res_ptr = lparam.0 as *mut Result<ExtractSummary, String>;
+                let res = if !res_ptr.is_null() {
+                    *Box::from_raw(res_ptr)
+                } else {
+                    Err("Unknown worker result".to_string())
+                };
+                WIZARD_STATE.with(|cell| {
+                    if let Some(ref mut st) = *cell.borrow_mut() {
+                        st.running = false;
+                        st.finished = true;
+                        match res {
+                            Ok(summary) => {
+                                st.progress_pct = 100;
+                                set_text(
+                                    st.p3_status_lbl,
+                                    "Installation Complete (100%)",
+                                );
+                                let mut report = format!(
+                                    "Package: {}\r\nFiles restored: {}\r\nBlocks verified (SHA-256): {}\r\n",
+                                    summary.package_name,
+                                    summary.extracted_files,
+                                    summary.block_count
+                                );
+                                if !summary.skipped_app_names.is_empty() {
+                                    report.push_str(&format!(
+                                        "Skipped already-installed/running apps: {}\r\n",
+                                        summary.skipped_app_names.join(", ")
+                                    ));
+                                }
+                                report.push_str("\r\nYou may now click Finish to close the wizard.");
+                                set_text(st.p3_log_box, &report);
+                            }
+                            Err(err) => {
+                                set_text(st.p3_status_lbl, "Installation Failed");
+                                set_text(
+                                    st.p3_log_box,
+                                    &format!(
+                                        "Error:\r\n{}\r\n\r\nVerify your password or target permissions and try again.",
+                                        err
+                                    ),
+                                );
+                                show_msg(st.hwnd, "Extraction Failed", &err, true);
+                            }
+                        }
+                        sync_page_visibility(st);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let can_close = WIZARD_STATE.with(|cell| {
+                    cell.borrow().as_ref().map(|s| !s.running).unwrap_or(true)
+                });
+                if can_close {
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn run_visual_wizard(exe_path: PathBuf) -> Result<(), String> {
+        let preview = load_sfx_preview(&exe_path)?;
+
+        unsafe {
+            let hinst = HINSTANCE(GetModuleHandleW(std::ptr::null()));
+            let class_name = to_wide("CloneBoxSfxWizardClass");
+            let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst,
+                hCursor: cursor,
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            let pos_x = ((screen_w - WIN_W) / 2).max(40);
+            let pos_y = ((screen_h - WIN_H) / 2).max(40);
+
+            let win_title = to_wide(&format!("CloneBox Setup — {}", preview.package_name));
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(win_title.as_ptr()),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+                pos_x,
+                pos_y,
+                WIN_W,
+                WIN_H,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .map_err(|e| format!("Failed to create setup wizard window: {}", e))?;
+
+            let segoe = to_wide("Segoe UI");
+            let font_title = CreateFontW(
+                -20, 0, 0, 0, FW_BOLD.0 as i32, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
+                PCWSTR(segoe.as_ptr()),
+            );
+            let font_sub = CreateFontW(
+                -13, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
+                PCWSTR(segoe.as_ptr()),
+            );
+            let font_ui = CreateFontW(
+                -14, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
+                PCWSTR(segoe.as_ptr()),
+            );
+            let font_bold = CreateFontW(
+                -14, 0, 0, 0, FW_SEMIBOLD.0 as i32, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
+                PCWSTR(segoe.as_ptr()),
+            );
+            let brush_canvas = CreateSolidBrush(COLORREF(COL_CANVAS));
+            let brush_white = CreateSolidBrush(COLORREF(COL_WHITE));
+
+            let static_cls = to_wide("STATIC");
+            let button_cls = to_wide("BUTTON");
+            let edit_cls = to_wide("EDIT");
+
+            let mk = |cls: &[u16],
+                      text: &str,
+                      ex: WINDOW_EX_STYLE,
+                      style: WINDOW_STYLE,
+                      x: i32,
+                      y: i32,
+                      w: i32,
+                      h: i32,
+                      id: usize|
+             -> HWND {
+                let tw = to_wide(text);
+                CreateWindowExW(
+                    ex,
+                    PCWSTR(cls.as_ptr()),
+                    PCWSTR(tw.as_ptr()),
+                    style,
+                    x,
+                    y,
+                    w,
+                    h,
+                    Some(hwnd),
+                    Some(HMENU(id as *mut std::ffi::c_void)),
+                    Some(hinst),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+
+            // Footer buttons
+            let btn_back = mk(
+                &button_cls,
+                "< Back",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                290, 396, 92, 30, ID_BTN_BACK,
+            );
+            let btn_next = mk(
+                &button_cls,
+                "Next >",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                390, 396, 108, 30, ID_BTN_NEXT,
+            );
+            let btn_cancel = mk(
+                &button_cls,
+                "Cancel",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                506, 396, 86, 30, ID_BTN_CANCEL,
+            );
+
+            // Page 1 controls
+            let summary_txt = if preview.encrypted {
+                format!(
+                    "Package: {}  •  {} block(s)  •  AES-256 Encrypted (password required on next step)",
+                    preview.package_name, preview.block_count
+                )
+            } else {
+                let app_cnt = preview.manifest.as_ref().map(|m| m.apps.len()).unwrap_or(0);
+                format!(
+                    "Package: {}  •  {} app(s)  •  {} verified block(s)",
+                    preview.package_name, app_cnt, preview.block_count
+                )
+            };
+            let p1_summary = mk(
+                &static_cls,
+                &summary_txt,
+                WINDOW_EX_STYLE(0),
+                WS_CHILD | WS_VISIBLE,
+                24, 92, 560, 22, 0,
+            );
+
+            let mut apps_lines = String::new();
+            if preview.encrypted {
+                apps_lines.push_str(
+                    "This package is encrypted. App details and existing-app checks will unlock automatically once you enter the password on Step 2.\r\n",
+                );
+            } else if preview.existing_apps.is_empty() {
+                apps_lines.push_str("Standalone folder / configuration bundle ready to restore.\r\n");
+            } else {
+                for app in &preview.existing_apps {
+                    let mut badges = Vec::new();
+                    if app.already_installed {
+                        let ver = app
+                            .installed_version
+                            .as_deref()
+                            .map(|v| format!(" v{}", v))
+                            .unwrap_or_default();
+                        badges.push(format!("ALREADY INSTALLED{}", ver));
+                    }
+                    if app.is_running {
+                        badges.push("CURRENTLY RUNNING".to_string());
+                    }
+                    if badges.is_empty() {
+                        apps_lines.push_str(&format!("• {}  [Ready to install]\r\n", app.app_name));
+                    } else {
+                        apps_lines.push_str(&format!(
+                            "• {}  [{}]\r\n",
+                            app.app_name,
+                            badges.join(" • ")
+                        ));
+                    }
+                }
+            }
+            let p1_apps_box = mk(
+                &edit_cls,
+                &apps_lines,
+                WS_EX_CLIENTEDGE,
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_VSCROLL
+                    | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
+                24, 120, 560, 125, 0,
+            );
+
+            let p1_chk_runtime = mk(
+                &button_cls,
+                "Include Runtime (Application binaries & install folder)",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                24, 258, 550, 22, ID_CHK_RUNTIME,
+            );
+            let p1_chk_memory = mk(
+                &button_cls,
+                "Include Memory & Settings (User configs, profiles, AppData)",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                24, 286, 550, 22, ID_CHK_MEMORY,
+            );
+            let p1_chk_cache = mk(
+                &button_cls,
+                "Include Caches (SDK / package caches)",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                24, 314, 550, 22, ID_CHK_CACHE,
+            );
+            let p1_chk_skip_existing = mk(
+                &button_cls,
+                "Skip already-installed or currently running apps (Recommended)",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                24, 344, 550, 22, ID_CHK_SKIP_EXISTING,
+            );
+            set_checked(p1_chk_runtime, true);
+            set_checked(p1_chk_memory, true);
+            set_checked(p1_chk_cache, true);
+            set_checked(p1_chk_skip_existing, true);
+
+            // Page 2 controls
+            let p2_target_lbl = mk(
+                &static_cls,
+                "Destination Folder:",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD,
+                24, 100, 550, 20, 0,
+            );
+            let p2_target_hint = mk(
+                &static_cls,
+                "Leave blank to restore each app to its original Windows path, or pick a folder below:",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD,
+                24, 122, 560, 20, 0,
+            );
+            let p2_target_edit = mk(
+                &edit_cls,
+                "",
+                WS_EX_CLIENTEDGE,
+                WS_CHILD | WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                24, 148, 456, 26, ID_EDIT_TARGET,
+            );
+            let p2_browse_btn = mk(
+                &button_cls,
+                "Browse...",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                488, 147, 96, 28, ID_BTN_BROWSE,
+            );
+
+            let pw_label_text = if preview.encrypted {
+                "Archive Password (Required — AES-256-GCM encrypted):"
+            } else {
+                "Archive Password (Not encrypted — leave blank):"
+            };
+            let p2_pw_lbl = mk(
+                &static_cls,
+                pw_label_text,
+                WINDOW_EX_STYLE(0),
+                WS_CHILD,
+                24, 204, 560, 20, 0,
+            );
+            let p2_pw_edit = mk(
+                &edit_cls,
+                "",
+                WS_EX_CLIENTEDGE,
+                WS_CHILD
+                    | WS_TABSTOP
+                    | WS_BORDER
+                    | WINDOW_STYLE((ES_AUTOHSCROLL | ES_PASSWORD) as u32),
+                24, 230, 320, 26, ID_EDIT_PASSWORD,
+            );
+            set_enabled(p2_pw_edit, preview.encrypted);
+
+            // Page 3 controls
+            let p3_status_lbl = mk(
+                &static_cls,
+                "Preparing extraction...",
+                WINDOW_EX_STYLE(0),
+                WS_CHILD,
+                24, 100, 560, 24, 0,
+            );
+            let p3_log_box = mk(
+                &edit_cls,
+                "",
+                WS_EX_CLIENTEDGE,
+                WS_CHILD
+                    | WS_VSCROLL
+                    | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
+                24, 170, 560, 192, 0,
+            );
+
+            for ctrl in [
+                btn_back,
+                btn_next,
+                btn_cancel,
+                p1_apps_box,
+                p1_chk_runtime,
+                p1_chk_memory,
+                p1_chk_cache,
+                p1_chk_skip_existing,
+                p2_target_hint,
+                p2_target_edit,
+                p2_browse_btn,
+                p2_pw_edit,
+                p3_log_box,
+            ] {
+                set_font(ctrl, font_ui);
+            }
+            for ctrl in [p1_summary, p2_target_lbl, p2_pw_lbl, p3_status_lbl] {
+                set_font(ctrl, font_bold);
+            }
+
+            let state = WizardState {
+                exe_path,
+                preview,
+                page: 0,
+                running: false,
+                finished: false,
+                progress_pct: 0,
+                progress_text: String::new(),
+                font_title,
+                font_sub,
+                font_ui,
+                font_bold,
+                brush_canvas,
+                brush_white,
+                hwnd,
+                btn_back,
+                btn_next,
+                btn_cancel,
+                p1_summary,
+                p1_apps_box,
+                p1_chk_runtime,
+                p1_chk_memory,
+                p1_chk_cache,
+                p1_chk_skip_existing,
+                p2_target_lbl,
+                p2_target_hint,
+                p2_target_edit,
+                p2_browse_btn,
+                p2_pw_lbl,
+                p2_pw_edit,
+                p3_status_lbl,
+                p3_log_box,
+            };
+            sync_page_visibility(&state);
+
+            WIZARD_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(state);
+            });
+
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = UpdateWindow(hwnd);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            // Cleanup GDI handles
+            WIZARD_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().take() {
+                    let _ = DeleteObject(HGDIOBJ(st.font_title.0));
+                    let _ = DeleteObject(HGDIOBJ(st.font_sub.0));
+                    let _ = DeleteObject(HGDIOBJ(st.font_ui.0));
+                    let _ = DeleteObject(HGDIOBJ(st.font_bold.0));
+                    let _ = DeleteObject(HGDIOBJ(st.brush_canvas.0));
+                    let _ = DeleteObject(HGDIOBJ(st.brush_white.0));
+                }
+            });
+        }
+
+        Ok(())
+    }
+}
+
 fn main() {
-    if let Err(err) = run() {
-        eprintln!("CloneBox SFX Error: {}", err);
-        std::process::exit(1);
+    let cli = match parse_args() {
+        Ok(c) => c,
+        Err(err) => {
+            #[cfg(target_os = "windows")]
+            attach_parent_console_if_available();
+            eprintln!("CloneBox SFX Error: {}", err);
+            std::process::exit(1);
+        }
+    };
+
+    if cli.has_cli_action {
+        if let Err(err) = run_cli(cli) {
+            eprintln!("CloneBox SFX Error: {}", err);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let exe_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("CloneBox SFX Error: {}", err);
+            std::process::exit(1);
+        }
+    };
+
+    // STEP A: Hand off to installed CloneBox GUI unless --force-standalone was specified
+    if !cli.force_standalone && try_handoff_to_clonebox_gui(&exe_path) {
+        return;
+    }
+
+    // STEP B: Launch sleek native Win32 visual setup wizard (no black console window)
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(err) = win32_wizard::run_visual_wizard(exe_path) {
+            let title: Vec<u16> = "CloneBox SFX Error\0".encode_utf16().collect();
+            let body: Vec<u16> = format!("{}\0", err).encode_utf16().collect();
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                    None,
+                    windows::core::PCWSTR(body.as_ptr()),
+                    windows::core::PCWSTR(title.as_ptr()),
+                    windows::Win32::UI::WindowsAndMessaging::MB_OK
+                        | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+                );
+            }
+            std::process::exit(1);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let fallback_cli = CliArgs {
+            target: None,
+            password: None,
+            verify_only: false,
+            help: false,
+            force_standalone: true,
+            has_cli_action: true,
+        };
+        if let Err(err) = run_cli(fallback_cli) {
+            eprintln!("CloneBox SFX Error: {}", err);
+            std::process::exit(1);
+        }
     }
 }

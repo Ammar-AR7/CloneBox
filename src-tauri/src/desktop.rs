@@ -455,8 +455,28 @@ pub fn get_uac_status() -> Result<UacStatus, String> {
     })
 }
 
+fn ensure_elevation_safe(
+    jobs: &crate::models::JobRegistry,
+    force: Option<bool>,
+) -> Result<(), String> {
+    if !force.unwrap_or(false) && jobs.has_active_jobs() {
+        return Err(
+            "[ACTIVE_JOB_RUNNING] A pack/restore/move operation is currently running. Finish or cancel it before switching privileges."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub fn restart_as_admin(app: tauri::AppHandle, args: Vec<String>) -> Result<(), String> {
+pub fn restart_as_admin(
+    app: tauri::AppHandle,
+    jobs: tauri::State<'_, crate::models::JobRegistry>,
+    args: Vec<String>,
+    force: Option<bool>,
+) -> Result<(), String> {
+    ensure_elevation_safe(&jobs, force)?;
+
     #[cfg(target_os = "windows")]
     {
         use windows::core::{HSTRING, PCWSTR};
@@ -652,5 +672,27 @@ pub fn get_system_drives() -> Result<Vec<DriveInfo>, String> {
     #[cfg(not(target_os = "windows"))]
     {
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::JobRegistry;
+
+    #[test]
+    fn elevation_guard_blocks_when_job_running_unless_forced() {
+        let jobs = JobRegistry::new();
+        assert!(ensure_elevation_safe(&jobs, None).is_ok());
+        assert!(ensure_elevation_safe(&jobs, Some(false)).is_ok());
+
+        let _flag = jobs.register("pack-test-1");
+        let err = ensure_elevation_safe(&jobs, None).unwrap_err();
+        assert!(err.starts_with("[ACTIVE_JOB_RUNNING]"));
+        assert!(ensure_elevation_safe(&jobs, Some(false)).is_err());
+        assert!(ensure_elevation_safe(&jobs, Some(true)).is_ok());
+
+        jobs.finish("pack-test-1");
+        assert!(ensure_elevation_safe(&jobs, None).is_ok());
     }
 }

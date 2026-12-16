@@ -19,8 +19,18 @@ static PENDING_OPEN_PACKAGE: Mutex<Option<String>> = Mutex::new(None);
 
 fn find_clonebox_arg() -> Option<String> {
     std::env::args().skip(1).find(|arg| {
-        let lower = arg.trim().to_ascii_lowercase();
-        lower.ends_with(".clonebox")
+        let trimmed = arg.trim().trim_matches('"');
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(".clonebox") {
+            return true;
+        }
+        if lower.ends_with(".exe") {
+            let p = std::path::Path::new(trimmed);
+            if p.is_file() && archive::sfx::is_sfx_executable(p) {
+                return true;
+            }
+        }
+        false
     })
 }
 
@@ -120,6 +130,7 @@ fn main() {
             discovery::add_custom_dev_stack,
             discovery::remove_custom_dev_stack,
             archive::pack_bundle,
+            archive::estimate_compression_profile,
             archive::inspect_package,
             archive::verify_package_integrity,
             archive::export_sfx_exe,

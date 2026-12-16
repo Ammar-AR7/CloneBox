@@ -4,6 +4,7 @@ import type {
   ActivityLogEntry,
   AppFootprint,
   AppSettings,
+  CompressionEstimateReport,
   CustomDevStack,
   DevStack,
   DriveInfo,
@@ -88,6 +89,17 @@ export const cloneboxApi = {
   packBundle: (params: { config: PackConfig }): Promise<PackResult> =>
     safeInvoke<PackResult>('pack_bundle', params),
 
+  estimateCompressionProfile: (params: {
+    totalBytes: number;
+    runtimeBytes?: number;
+    memoryBytes?: number;
+    cacheBytes?: number;
+    level: number;
+    encrypted: boolean;
+    exportSfx?: boolean;
+  }): Promise<CompressionEstimateReport> =>
+    safeInvoke<CompressionEstimateReport>('estimate_compression_profile', params),
+
   inspectPackage: (params: { path: string; password?: string }): Promise<PackageInspection> =>
     safeInvoke<PackageInspection>('inspect_package', params),
 
@@ -153,8 +165,11 @@ export const cloneboxApi = {
   getUacStatus: (): Promise<UacStatus> =>
     safeInvoke<UacStatus>('get_uac_status'),
 
-  restartAsAdmin: (params?: { args?: string[] }): Promise<void> =>
-    safeInvoke<void>('restart_as_admin', { args: params?.args ?? [] }),
+  restartAsAdmin: (params?: { args?: string[]; force?: boolean }): Promise<void> =>
+    safeInvoke<void>('restart_as_admin', {
+      args: params?.args ?? [],
+      ...(params?.force !== undefined ? { force: params.force } : {}),
+    }),
 
   getFileAssociationStatus: (): Promise<FileAssociationStatus> =>
     safeInvoke<FileAssociationStatus>('get_file_association_status'),

@@ -17,6 +17,35 @@ use walkdir::WalkDir;
 const COPY_BUF_SIZE: usize = 64 * 1024;
 const PROGRESS_EMIT_INTERVAL_MS: u128 = 100;
 
+fn is_permission_denied_io(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5)
+}
+
+fn format_io_err(context: &str, err: std::io::Error) -> String {
+    if is_permission_denied_io(&err) {
+        format!("[ADMIN_REQUIRED] {}: {}", context, err)
+    } else {
+        format!("{}: {}", context, err)
+    }
+}
+
+fn tag_admin_required_if_denied(msg: String) -> String {
+    if msg.contains("[ADMIN_REQUIRED]") {
+        return msg;
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("access is denied")
+        || lower.contains("os error 5")
+        || lower.contains("permission denied")
+        || lower.contains("sufficient privilege")
+        || lower.contains("requires elevation")
+    {
+        format!("[ADMIN_REQUIRED] {}", msg)
+    } else {
+        msg
+    }
+}
+
 fn normalize_win_path(p: &str) -> String {
     let mut s = p.trim().replace('/', "\\");
     while s.ends_with('\\') && s.len() > 3 {
@@ -222,7 +251,7 @@ fn remove_path_robust(path: &Path) -> Result<(), String> {
         }
         return fs::remove_file(path)
             .or_else(|_| fs::remove_dir(path))
-            .map_err(|e| format!("Failed to remove link '{}': {}", path.display(), e));
+            .map_err(|e| format_io_err(&format!("Failed to remove link '{}'", path.display()), e));
     }
 
     if meta.is_file() {
@@ -232,7 +261,7 @@ fn remove_path_robust(path: &Path) -> Result<(), String> {
             let _ = fs::set_permissions(path, perms);
         }
         return fs::remove_file(path)
-            .map_err(|e| format!("Failed to remove file '{}': {}", path.display(), e));
+            .map_err(|e| format_io_err(&format!("Failed to remove file '{}'", path.display()), e));
     }
 
     if fs::remove_dir_all(path).is_ok() {
@@ -269,21 +298,25 @@ fn remove_path_robust(path: &Path) -> Result<(), String> {
 
     if path.exists() {
         fs::remove_dir_all(path)
-            .map_err(|e| format!("Failed to remove directory '{}': {}", path.display(), e))?;
+            .map_err(|e| format_io_err(&format!("Failed to remove directory '{}'", path.display()), e))?;
     }
     Ok(())
 }
 
 fn copy_file_verified_sha256(src: &Path, dst: &Path) -> Result<u64, String> {
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent directory '{}': {}", parent.display(), e))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format_io_err(
+                &format!("Failed to create parent directory '{}'", parent.display()),
+                e,
+            )
+        })?;
     }
 
     let mut reader = File::open(src)
-        .map_err(|e| format!("Failed to open source file '{}': {}", src.display(), e))?;
+        .map_err(|e| format_io_err(&format!("Failed to open source file '{}'", src.display()), e))?;
     let mut writer = File::create(dst)
-        .map_err(|e| format!("Failed to create target file '{}': {}", dst.display(), e))?;
+        .map_err(|e| format_io_err(&format!("Failed to create target file '{}'", dst.display()), e))?;
 
     let mut src_hasher = Sha256::new();
     let mut buf = vec![0u8; COPY_BUF_SIZE];
@@ -364,11 +397,11 @@ fn create_ntfs_junction(source_link: &Path, target_dir: &Path) -> Result<(), Str
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let msg = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(format!(
+            return Err(tag_admin_required_if_denied(format!(
                 "mklink /J failed (code {:?}): {}",
                 output.status.code(),
                 msg
-            ));
+            )));
         }
 
         if fs::symlink_metadata(source_link).is_err() {
@@ -537,7 +570,7 @@ fn remap_registry_key_recursive(
                             bytes: std::borrow::Cow::Owned(bytes),
                         };
                         key.set_raw_value(&name, &new_reg_val).map_err(|e| {
-                            format!("Failed to update registry value '{}': {}", name, e)
+                            format_reg_io_err_mover(&format!("Failed to update registry value '{}'", name), e)
                         })?;
                         updated_count += 1;
                     }
@@ -557,7 +590,10 @@ fn remap_registry_key_recursive(
                     }
                     if any_changed {
                         key.set_value(&name, &new_vec).map_err(|e| {
-                            format!("Failed to update multi-string registry value '{}': {}", name, e)
+                            format_reg_io_err_mover(
+                                &format!("Failed to update multi-string registry value '{}'", name),
+                                e,
+                            )
                         })?;
                         updated_count += 1;
                     }
@@ -571,11 +607,18 @@ fn remap_registry_key_recursive(
     for sub_name in subkey_names {
         let sub_key = key
             .open_subkey_with_flags(&sub_name, KEY_READ | KEY_WRITE)
-            .map_err(|e| format!("Failed to open subkey '{}' for writing: {}", sub_name, e))?;
+            .map_err(|e| {
+                format_reg_io_err_mover(&format!("Failed to open subkey '{}' for writing", sub_name), e)
+            })?;
         updated_count += remap_registry_key_recursive(&sub_key, old_path, new_path)?;
     }
 
     Ok(updated_count)
+}
+
+#[cfg(target_os = "windows")]
+fn format_reg_io_err_mover(context: &str, err: std::io::Error) -> String {
+    format_io_err(context, err)
 }
 
 #[cfg(target_os = "windows")]
@@ -660,10 +703,10 @@ fn apply_remap_strategy(
                         &new_val,
                     ) {
                         state.rollback();
-                        return Err(format!(
+                        return Err(tag_admin_required_if_denied(format!(
                             "Failed to update environment variable '{}': {}",
                             entry.name, e
-                        ));
+                        )));
                     }
                     env_changed = true;
                 }
@@ -706,9 +749,9 @@ fn apply_remap_strategy(
                 Ok(k) => k,
                 Err(e) => {
                     state.rollback();
-                    return Err(format!(
-                        "Failed to open registry key '{}\\{}' for writing: {}",
-                        hive, key_path, e
+                    return Err(format_io_err(
+                        &format!("Failed to open registry key '{}\\{}' for writing", hive, key_path),
+                        e,
                     ));
                 }
             };
@@ -741,8 +784,9 @@ fn move_local_app_sync_inner(
     let src_path = Path::new(&src_clean);
     let dst_path = Path::new(&dst_clean);
 
-    let src_meta = fs::symlink_metadata(src_path)
-        .map_err(|e| format!("Source path '{}' is not accessible: {}", src_clean, e))?;
+    let src_meta = fs::symlink_metadata(src_path).map_err(|e| {
+        format_io_err(&format!("Source path '{}' is not accessible", src_clean), e)
+    })?;
     if src_meta.file_type().is_symlink() {
         return Err(format!(
             "Source path '{}' is already a junction or symbolic link.",
@@ -850,9 +894,9 @@ fn move_local_app_sync_inner(
     // 4. Create target directories and copy + SHA-256 verify all files
     let dst_existed_empty = dst_path.exists();
     if let Err(e) = fs::create_dir_all(dst_path) {
-        return Err(format!(
-            "Failed to create target directory '{}': {}",
-            dst_clean, e
+        return Err(format_io_err(
+            &format!("Failed to create target directory '{}'", dst_clean),
+            e,
         ));
     }
 
@@ -861,7 +905,7 @@ fn move_local_app_sync_inner(
             if !dst_existed_empty {
                 let _ = remove_path_robust(dst_path);
             }
-            return Err(format!("Failed to create subdirectory: {}", e));
+            return Err(format_io_err("Failed to create subdirectory", e));
         }
     }
 
@@ -967,9 +1011,12 @@ fn move_local_app_sync_inner(
     let bak_path = PathBuf::from(format!("{}.clonebox_bak_{}", src_clean, ts_ms));
     if let Err(e) = fs::rename(src_path, &bak_path) {
         let _ = remove_path_robust(dst_path);
-        let err_msg = format!(
-            "Failed to rename source folder '{}' to backup before linking: {}",
-            src_clean, e
+        let err_msg = format_io_err(
+            &format!(
+                "Failed to rename source folder '{}' to backup before linking",
+                src_clean
+            ),
+            e,
         );
         let duration_ms = started.elapsed().as_millis() as u64;
         emit_move_progress(
@@ -1366,7 +1413,10 @@ pub fn purge_app_sync_in_data_dir(config: &PurgeConfig, data_dir: &Path) -> Resu
         }
         match crate::discovery::registry::delete_registry_subtree(&hive, &key_path) {
             Ok(()) => removed_registry_keys.push(raw_key.clone()),
-            Err(e) => errors.push(format!("Registry delete '{}\\{}': {}", hive, key_path, e)),
+            Err(e) => errors.push(tag_admin_required_if_denied(format!(
+                "Registry delete '{}\\{}': {}",
+                hive, key_path, e
+            ))),
         }
     }
 
@@ -1391,7 +1441,10 @@ pub fn purge_app_sync_in_data_dir(config: &PurgeConfig, data_dir: &Path) -> Resu
             for scope in matching_scopes {
                 match crate::discovery::registry::remove_env_var(&scope, trimmed) {
                     Ok(()) => env_removed = true,
-                    Err(e) => errors.push(format!("ENV remove '{}' ({}): {}", trimmed, scope, e)),
+                    Err(e) => errors.push(tag_admin_required_if_denied(format!(
+                        "ENV remove '{}' ({}): {}",
+                        trimmed, scope, e
+                    ))),
                 }
             }
         }
@@ -1636,5 +1689,25 @@ mod tests {
         assert_eq!(logs[0].bytes_processed, 1536);
 
         let _ = remove_path_robust(&root);
+    }
+
+    #[test]
+    fn permission_denied_errors_include_admin_required_marker() {
+        let io_perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access is denied");
+        let formatted = format_io_err("Failed to remove directory 'C:\\Program Files\\Demo'", io_perm);
+        assert!(formatted.starts_with("[ADMIN_REQUIRED]"));
+
+        let os5 = std::io::Error::from_raw_os_error(5);
+        let formatted_os5 = format_io_err("Registry delete", os5);
+        assert!(formatted_os5.starts_with("[ADMIN_REQUIRED]"));
+
+        let tagged = tag_admin_required_if_denied(
+            "Registry delete 'HKLM\\SOFTWARE\\Demo': Access is denied. (os error 5)".to_string(),
+        );
+        assert!(tagged.starts_with("[ADMIN_REQUIRED]"));
+
+        let normal_err = std::io::Error::new(std::io::ErrorKind::NotFound, "not found");
+        let normal_msg = format_io_err("Missing file", normal_err);
+        assert!(!normal_msg.contains("[ADMIN_REQUIRED]"));
     }
 }

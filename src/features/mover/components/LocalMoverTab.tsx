@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
   ArrowRightLeft,
   CheckCircle2,
+  ChevronDown,
   Cpu,
   FolderOpen,
   FolderOutput,
@@ -56,6 +57,35 @@ export interface LocalMoverTabProps {
 
 type SourcePickMode = 'apps' | 'stacks' | 'custom';
 
+function pathRequiresAdmin(paths: string[], regKeys: string[]): boolean {
+  const protectedRoots = [
+    '\\program files (x86)',
+    '\\program files',
+    '\\programdata',
+    '\\windows',
+  ];
+  const hasProtectedPath = paths.some((raw) => {
+    const normalized = raw.trim().replace(/\//g, '\\').toLowerCase();
+    return protectedRoots.some((root) => normalized.includes(root));
+  });
+  const hasHklmKey = regKeys.some((raw) => {
+    const upper = raw.trim().toUpperCase();
+    return upper.startsWith('HKLM\\') || upper.startsWith('HKEY_LOCAL_MACHINE\\');
+  });
+  return hasProtectedPath || hasHklmKey;
+}
+
+function isAdminRequiredError(errText?: string | null): boolean {
+  if (!errText) return false;
+  const lower = errText.toLowerCase();
+  return (
+    lower.includes('[admin_required]') ||
+    lower.includes('access is denied') ||
+    lower.includes('os error 5') ||
+    lower.includes('permissiondenied')
+  );
+}
+
 export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
   drives,
   externalTargetDrive,
@@ -65,6 +95,11 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
   const queryClient = useQueryClient();
   const activeJob = useJobStore((s) => s.activeJob);
   const addToast = useJobStore((s) => s.addToast);
+  const isAdmin = useJobStore((s) => s.isAdmin);
+
+  const appSelectSeqRef = useRef(0);
+  const lockCheckSeqRef = useRef(0);
+  const [isElevating, setIsElevating] = useState(false);
 
   const [sourceMode, setSourceMode] = useState<SourcePickMode>('apps');
   const [searchTerm, setSearchTerm] = useState('');
@@ -175,6 +210,9 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
   }, [devStacks, searchTerm]);
 
   const handleSelectApp = async (app: InstalledApp) => {
+    const seq = ++appSelectSeqRef.current;
+    lockCheckSeqRef.current += 1;
+
     setSelectedAppId(app.id);
     setSourcePath(app.installLocation);
     setSourceLabel(app.name);
@@ -196,8 +234,10 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
 
     // Inspect footprint to enrich registry keys & env vars
     try {
-      const [footprint] = await cloneboxApi.inspectAppFootprint({ appIds: [app.id] });
-      if (footprint) {
+      const footprints = await cloneboxApi.inspectAppFootprint({ appIds: [app.id] });
+      if (seq !== appSelectSeqRef.current) return;
+      const footprint = footprints.find((item) => item.appId === app.id) ?? footprints[0];
+      if (footprint && footprint.appId === app.id) {
         const regList = Array.from(
           new Set([
             ...baseReg,
@@ -217,6 +257,8 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
   };
 
   const handleSelectStackDir = (stack: DevStack, dir: HeavyDirInfo) => {
+    appSelectSeqRef.current += 1;
+    lockCheckSeqRef.current += 1;
     setSelectedAppId(stack.id);
     setSourcePath(dir.path);
     setSourceLabel(`${stack.name} — ${dir.label}`);
@@ -290,9 +332,13 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
 
   // Running Process Guard
   const checkLocksMutation = useMutation({
-    mutationFn: (pathToCheck: string) =>
-      cloneboxApi.checkLockingProcesses({ paths: [pathToCheck] }),
-    onSuccess: (procs) => {
+    mutationFn: async (pathToCheck: string) => {
+      const seq = ++lockCheckSeqRef.current;
+      const procs = await cloneboxApi.checkLockingProcesses({ paths: [pathToCheck] });
+      return { seq, procs };
+    },
+    onSuccess: ({ seq, procs }) => {
+      if (seq !== lockCheckSeqRef.current) return;
       setLockingProcesses(procs);
       setHasCheckedLocks(true);
       if (procs.length === 0) {
@@ -333,9 +379,11 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
         variant: 'success',
       });
       if (sourcePath.trim()) {
+        const seq = ++lockCheckSeqRef.current;
         const remaining = await cloneboxApi.checkLockingProcesses({
           paths: [sourcePath.trim()],
         });
+        if (seq !== lockCheckSeqRef.current) return;
         setLockingProcesses(remaining);
         setHasCheckedLocks(true);
       }
@@ -348,6 +396,30 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
       });
     },
   });
+
+  const handleRestartAsAdmin = async () => {
+    const state = useJobStore.getState();
+    if (
+      state.activeJob ||
+      state.packSession?.inProgress ||
+      state.restoreSession?.inProgress
+    ) {
+      state.requestAdminElevation([]);
+      return;
+    }
+    setIsElevating(true);
+    try {
+      await cloneboxApi.restartAsAdmin({ args: [] });
+    } catch (err) {
+      addToast({
+        title: isRtl ? 'تعذر إعادة التشغيل كمسؤول' : 'Elevation Failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'warning',
+      });
+    } finally {
+      setIsElevating(false);
+    }
+  };
 
   const moveMutation = useMutation({
     mutationFn: async () => {
@@ -429,6 +501,11 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
     }
     return null;
   }, [sourcePath, targetPath, isRtl]);
+
+  const requiresAdmin = useMemo(
+    () => pathRequiresAdmin([sourcePath, targetPath], registryKeys),
+    [sourcePath, targetPath, registryKeys]
+  );
 
   const canExecuteMove =
     Boolean(sourcePath.trim()) &&
@@ -1019,6 +1096,39 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
           </div>
         </div>
 
+        {/* UAC Pre-Check Banner */}
+        {requiresAdmin && !isAdmin && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/12 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <ShieldAlert className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-amber-800 dark:text-amber-200">
+                  {isRtl
+                    ? 'يتطلب النقل صلاحيات المسؤول (UAC)'
+                    : 'Administrator Privileges Required (UAC)'}
+                </p>
+                <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5 leading-relaxed">
+                  {isRtl
+                    ? 'المسار المصدر/الهدف يقع ضمن Program Files أو النظام، أو يتضمن مفاتيح HKLM. يُنصح بإعادة التشغيل كمسؤول لتفادي فشل الصلاحيات.'
+                    : 'Source/target paths touch Program Files or System folders, or include HKLM keys. Restart as Administrator to avoid permission errors.'}
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={isElevating}
+              onClick={() => void handleRestartAsAdmin()}
+              className="border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200 hover:bg-amber-500/25 shrink-0"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>
+                {isRtl ? 'إعادة التشغيل كمسؤول (UAC)' : 'Restart as Admin (UAC)'}
+              </span>
+            </Button>
+          </div>
+        )}
+
         {/* Locking Processes Alert List */}
         {lockingProcesses.length > 0 && (
           <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 space-y-3">
@@ -1161,10 +1271,42 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
               </div>
             </div>
 
+            {!moveResult.success && isAdminRequiredError(moveResult.error) && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs text-amber-800 dark:text-amber-200 leading-relaxed">
+                  {isRtl
+                    ? 'فشل النقل بسبب نقص صلاحيات المسؤول (UAC) عند الوصول إلى Program Files أو إنشاء وصلة NTFS Junction أو تعديل الريجستري. أعد التشغيل كمسؤول ثم حاول مجدداً.'
+                    : 'Move failed due to missing Administrator privileges (UAC) when accessing Program Files, creating NTFS Junction, or updating HKLM registry. Restart as Administrator and retry.'}
+                </p>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={isElevating}
+                  onClick={() => void handleRestartAsAdmin()}
+                  className="shrink-0"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>{isRtl ? 'إعادة التشغيل كمسؤول الآن' : 'Restart as Admin Now'}</span>
+                </Button>
+              </div>
+            )}
+
             {moveResult.error && (
-              <p className="text-xs text-rose-600 dark:text-rose-400 break-words">
-                {moveResult.error}
-              </p>
+              isAdminRequiredError(moveResult.error) ? (
+                <details className="text-xs">
+                  <summary className="cursor-pointer font-semibold text-rose-700 dark:text-rose-300 inline-flex items-center gap-1 select-none">
+                    <ChevronDown className="w-3.5 h-3.5" />
+                    <span>{isRtl ? 'عرض التفاصيل التقنية للخطأ' : 'Show technical error details'}</span>
+                  </summary>
+                  <pre className="mt-2 p-2.5 rounded-lg bg-slate-950/10 dark:bg-slate-950/40 font-mono text-[11px] whitespace-pre-wrap break-words text-rose-700 dark:text-rose-300 selectable-text">
+                    {moveResult.error}
+                  </pre>
+                </details>
+              ) : (
+                <p className="text-xs text-rose-600 dark:text-rose-400 break-words">
+                  {moveResult.error}
+                </p>
+              )
             )}
 
             {moveResult.success && (

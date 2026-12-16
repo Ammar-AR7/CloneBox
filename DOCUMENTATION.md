@@ -1,7 +1,14 @@
 # 📘 CloneBox v1.0.0 Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
 
+<div align="center">
+  <img src="docs/images/clonebox-hero-banner.jpg" alt="CloneBox Hero Banner" width="100%" />
+</div>
+
 > **توثيق مزدوج المستوى (Dual-Layer Documentation):**  
-> يشرح هذا الدليل **كل ميزة في CloneBox بلغة عربية/إنجليزية مبسطة** تناسب أي مستخدم، متبوعةً بـ **المواصفات التقنية الكاملة** (البنية المعمارية، أوامر IPC، صيغة الملفات الثنائية `.clonebox`، ووصفات التطوير) للمبرمجين ووكلاء الذكاء الاصطناعي.
+> يشرح هذا الدليل **كل ميزة في CloneBox بلغة عربية/إنجليزية مبسطة** تناسب أي مستخدم، متبوعةً بـ **المواصفات التقنية الكاملة** (البنية المعمارية، أوامر IPC الـ 34، صيغة الملفات الثنائية `.clonebox`، ومقدّر الضغط المعايَر بالمعالج) للمبرمجين ووكلاء الذكاء الاصطناعي.
+
+- [🖼️ شعار النظام ومخطط المميزات (Features Showcase)](docs/images/clonebox-features-showcase.jpg)
+- [🖼️ الغلاف التعريفي (Hero Banner)](docs/images/clonebox-hero-banner.jpg)
 
 ---
 
@@ -14,7 +21,7 @@ e:\Projects\Desktop\CloneBox
 ├── src-tauri/                         # نواة Rust وخدمات Windows الأصلية
 │   ├── Cargo.toml                     # clonebox_lib + clonebox + clonebox-sfx-stub
 │   └── src/
-│       ├── main.rs                    # التهيئة، Single Instance (127.0.0.1:47839)، System Tray، 33 أمر IPC
+│       ├── main.rs                    # التهيئة، Single Instance (127.0.0.1:47839)، System Tray، 34 أمر IPC
 │       ├── models.rs                  # النماذج المشتركة (InstalledApp, DevStack, CustomDevStack, PackConfig...)
 │       ├── desktop.rs                 # Win32: ITaskbarList3, UAC, File Association, WinRT Toast, Single-Instance
 │       ├── process_guard.rs           # Toolhelp32 + Windows Restart Manager + إغلاق العمليات المقفولة
@@ -24,12 +31,13 @@ e:\Projects\Desktop\CloneBox
 │       ├── discovery/                 # محرك الاكتشاف الذكي
 │       │   ├── registry.rs            # مسح Uninstall (HKLM/WOW6432Node/HKCU)، التصنيف الذكي، رصد التشغيل الحي
 │       │   ├── icons.rs               # استخراج الأيقونات بدقة تصل إلى 96×96 RGBA PNG
-│       │   ├── recipes.rs             # 8 وصفات مدمجة + الترابط الديناميكي + probe_custom_stack
+│       │   ├── recipes.rs             # 21 وصفة مدمجة + فحص صارم بدون إيجابيات كاذبة + probe_custom_stack
 │       │   └── footprint.rs           # تحليل البصمة العميقة (Runtime / Memory / Cache / Registry / ENV / Shortcuts)
 │       └── archive/                   # محرك صيغة .clonebox
 │           ├── format.rs              # CLONEBX1 Header + AES-256-GCM (PBKDF2) + SHA-256 Block Index
 │           ├── tokens.rs              # ترميز وفك ترميز المسارات ({{USER_PROFILE}}, {{INSTALL_ROOT:...}}) وإعادة كتابة الإعدادات
-│           ├── packer.rs              # التغليف الطبقي متعدد الخيوط + Glob Exclusions + حماية Symlink Loops
+│           ├── packer.rs              # التغليف الطبقي + قراءة FILE_SHARE_READ|WRITE|DELETE + بث ETA/% الحي + skippedLockedFiles
+│           ├── mod.rs                 # أوامر التغليف ومقدّر الضغط المعايَر بالمعالج (estimate_compression_profile)
 │           ├── restorer.rs            # 4 أوضاع فك + Preflight Dry-Run + Transactional Rollback + WM_SETTINGCHANGE
 │           ├── verifier.rs            # التحقق من سلامة كل كتلة (SHA-256 & AES-GCM Tag)
 │           └── sfx.rs                 # بناء حزم .exe ذاتية الفك
@@ -61,6 +69,7 @@ e:\Projects\Desktop\CloneBox
 ### 🔹 1. القائمة الثابتة والتنقل المريح
 - **ماذا تفعل؟** تبقى القائمة الجانبية والشريط العلوي ثابتين في مكانهما دائماً بينما يتحرك المحتوى الداخلي فقط (`#clonebox-main-scroll`)، مما يمنحك وصولاً فورياً إلى أي شاشة دون الحاجة للصعود لأعلى الصفحة.
 - **الجولة الإرشادية والدليل في أي وقت:** اضغط على **"الدليل والجولة"** في الشريط العلوي (أو من شاشة **الإعدادات**) لإعادة تشغيل **الجولة السريعة** (5 محطات)، **الجولة الكاملة** (8 محطات تسلط الضوء مباشرة على العناصر)، أو فتح **الدليل المبسط** الذي يشرح كل المصطلحات دون أي تعقيد.
+- **مؤشر العمليات الحي في الشريط العلوي وجلسات التغليف/الاستعادة المستمرة:** عند بدء التغليف أو الاستعادة، يمكنك التنقل لأي صفحة أخرى دون فقدان التقدم؛ انقر على شريط النسبة المئوية في الشريط العلوي للعودة مباشرةً لمتابعة العملية (`getRouteForJobType`) أو اضغط زر **إلغاء** لإيقافها بأمان. وإذا ضغطت على التبديل لوضع المسؤول (`UAC`) أثناء عمل عملية نشطة، تظهر نافذة تحذير تحميك من إغلاق العملية الجارية بالخطأ.
 - **التلميحات الثنائية (`PlainTechHint`):** داخل شاشات التغليف، الاستعادة، الخزنة، وناقل الأقراص يظهر لك مربع نصي يشرح أولاً ما سيحدث **«ببساطة»** بلغة يومية واضحة، وبضغطة زر اختيارية يكشف **«التفاصيل التقنية»** الخاصة بالمتخصصين أو للمساعدة عبر الذكاء الاصطناعي.
 
 ### 🔹 2. مستكشف البرامج والفلاتر الذكية (`/`)
@@ -72,14 +81,15 @@ e:\Projects\Desktop\CloneBox
   - 🌐 **المتصفحات والوسائط (`Browsers & Media`)**: المتصفحات ومشغلات الصوت والفيديو.
   - 📦 **كبيرة الحجم (`>500MB`)**: للعثور فوراً على أضخم البرامج التي تستهلك قرص `C:`.
 - **وضوح الأيقونات:** يستخرج المحرك الأيقونات الحقيقية بجودة عالية تصل إلى **96×96 بكسل** وتظهر بإطار نظيف وواضح.
-- **بيئات التطوير المخصصة:** في تبويب **بيئات التطوير**، تستطيع عبر زر **«إضافة بيئة تطوير مخصصة»** تعريف أي بيئة عمل خاصة بك (مثل Go أو PHP أو محرك ألعاب مخصص) بتحديد مسارها ومجلدات الكاش ومتغيرات البيئة ليتم تغليفها ونقلها تماماً كالبيئات المدمجة.
+- **بيئات التطوير المكتشفة فقط افتراضياً (`Detected-Only Default`):** يعرض تبويب **بيئات التطوير** افتراضياً البيئات المثبتة فعلياً على جهازك (`stackFilter === 'detected'`) مع إمكانية التبديل لعرض كل الـ 21 بيئة المدعومة أو غير المثبتة، إضافةً لزر **«إضافة بيئة تطوير مخصصة»** لتعريف أي بيئة خاصة بك.
 
 ### 🔹 3. معالج التغليف الطبقي (`/pack`)
 يحوّل أي برنامج أو مجموعة برامج مترابطة إلى ملف واحد مضغوط `.clonebox` مقسّم إلى 4 طبقات يمكن فصلها عند الاستعادة:
 1. **ملفات التشغيل (Runtime):** ملفات البرنامج الرئيسية ليشتغل.
 2. **ذاكرة البرنامج وإعداداته (Memory):** حساباتك، إضافاتك، إعدادات `AppData` ومفاتيح الريجستري، مع إمكانية اختيار العناصر الفرعية بالاسم.
 3. **الملفات الثقيلة المؤقتة (Cache):** مثل كاش Pub وGradle وnpm لتوفير ساعات من إعادة التحميل.
-4. **مكونات الترابط (Linked Components):** عندما تختار Flutter مثلاً يقترح عليك ضم Gradle وAndroid SDK (وAndroid Studio إن كان مثبتاً) في حزمة واحدة متكاملة.
+- **التغليف للقراءة فقط بدون فقدان جودة (Read-Only Live Packing & Lossless Compression):** يستخدم CloneBox ضغطاً غير فاقد (`Lossless`: `flate2` / `brotli`) فلا يقلل جودة أي ملف أو صورة أو مشروع، كما يقرأ ملفات البرامج المفتوحة بصيغة مشاركة آمنة (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) دون الإضرار بالبرنامج الشغال. وفي حال قفل نظام التشغيل أو برنامج الحماية ملفاً بعينه، يتخطاه بأمان ويسجله في تقرير `skippedLockedFiles` دون إفساد الحزمة.
+- **مقدّر الضغط المعايَر بالمعالج وبث ETA/% الحي:** في الخطوة 3 من معالج التغليف، يقيس `estimate_compression_profile` سرعة معالجك ونوى CPU لتقدير **الحجم المتوقع بعد الضغط ونسبة التوفير والزمن التقريبي** لكل من `Fast (3)` و`Balanced (9)` و`Ultra (17)` قبل البدء، وفي الخطوة 4 يظهر شريط نسبة إنجاز واضح (`%`) مع عدّاد الوقت المتبقي (`etaSeconds`) ونسبة الضغط الفعلية لحظياً خلال الجمع (`5%–25%`) والضغط (`25%–92%`).
 
 ### 🔹 4. الاستعادة ودمج الكاش السريع (`/restore`)
 - **4 أوضاع استعادة:**
@@ -91,13 +101,14 @@ e:\Projects\Desktop\CloneBox
   - 🟢 آمن تماماً للنقل لأي قرص.
   - 🟡 يُنقل مع تحديث عناوين النظام ومتغيرات البيئة تلقائياً.
   - 🔴 يُفضّل إبقاء مساره الافتراضي لتجنب أعطال المسارات الصلبة.
-- **حماية Preflight وRollback:** يفحص البرنامج المساحة المتاحة، صلاحية المسؤول (UAC)، والعمليات المقفولة قبل التنفيذ، ويتراجع تلقائياً لاستعادة النسخة السابقة إذا حدث أي عطل غير متوقع.
+- **حماية Preflight وRollback ورصد البرامج المثبتة (`existingApps`):** يفحص البرنامج المساحة المتاحة، صلاحية المسؤول (UAC)، العمليات المقفولة، وما إذا كان أي برنامج داخل الحزمة **مثبتاً مسبقاً أو شغالاً حالياً** (`existingApps` مع زر **«تخطي البرامج المثبتة مسبقاً»** للتبديل التلقائي إلى الفك المخصص دون الكتابة فوق النسخة الحالية)، ويتراجع تلقائياً لاستعادة النسخة السابقة إذا حدث أي عطل غير متوقع.
+- **المثبّت المرئي `.exe` والتعرف في الخزنة (`Visual SFX Wizard`):** يفتح ملف `.exe` المصدر من CloneBox دون أي نافذة سوداء (`windows_subsystem = "windows"`)؛ فيسلم تلقائياً لواجهة CloneBox إن كانت مثبتة أو يعرض معالج Win32 مرئياً من 3 صفحات لاختيار الطبقات وتخطي البرامج المثبتة. كما تكتشف **خزنة الحزم (`Box Vault`)** ملفات `CBXSFX01` `.exe` المستقلة (`isStandaloneSfx`) وتتيح فحصها واستعادتها وحذفها بأمان حتى عند حذف `.clonebox`.
 
 ### 🔹 5. ناقل الأقراص المحلي (`/mover`)
 لتحرير مساحة قرص `C:` دون حذف البرامج:
 - **نقل مع اختصار ذكي (`NTFS Junction`):** ينقل المجلد للقرص الجديد ويترك رابطاً شفافاً في مكانه القديم فتستمر الاختصارات بالعمل طبيعياً.
 - **نقل مباشر وتحديث العناوين (`Remap`):** ينقل المجلد ويحدث مفاتيح Windows Registry ومتغيرات البيئة الرسمية.
-- **الحذف النظيف (`Clean Purge`):** يمسح البرنامج وآثاره في الريجستري و`AppData` مع خيار حفظ نسخة احتياطية قبل الحذف.
+- **الحذف النظيف (`Clean Purge`) وحماية السباق + UAC:** يمسح البرنامج وآثاره في الريجستري و`AppData` مع خيار حفظ نسخة احتياطية قبل الحذف. مزوّد بحارس تسلسل رتيب (`inspectSeqRef`) يمنع تداخل نتائج الفحص عند النقر السريع بين البرامج، وفحص مسبق لمجلدات `Program Files` / `ProgramData` / `HKLM` يتيح رفع الصلاحيات كمسؤول (UAC) بنقرة واحدة عند ظهور `[ADMIN_REQUIRED]`.
 
 ---
 
@@ -105,13 +116,26 @@ e:\Projects\Desktop\CloneBox
 
 ### أ. محرك اكتشاف بيئات التطوير والترابطات (`src-tauri/src/discovery/recipes.rs`)
 
-يدعم المحرك **8 وصفات مدمجة** بالإضافة إلى أي بيئات مخصصة يضيفها المستخدم (`CustomDevStack`):
+يدعم المحرك **21 وصفة مدمجة** بالإضافة إلى أي بيئات مخصصة يضيفها المستخدم (`CustomDevStack`) مع تحقق صارم يمنع الإيجابيات الكاذبة للمجلدات الفارغة أو المشتركة (`dir_has_real_content` وتجاهل WindowsApps stubs لـ Python):
 
 | المعرّف (`recipe_id`) | الاسم | المجلدات الثقيلة المرصودة | متغيرات البيئة المرتبطة (`ENV`) | الترابطات التلقائية (`linked_stack_ids`) |
 | :--- | :--- | :--- | :--- | :--- |
-| `flutter` | Flutter Complete Ecosystem | `Pub\Cache`, `fvm`, `.gradle`, `Local\Android\Sdk`, `.android`, `.flutter-devtools`, `.dart-tool` | `FLUTTER_ROOT`, `FLUTTER_HOME`, `PUB_CACHE`, `FVM_CACHE_PATH`, `GRADLE_USER_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `JAVA_HOME`, `CHROME_EXECUTABLE` | `android_sdk`, `java`, `git`, `vscode` + **`android_studio` ديناميكياً إذا كان مثبتاً** |
-| `android_studio` | Android Studio & JDK / AVD | مجلدات `AndroidStudio*` داخل `%APPDATA%\Google` و`%LOCALAPPDATA%\Google`, `.android`, `.gradle` | `ANDROID_STUDIO`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `GRADLE_USER_HOME`, `JAVA_HOME` | `android_sdk`, `java`, `flutter` (عند توفر Flutter) |
-| `android_sdk` | Android SDK & Gradle | `Local\Android\Sdk`, `.android`, `.gradle` | `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_USER_HOME`, `GRADLE_USER_HOME`, `JAVA_HOME` | `flutter`, `java` + **`android_studio` ديناميكياً إذا كان مثبتاً** |
+| `flutter` | Flutter Complete Ecosystem | `Pub\Cache`, `fvm`, `.gradle`, `Local\Android\Sdk`, `.android`, `.flutter-devtools`, `.dart-tool` | `FLUTTER_ROOT`, `FLUTTER_HOME`, `PUB_CACHE`, `FVM_CACHE_PATH`, `GRADLE_USER_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `JAVA_HOME`, `CHROME_EXECUTABLE` | `android_sdk`, `java_jdk`, `git_cli`, `vscode` + **`android_studio` ديناميكياً** |
+| `android_studio` | Android Studio & JDK / AVD | مجلدات `AndroidStudio*` داخل `%APPDATA%\Google` و`%LOCALAPPDATA%\Google`, `.android`, `.gradle` | `ANDROID_STUDIO`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `GRADLE_USER_HOME`, `JAVA_HOME` | `android_sdk`, `java_jdk`, `flutter` (عند توفر Flutter) |
+| `android_sdk` | Android SDK & Gradle | `Local\Android\Sdk`, `.android`, `.gradle` | `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_USER_HOME`, `GRADLE_USER_HOME`, `JAVA_HOME` | `flutter`, `java_jdk` + **`android_studio` ديناميكياً** |
+| `dotnet` | .NET SDK & NuGet | `Program Files\dotnet`, `.nuget\packages`, `Local\NuGet\v3-cache`, `.dotnet\tools` | `DOTNET_ROOT`, `NUGET_PACKAGES` | `visual_studio`, `vscode`, `dev_dotfiles` |
+| `java_jdk` | Java / JDK & Maven | `Java` / `Eclipse Adoptium` / `Microsoft` / `Zulu`, `.m2\repository`, `.gradle` | `JAVA_HOME`, `M2_HOME`, `MAVEN_HOME` | `flutter`, `android_sdk`, `android_studio`, `jetbrains` |
+| `golang` | Go (Golang) | `Program Files\Go`, `go\pkg\mod`, `Local\go-build` | `GOROOT`, `GOPATH`, `GOMODCACHE`, `GOCACHE` | `vscode`, `dev_dotfiles` |
+| `php_web` | PHP / Composer / Laragon / XAMPP | `C:\laragon`, `C:\xampp`, `C:\php`, `Roaming\Composer`, `Local\Composer` | `COMPOSER_HOME`, `COMPOSER_CACHE_DIR` | `node_nodered`, `vscode`, `databases` |
+| `docker` | Docker Desktop & Containers | `Program Files\Docker\Docker`, `.docker`, `Local\Docker\wsl` | `DOCKER_CONFIG` | `dev_dotfiles` |
+| `cpp_toolchain` | C/C++ (CMake / MinGW / MSYS2 / vcpkg) | `C:\msys64`, `C:\vcpkg`, `Program Files\CMake`, `Local\vcpkg` | `VCPKG_ROOT`, `MINGW_HOME` | `visual_studio`, `vscode` |
+| `visual_studio` | Visual Studio IDE | `Microsoft Visual Studio\2022` & `2019`, `Local\Microsoft\VisualStudio` | — | `dotnet`, `cpp_toolchain` |
+| `jetbrains` | JetBrains IDEs | المجلدات الفعلية داخل `%APPDATA%\JetBrains\*` و`%LOCALAPPDATA%\JetBrains\*` و`Toolbox` | — | `java_jdk`, `python`, `dotnet`, `node_nodered` |
+| `git_cli` | Git & GitHub CLI | `Program Files\Git`, `.gitconfig`, `Roaming\GitHub CLI`, `.ssh` | — | `dev_dotfiles` |
+| `cursor_ide` | Cursor AI IDE | `Local\Programs\cursor`, `Roaming\Cursor\User`, `.cursor\extensions` | — | `vscode`, `dev_dotfiles` |
+| `ruby` | Ruby & Gems | `C:\Ruby33-x64`, `C:\Ruby32-x64`, `.gem` | `GEM_HOME` | `vscode` |
+| `databases` | Local DB Tools (PostgreSQL/MySQL/MongoDB/SQLite) | `Program Files\PostgreSQL`, `Program Files\MySQL`, `Roaming\pgAdmin` | `PGDATA` | `docker`, `php_web`, `dotnet` |
+| `gamedev` | Game Dev Engines (Unity / Godot / Unreal) | `Program Files\Unity Hub`, `Roaming\UnityHub`, `Local\Unity\cache`, `Roaming\Godot` | — | `dotnet`, `visual_studio`, `cpp_toolchain` |
 | `node_nodered` | Node.js & Node-RED | `npm-cache`, `Roaming\npm`, `.node-red`, `pnpm\store` | `NODE_PATH`, `NPM_CONFIG_CACHE`, `NPM_CONFIG_PREFIX`, `PNPM_HOME`, `NODERED_HOME` | `vscode`, `dev_dotfiles` |
 | `python` | Python & Pip / Venv | `Local\pip\cache`, `Roaming\Python`, `Local\uv\cache` | `PYTHONPATH`, `PYTHONHOME`, `PIP_CACHE_DIR`, `UV_CACHE_DIR` | `vscode`, `dev_dotfiles` |
 | `rust_cargo` | Rust & Cargo Toolchain | `.cargo`, `.rustup` | `CARGO_HOME`, `RUSTUP_HOME` | `vscode`, `dev_dotfiles` |
@@ -135,14 +159,14 @@ e:\Projects\Desktop\CloneBox
 - **الترويسة (`Header - 32 bytes`):** السلسلة السحرية `"CLONEBX1"`، رقم إصدار الصيغة، الأعلام (`FLAGS` للتشفير والضغط)، موقع وطول فهرس الكتل `index.json`.
 - **ترويسة التشفير الاختيارية:** الملح (`16B PBKDF2 salt`) والـ Base Nonce (`12B`)؛ اشتقاق المفتاح يتم بـ **100,000 دورة `PBKDF2-HMAC-SHA256`** والتشفير بخوارزمية **`AES-256-GCM`** داخل كتل `CBXE` مع مسح المفاتيح من الذاكرة (`zeroize`).
 - **الفهرس العشوائي (`index.json`):** يحفظ إزاحة البايت (`offset`) والطول المضغوط والأصلي والـ `SHA-256` لكل طبقة (`runtime`, `memory.<subkey>`, `cache`, `registry`, `env`, `shortcuts`, `icon`, `manifest.json`)، مما يتيح فك طبقة الكاش أو الذاكرة فقط دون قراءة كامل الأرشيف.
-- **المثبّت الذاتي (`Self-Extracting .exe`):** يجمع بين `clonebox-sfx-stub.exe` وبيانات `.clonebox` مع تذييل بطول 16 بايت يحمل البصمة `"CBXSFX01"` وطول الحمولة لاستخراجها وتشغيل التثبيت تلقائياً.
+- **المثبّت الذاتي المرئي (`Self-Extracting .exe` — `CBXSFX01`):** يجمع بين `clonebox-sfx-stub.exe` (بوضع GUI دون نافذة كونسول سوداء مع تمرير `--target`/`--verify-only` للسطر البرمجي) وبيانات `.clonebox` عبر `open_package_reader` و`PayloadSliceReader`؛ يسلم الملف تلقائياً إلى `clonebox.exe` via `127.0.0.1:47839` أو يشغل معالج تثبيت مرئي Win32 من 3 صفحات (`Segoe UI`, `#F3F7FC`/`#00A0FF`) لاختيار الطبقات وتخطي البرامج المثبتة/الشغالة مسبقاً، كما تتعرف عليه `vault.rs` (`is_standalone_sfx: true`) حتى دون وجود ملف `.clonebox` مرافق.
 
-### د. مرجع أوامر Tauri IPC والأحداث (33 Command + 3 Events)
+### د. مرجع أوامر Tauri IPC والأحداث (34 Command + 3 Events)
 
 المسجّلة في `src-tauri/src/main.rs` والمغلّفة في `src/core/ipc/cloneboxApi.ts`:
 
 - **الاكتشاف والبيئات المخصصة (5):** `scan_installed_apps`, `scan_dev_stacks`, `inspect_app_footprint`, `add_custom_dev_stack`, `remove_custom_dev_stack`.
-- **الأرشفة والاستعادة والتحقق (8):** `pack_bundle`, `inspect_package`, `verify_package_integrity`, `export_sfx_exe`, `preflight_restore`, `restore_bundle`, `health_check_stack`, `cancel_job`.
+- **الأرشفة والاستعادة والتحقق ومقدّر الضغط (9):** `pack_bundle`, `estimate_compression_profile` (يحسب `CompressionEstimateReport` و`CompressionTierEstimate` عبر اختبار معالج محلي مخزّن مؤقتاً بـ `OnceLock`), `inspect_package`, `verify_package_integrity`, `export_sfx_exe`, `preflight_restore`, `restore_bundle`, `health_check_stack`, `cancel_job`.
 - **النقل والحذف وحارس العمليات (4):** `move_local_app`, `purge_app`, `check_locking_processes`, `terminate_processes`.
 - **الخزنة والسجلات والإعدادات (6):** `list_vault_packages`, `delete_vault_package`, `get_activity_logs`, `export_activity_logs`, `get_app_settings`, `save_app_settings`.
 - **تكامل Windows وإدارة النافذة (10):** `get_system_drives`, `get_uac_status`, `restart_as_admin`, `get_file_association_status`, `set_file_association`, `send_desktop_notification`, `open_in_explorer`, `get_pending_open_package`, `show_main_window`, `hide_to_tray`.

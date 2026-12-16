@@ -1,15 +1,20 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { save } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
   CheckCircle2,
+  Clock,
+  Cpu,
   Eye,
   EyeOff,
   FileArchive,
   FolderOutput,
   Gauge,
+  HardDrive,
   Lock,
   ShieldAlert,
+  ShieldCheck,
   Skull,
   TerminalSquare,
 } from 'lucide-react';
@@ -19,11 +24,21 @@ import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import type { LockingProcessInfo } from '@/types/clonebox';
 import {
+  buildFallbackCompressionEstimate,
   evaluatePasswordStrength,
+  formatBytes,
+  formatDurationSeconds,
   getCompressionProfile,
   getPackCopy,
   sanitizePackageName,
 } from './utils';
+
+export interface UncompressedBreakdown {
+  totalBytes: number;
+  runtimeBytes: number;
+  memoryBytes: number;
+  cacheBytes: number;
+}
 
 interface StepSecurityProps {
   packageName: string;
@@ -41,6 +56,7 @@ interface StepSecurityProps {
   exportSfxExe: boolean;
   onToggleExportSfx: (enabled: boolean) => void;
   targetPathsForGuard: string[];
+  uncompressedBreakdown?: UncompressedBreakdown;
 }
 
 export const StepSecurity: React.FC<StepSecurityProps> = ({
@@ -59,6 +75,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   exportSfxExe,
   onToggleExportSfx,
   targetPathsForGuard,
+  uncompressedBreakdown,
 }) => {
   const language = useUIStore((s) => s.language);
   const addToast = useJobStore((s) => s.addToast);
@@ -74,6 +91,57 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   const pwStrength = evaluatePasswordStrength(password, language);
   const passwordMismatch =
     encryptWithPassword && confirmPassword.length > 0 && password !== confirmPassword;
+
+  const totalBytes = uncompressedBreakdown?.totalBytes ?? 0;
+  const runtimeBytes = uncompressedBreakdown?.runtimeBytes ?? 0;
+  const memoryBytes = uncompressedBreakdown?.memoryBytes ?? 0;
+  const cacheBytes = uncompressedBreakdown?.cacheBytes ?? 0;
+
+  const fallbackEstimate = useMemo(
+    () =>
+      buildFallbackCompressionEstimate({
+        totalBytes,
+        runtimeBytes,
+        memoryBytes,
+        cacheBytes,
+        level: compressionLevel,
+        encrypted: encryptWithPassword,
+        exportSfx: exportSfxExe,
+      }),
+    [totalBytes, runtimeBytes, memoryBytes, cacheBytes, compressionLevel, encryptWithPassword, exportSfxExe]
+  );
+
+  const estimateQuery = useQuery({
+    queryKey: [
+      'pack',
+      'compression-estimate',
+      totalBytes,
+      runtimeBytes,
+      memoryBytes,
+      cacheBytes,
+      compressionLevel,
+      encryptWithPassword,
+      exportSfxExe,
+    ],
+    queryFn: () =>
+      cloneboxApi.estimateCompressionProfile({
+        totalBytes,
+        runtimeBytes,
+        memoryBytes,
+        cacheBytes,
+        level: compressionLevel,
+        encrypted: encryptWithPassword,
+        exportSfx: exportSfxExe,
+      }),
+    enabled: isTauriRuntime(),
+    placeholderData: fallbackEstimate,
+    staleTime: 1000 * 30,
+  });
+
+  const estimate = estimateQuery.data ?? fallbackEstimate;
+  const fastPreset = estimate.presets.find((p) => p.tier === 'fast') ?? estimate.presets[0];
+  const balancedPreset = estimate.presets.find((p) => p.tier === 'balanced') ?? estimate.presets[1];
+  const ultraPreset = estimate.presets.find((p) => p.tier === 'ultra') ?? estimate.presets[2];
 
   const handleChooseOutputPath = async () => {
     if (!isTauriRuntime()) {
@@ -128,7 +196,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
     setTerminatingLocks(true);
     try {
       const pids = lockingProcesses.map((p) => p.pid);
-      await cloneboxApi.terminateProcesses({ pids });
+      const terminatedPids = await cloneboxApi.terminateProcesses({ pids });
       const recheck = await cloneboxApi.checkLockingProcesses({ paths: targetPathsForGuard });
       setLockingProcesses(recheck);
       setLockChecked(true);
@@ -137,12 +205,35 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
           title: language === 'ar' ? 'تم إغلاق العمليات بأمان' : 'Processes terminated safely',
           variant: 'success',
         });
+      } else {
+        const closedCount = Array.isArray(terminatedPids) ? terminatedPids.length : 0;
+        addToast({
+          title:
+            language === 'ar'
+              ? 'بعض العمليات محمية من الإغلاق — يمكنك المتابعة بأمان'
+              : 'Protected processes refused termination — safe to proceed',
+          description:
+            language === 'ar'
+              ? `${
+                  closedCount > 0 ? `تم إغلاق ${closedCount} من أصل ${pids.length} عملية. ` : ''
+                }برامج النظام ومكافحات الفيروسات تمنع إغلاقها لحماية نفسها. التغليف للقراءة فقط ولن يضر البرنامج أو يفسد الحزمة؛ سيتخطى CloneBox أي ملف مقفول ويعرض لك تقريره بعد الانتهاء.`
+              : `${
+                  closedCount > 0 ? `Closed ${closedCount} of ${pids.length} processes. ` : ''
+                }System and antivirus self-defense processes refuse force-close. Packing is read-only and safe to continue — any strictly locked files will be cleanly skipped and reported at the end.`,
+          variant: 'info',
+        });
       }
-    } catch (err) {
+    } catch {
       addToast({
-        title: language === 'ar' ? 'تعذر إنهاء العمليات' : 'Terminate failed',
-        description: err instanceof Error ? err.message : String(err),
-        variant: 'danger',
+        title:
+          language === 'ar'
+            ? 'تعذّر إغلاق العمليات المحمية — يمكنك المتابعة بأمان'
+            : 'Could not close protected processes — safe to proceed',
+        description:
+          language === 'ar'
+            ? 'التغليف للقراءة فقط ولا يضر البرنامج الشغال ولا يفسد الحزمة. يمكنك متابعة التغليف وسيتخطى CloneBox أي ملف مقفول بأمان مع عرض تقريره عند الانتهاء.'
+            : 'Packing is read-only and will not harm running apps or corrupt the bundle. You can safely proceed and CloneBox will skip and report any strictly locked files.',
+        variant: 'warning',
       });
     } finally {
       setTerminatingLocks(false);
@@ -197,7 +288,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
       {/* Zstd Compression & SFX */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card className="p-4 sm:p-5 space-y-3.5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Gauge className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
               <h3 className="text-sm font-bold text-[var(--color-title,#0E284D)]">
@@ -207,6 +298,19 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
             <Badge variant="primary" className="tabular-nums">
               Zstd L{compressionLevel} • {compressionMeta.label}
             </Badge>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--color-muted,#475E7A)]">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/50 font-semibold text-[var(--color-title,#0E284D)]">
+              <Cpu className="w-3.5 h-3.5 text-[var(--color-primary,#00A0FF)] shrink-0" />
+              <span className="truncate max-w-[230px]" title={estimate.cpuName}>
+                {estimate.cpuName}
+              </span>
+              <span className="opacity-60">•</span>
+              <span className="tabular-nums">
+                {estimate.logicalCores} {language === 'ar' ? 'خيوط معالجة' : 'Threads'}
+              </span>
+            </span>
           </div>
 
           <input
@@ -223,24 +327,85 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
             <Button
               variant={compressionLevel <= 5 ? 'primary' : 'outline'}
               size="sm"
+              className="flex-col h-auto py-2 gap-0.5"
               onClick={() => onChangeCompressionLevel(3)}
             >
-              {language === 'ar' ? 'سريع (3)' : 'Fast (3)'}
+              <span>{language === 'ar' ? 'سريع (3)' : 'Fast (3)'}</span>
+              {fastPreset && (
+                <span className="text-[10px] font-normal opacity-90 tabular-nums">
+                  ~{formatBytes(fastPreset.estimatedOutputBytes)} • ~
+                  {formatDurationSeconds(fastPreset.estimatedSeconds)}
+                </span>
+              )}
             </Button>
             <Button
               variant={compressionLevel > 5 && compressionLevel <= 12 ? 'primary' : 'outline'}
               size="sm"
+              className="flex-col h-auto py-2 gap-0.5"
               onClick={() => onChangeCompressionLevel(9)}
             >
-              {language === 'ar' ? 'متوازن (9)' : 'Balanced (9)'}
+              <span>{language === 'ar' ? 'متوازن (9)' : 'Balanced (9)'}</span>
+              {balancedPreset && (
+                <span className="text-[10px] font-normal opacity-90 tabular-nums">
+                  ~{formatBytes(balancedPreset.estimatedOutputBytes)} • ~
+                  {formatDurationSeconds(balancedPreset.estimatedSeconds)}
+                </span>
+              )}
             </Button>
             <Button
               variant={compressionLevel > 12 ? 'primary' : 'outline'}
               size="sm"
+              className="flex-col h-auto py-2 gap-0.5"
               onClick={() => onChangeCompressionLevel(17)}
             >
-              {language === 'ar' ? 'فائق (17)' : 'Ultra (17)'}
+              <span>{language === 'ar' ? 'فائق (17)' : 'Ultra (17)'}</span>
+              {ultraPreset && (
+                <span className="text-[10px] font-normal opacity-90 tabular-nums">
+                  ~{formatBytes(ultraPreset.estimatedOutputBytes)} • ~
+                  {formatDurationSeconds(ultraPreset.estimatedSeconds)}
+                </span>
+              )}
             </Button>
+          </div>
+
+          {/* Highlighted Live Forecast Card */}
+          <div className="rounded-xl border border-[#00A0FF]/30 bg-[#00A0FF]/[0.05] p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="flex items-start gap-2 min-w-0">
+              <HardDrive className="w-4 h-4 text-[var(--color-primary,#00A0FF)] mt-0.5 shrink-0" />
+              <div className="min-w-0">
+                <p className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
+                  {language === 'ar' ? 'الحجم المتوقع بعد الضغط' : 'Est. Output Size'}
+                </p>
+                <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)]">
+                  {formatBytes(estimate.selected.estimatedOutputBytes)}
+                  {totalBytes > 0 && (
+                    <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
+                      {' '}
+                      {language === 'ar' ? 'من أصل' : 'of'} {formatBytes(totalBytes)} (
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        ~{estimate.selected.savingsPercent}%
+                      </span>
+                      )
+                    </span>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-start gap-2 min-w-0">
+              <Clock className="w-4 h-4 text-[var(--color-primary,#00A0FF)] mt-0.5 shrink-0" />
+              <div className="min-w-0">
+                <p className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
+                  {language === 'ar' ? 'الوقت التقريبي المتوقع' : 'Est. Duration'}
+                </p>
+                <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)]">
+                  ~ {formatDurationSeconds(estimate.selected.estimatedSeconds)}{' '}
+                  <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
+                    ({estimate.selected.throughputMbps.toFixed(0)} MB/s)
+                  </span>
+                </p>
+              </div>
+            </div>
           </div>
 
           <p className="text-xs text-[var(--color-muted,#475E7A)] leading-relaxed">
@@ -384,6 +549,22 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
           >
             <span>{copy.step3.checkProcessesBtn}</span>
           </Button>
+        </div>
+
+        <div className="rounded-xl border border-sky-500/25 bg-sky-500/5 px-3.5 py-2.5 flex items-start gap-2.5 text-xs leading-relaxed text-[var(--color-muted,#475E7A)]">
+          <ShieldCheck className="w-4 h-4 text-[var(--color-primary,#00A0FF)] mt-0.5 shrink-0" />
+          <div className="space-y-1 min-w-0">
+            <p className="font-semibold text-[var(--color-title,#0E284D)]">
+              {language === 'ar'
+                ? 'التغليف آمن وللقراءة فقط: لا يضر البرنامج الشغال ولا يفسد الحزمة حتى لو تعذّر إغلاق برنامج محمي (مثل مكافح الفيروسات).'
+                : 'Packing is safe & read-only: it will not harm running apps or corrupt the bundle even if a protected app (such as an antivirus) cannot be closed.'}
+            </p>
+            <p>
+              {language === 'ar'
+                ? 'إغلاق البرامج المفتوحة اختياري للحصول على لقطة مطابقة 100%؛ وإذا تعذّر إغلاق عملية محمية سيتخطى CloneBox أي ملف مقفول من النظام بأمان ويعرض لك تقريره بعد الانتهاء.'
+                : 'Closing open apps is optional for a 100% consistent snapshot; if a protected process cannot be closed, CloneBox safely skips any strictly system-locked files and shows you a report when finished.'}
+            </p>
+          </div>
         </div>
 
         {lockChecked && lockingProcesses.length === 0 && (

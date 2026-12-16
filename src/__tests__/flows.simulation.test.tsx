@@ -6,6 +6,7 @@ import type {
   ActivityLogEntry,
   AppFootprint,
   AppSettings,
+  CompressionEstimateReport,
   DevStack,
   DriveInfo,
   FileAssociationStatus,
@@ -55,6 +56,7 @@ vi.mock('@/core/ipc/cloneboxApi', () => ({
     addCustomDevStack: vi.fn(),
     removeCustomDevStack: vi.fn(),
     packBundle: vi.fn(),
+    estimateCompressionProfile: vi.fn(),
     inspectPackage: vi.fn(),
     verifyPackageIntegrity: vi.fn(),
     exportSfxExe: vi.fn(),
@@ -502,6 +504,10 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
       toasts: [],
       pendingPackagePath: null,
       isAdmin: false,
+      packSession: null,
+      restoreSession: null,
+      cancellingJobId: null,
+      pendingElevationArgs: null,
     });
 
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
@@ -509,6 +515,46 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     const api = vi.mocked(cloneboxApi);
     api.scanInstalledApps.mockResolvedValue(MOCK_APPS);
     api.scanDevStacks.mockResolvedValue(MOCK_STACKS);
+    api.estimateCompressionProfile.mockResolvedValue({
+      cpuName: 'AMD Ryzen 9 7950X',
+      logicalCores: 32,
+      cpuMhz: 4500,
+      benchmarkRan: true,
+      selected: {
+        tier: 'balanced',
+        level: 9,
+        estimatedOutputBytes: 912_000_000,
+        savingsPercent: 50,
+        estimatedSeconds: 14,
+        throughputMbps: 130.5,
+      },
+      presets: [
+        {
+          tier: 'fast',
+          level: 3,
+          estimatedOutputBytes: 1_050_000_000,
+          savingsPercent: 42,
+          estimatedSeconds: 6,
+          throughputMbps: 290.0,
+        },
+        {
+          tier: 'balanced',
+          level: 9,
+          estimatedOutputBytes: 912_000_000,
+          savingsPercent: 50,
+          estimatedSeconds: 14,
+          throughputMbps: 130.5,
+        },
+        {
+          tier: 'ultra',
+          level: 17,
+          estimatedOutputBytes: 780_000_000,
+          savingsPercent: 57,
+          estimatedSeconds: 32,
+          throughputMbps: 55.2,
+        },
+      ],
+    } satisfies CompressionEstimateReport);
     api.inspectAppFootprint.mockImplementation(async ({ appIds }) =>
       appIds.map((id) => MOCK_FOOTPRINTS[id]).filter(Boolean)
     );
@@ -643,6 +689,12 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     clickEl(findButtonByText(pack.container, 'Next'));
     await waitForCondition(() => {
       expect(pack.container.textContent).toContain('Package Identity & Destination');
+      expect(pack.container.textContent).toContain('AMD Ryzen 9 7950X');
+      expect(pack.container.textContent).toContain('32 Threads');
+      expect(pack.container.textContent).toContain('Est. Output Size');
+      expect(pack.container.textContent).toContain('Fast (3)');
+      expect(pack.container.textContent).toContain('Balanced (9)');
+      expect(pack.container.textContent).toContain('Ultra (17)');
     });
 
     // Enable password encryption & fill passwords
@@ -887,7 +939,20 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
       totalLayerCount: 3,
       hasSfxSibling: false,
     };
-    api.listVaultPackages.mockResolvedValue([vaultPkg]);
+    const standaloneExePkg: VaultPackageSummary = {
+      path: 'D:\\CloneBoxVault\\portable-tools.exe',
+      fileName: 'portable-tools.exe',
+      packageName: 'portable-tools',
+      fileSizeBytes: 185_000_000,
+      createdAt: '2026-12-16T10:00:00Z',
+      encrypted: false,
+      appCount: 1,
+      appNames: ['Node-RED'],
+      totalLayerCount: 2,
+      hasSfxSibling: true,
+      isStandaloneSfx: true,
+    };
+    api.listVaultPackages.mockResolvedValue([vaultPkg, standaloneExePkg]);
     api.inspectPackage.mockResolvedValue({ ...MOCK_INSPECTION, encrypted: false });
     api.verifyPackageIntegrity.mockResolvedValue({
       packagePath: vaultPkg.path,
@@ -901,6 +966,8 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     const vault = renderWithQuery(<VaultPage />);
     await waitForCondition(() => {
       expect(vault.container.textContent).toContain('flutter-nodered');
+      expect(vault.container.textContent).toContain('portable-tools');
+      expect(vault.container.textContent).toContain('Standalone .exe');
       expect(vault.container.textContent).toContain('D:\\CloneBoxVault');
     });
 
@@ -1211,5 +1278,269 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     const submitted = api.addCustomDevStack.mock.calls[0][0].stack;
     expect(submitted.name).toBe('Go Workspace');
     expect(submitted.envVarNames).toEqual(['GOPATH', 'GOROOT', 'GOMODCACHE']);
+  });
+
+  it('guards CleanPurge against rapid-click race condition and shows UAC warning for Program Files / HKLM', async () => {
+    const api = vi.mocked(cloneboxApi);
+    const illustratorApp: InstalledApp = {
+      id: 'illustrator-app',
+      name: 'Adobe Illustrator',
+      version: '28.0',
+      publisher: 'Adobe',
+      installLocation: 'C:\\Program Files\\Adobe\\Adobe Illustrator',
+      displayIcon: '',
+      estimatedSizeBytes: 3_200_000_000,
+      category: 'app',
+      registryKey: 'HKLM\\SOFTWARE\\Adobe\\Illustrator',
+      linkedAppIds: [],
+    };
+    const gameApp: InstalledApp = {
+      id: 'away-out-app',
+      name: 'A Way Out',
+      version: '1.0',
+      publisher: 'EA',
+      installLocation: 'D:\\Games\\AWayOut',
+      displayIcon: '',
+      estimatedSizeBytes: 22_000_000_000,
+      category: 'app',
+      registryKey: 'HKCU\\Software\\Hazelight\\AWayOut',
+      linkedAppIds: [],
+    };
+
+    const illustratorFp: AppFootprint = {
+      appId: 'illustrator-app',
+      appName: 'Adobe Illustrator',
+      installLocation: 'C:\\Program Files\\Adobe\\Adobe Illustrator',
+      runtimeSizeBytes: 3_200_000_000,
+      memoryItems: [],
+      cachePaths: [],
+      registryKeys: [{ hive: 'HKLM', keyPath: 'SOFTWARE\\Adobe\\Illustrator', valueCount: 5 }],
+      shortcuts: [],
+      envVars: [],
+      linkedAppIds: [],
+      totalSizeBytes: 3_200_000_000,
+      relocationItems: [],
+    };
+    const gameFp: AppFootprint = {
+      appId: 'away-out-app',
+      appName: 'A Way Out',
+      installLocation: 'D:\\Games\\AWayOut',
+      runtimeSizeBytes: 22_000_000_000,
+      memoryItems: [],
+      cachePaths: [],
+      registryKeys: [{ hive: 'HKCU', keyPath: 'Software\\Hazelight\\AWayOut', valueCount: 2 }],
+      shortcuts: [],
+      envVars: [],
+      linkedAppIds: [],
+      totalSizeBytes: 22_000_000_000,
+      relocationItems: [],
+    };
+
+    let resolveSlowIllustrator!: (fps: AppFootprint[]) => void;
+    api.scanInstalledApps.mockResolvedValue([illustratorApp, gameApp]);
+    api.inspectAppFootprint.mockImplementation(({ appIds }) => {
+      if (appIds[0] === 'illustrator-app') {
+        return new Promise<AppFootprint[]>((resolve) => {
+          resolveSlowIllustrator = resolve;
+        });
+      }
+      return Promise.resolve([gameFp]);
+    });
+
+    const mover = renderWithQuery(<MoverPage />);
+    clickEl(findButtonByText(mover.container, 'Clean Purge'));
+
+    await waitForCondition(() => {
+      expect(mover.container.textContent).toContain('Adobe Illustrator');
+      expect(mover.container.textContent).toContain('A Way Out');
+    });
+
+    // Rapidly click Illustrator (slow), then A Way Out (fast)
+    clickEl(findButtonByText(mover.container, 'Adobe Illustrator'));
+    clickEl(findButtonByText(mover.container, 'A Way Out'));
+
+    await waitForCondition(() => {
+      expect(mover.container.textContent).toContain('Select Footprint Items — A Way Out');
+      expect(mover.container.textContent).toContain('D:\\Games\\AWayOut');
+    });
+
+    // Now resolve the stale slow Illustrator response -> MUST NOT contaminate A Way Out!
+    await act(async () => {
+      resolveSlowIllustrator([illustratorFp]);
+      await Promise.resolve();
+    });
+    await flushUi(2);
+
+    expect(mover.container.textContent).toContain('Select Footprint Items — A Way Out');
+    expect(mover.container.textContent).toContain('D:\\Games\\AWayOut');
+    expect(mover.container.textContent).not.toContain('SOFTWARE\\Adobe\\Illustrator');
+    expect(mover.container.textContent).not.toContain('C:\\Program Files\\Adobe\\Adobe Illustrator');
+
+    // Now select Adobe Illustrator -> triggers UAC Administrator warning banner
+    api.inspectAppFootprint.mockResolvedValueOnce([illustratorFp]);
+    clickEl(findButtonByText(mover.container, 'Adobe Illustrator'));
+
+    await waitForCondition(() => {
+      expect(mover.container.textContent).toContain('Select Footprint Items — Adobe Illustrator');
+      expect(mover.container.textContent).toContain('Administrator Privileges Required (UAC)');
+      expect(mover.container.textContent).toContain('Restart as Admin (UAC)');
+    });
+  });
+
+  it('shows only detected Dev Stacks by default in Explorer and restores live PackPage Step 4 session', async () => {
+    const api = vi.mocked(cloneboxApi);
+    const undetectedDocker: DevStack = {
+      id: 'stack-docker',
+      recipeId: 'docker',
+      name: 'Docker Desktop & Containers',
+      description: 'Docker CLI and local container data',
+      detected: false,
+      heavyDirs: [],
+      envVars: [],
+      linkedStackIds: ['dev_dotfiles'],
+      iconKey: 'docker',
+    };
+
+    api.scanDevStacks.mockResolvedValue([...MOCK_STACKS, undetectedDocker]);
+
+    const explorer = renderWithQuery(<ExplorerPage />);
+    await waitForCondition(() => {
+      expect(explorer.container.textContent).toContain('Dev Stacks');
+    });
+
+    clickEl(findButtonByText(explorer.container, 'Dev Stacks'));
+    await waitForCondition(() => {
+      expect(explorer.container.textContent).toContain('Flutter');
+    });
+    expect(explorer.container.textContent).not.toContain('Docker Desktop & Containers');
+    explorer.unmount();
+
+    // Simulate returning to /pack while a pack job is actively running
+    api.cancelJob.mockResolvedValue(true);
+    useJobStore.setState({
+      activeJob: {
+        jobId: 'pack-live-1',
+        jobType: 'pack',
+        stage: 'Compressing layer',
+        percent: 62,
+        processedBytes: 620_000_000,
+        totalBytes: 1_000_000_000,
+        speedMbps: 145.2,
+        done: false,
+        cancelled: false,
+      },
+      packSession: {
+        inProgress: true,
+        packageName: 'live-bundle',
+        outputPath: 'D:\\CloneBoxVault\\live-bundle.clonebox',
+        result: null,
+        error: null,
+      },
+    });
+
+    const pack = renderWithQuery(<PackPage />);
+    await waitForCondition(() => {
+      expect(pack.container.textContent).toContain('Compressing layer');
+      expect(pack.container.textContent).toContain('62%');
+      expect(pack.container.textContent).toContain('live-bundle');
+    });
+
+    clickEl(findButtonByText(pack.container, 'Cancel'));
+    await waitForCondition(() => {
+      expect(api.cancelJob).toHaveBeenCalledWith({ jobId: 'pack-live-1' });
+    });
+    pack.unmount();
+
+    // Verify Restore Step 3 existingApps card & Skip Already Installed Apps button + Standalone .exe Restore handoff
+    useJobStore.setState({
+      activeJob: null,
+      packSession: null,
+      restoreSession: null,
+      pendingPackagePath: null,
+    });
+
+    const standaloneExePkg: VaultPackageSummary = {
+      path: 'D:\\CloneBoxVault\\portable-tools.exe',
+      fileName: 'portable-tools.exe',
+      packageName: 'portable-tools',
+      fileSizeBytes: 185_000_000,
+      createdAt: '2026-12-16T10:00:00Z',
+      encrypted: false,
+      appCount: 1,
+      appNames: ['Node-RED'],
+      totalLayerCount: 2,
+      hasSfxSibling: true,
+      isStandaloneSfx: true,
+    };
+    api.listVaultPackages.mockResolvedValueOnce([standaloneExePkg]);
+    const vaultStandalone = renderWithQuery(<VaultPage />);
+    await waitForCondition(() => {
+      expect(vaultStandalone.container.textContent).toContain('Standalone .exe');
+    });
+    clickEl(findButtonByText(vaultStandalone.container, 'Restore'));
+    expect(mockNavigate).toHaveBeenCalledWith({ to: '/restore' });
+    expect(sessionStorage.getItem('clonebox:restore-handoff')).toContain('portable-tools.exe');
+    vaultStandalone.unmount();
+
+    api.inspectPackage.mockResolvedValueOnce({ ...MOCK_INSPECTION, encrypted: false });
+    api.preflightRestore
+      .mockResolvedValueOnce({
+        osArch: 'x64',
+        targetArch: 'x64',
+        archCompatible: true,
+        requiresAdmin: false,
+        isAdmin: true,
+        driveChecks: [],
+        runtimes: [],
+        lockingProcesses: [],
+        conflicts: [],
+        warnings: ['Node-RED is already installed and running.'],
+        existingApps: [
+          {
+            appId: 'nodered-app',
+            appName: 'Node-RED',
+            alreadyInstalled: true,
+            installedVersion: '4.0.2',
+            installLocation: 'C:\\Program Files\\Node-RED',
+            isRunning: true,
+          },
+        ],
+        canProceed: true,
+      } satisfies PreflightReport)
+      .mockResolvedValueOnce({
+        osArch: 'x64',
+        targetArch: 'x64',
+        archCompatible: true,
+        requiresAdmin: false,
+        isAdmin: true,
+        driveChecks: [],
+        runtimes: [],
+        lockingProcesses: [],
+        conflicts: [],
+        warnings: [],
+        existingApps: [],
+        canProceed: true,
+      } satisfies PreflightReport);
+
+    const restoreExisting = renderWithQuery(<RestorePage />);
+    await waitForCondition(() => {
+      expect(restoreExisting.container.textContent).toContain('flutter-nodered');
+    });
+    clickEl(findButtonByText(restoreExisting.container, 'Next'));
+    await waitForCondition(() => {
+      expect(restoreExisting.container.textContent).toContain('Next-Next Wizard for Heavy Directories');
+    });
+    clickEl(findButtonByText(restoreExisting.container, 'Next'));
+    await waitForCondition(() => {
+      expect(restoreExisting.container.textContent).toContain('Already Installed or Running Apps Detected');
+      expect(restoreExisting.container.textContent).toContain('Already Installed v4.0.2');
+      expect(restoreExisting.container.textContent).toContain('Currently Running');
+      expect(restoreExisting.container.textContent).toContain('Skip Already Installed Apps');
+    });
+    clickEl(findButtonByText(restoreExisting.container, 'Skip Already Installed Apps'));
+    await waitForCondition(() => {
+      expect(api.preflightRestore).toHaveBeenCalledTimes(2);
+    });
+    expect(api.preflightRestore.mock.calls[1][0].config.selectedAppIds).toEqual(['flutter-app']);
   });
 });

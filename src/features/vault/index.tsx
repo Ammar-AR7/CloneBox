@@ -500,8 +500,14 @@ export const VaultPage: React.FC = () => {
                           {pkg.encrypted && <Lock className="w-3 h-3" />}
                           {pkg.encrypted ? txt.card.encrypted : txt.card.plain}
                         </Badge>
-                        {pkg.hasSfxSibling && (
-                          <Badge variant="success">{txt.card.sfxReady}</Badge>
+                        {pkg.isStandaloneSfx ? (
+                          <Badge variant="primary" className="bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/30">
+                            {txt.card.standaloneSfx}
+                          </Badge>
+                        ) : (
+                          pkg.hasSfxSibling && (
+                            <Badge variant="success">{txt.card.sfxReady}</Badge>
+                          )
                         )}
                       </div>
                       <p
@@ -588,16 +594,18 @@ export const VaultPage: React.FC = () => {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      loading={isExportingSfx}
-                      onClick={() => void handleExportSfx(pkg)}
-                      title={txt.card.actions.exportSfx}
-                    >
-                      <FileOutput className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">{txt.card.actions.exportSfx}</span>
-                    </Button>
+                    {!pkg.isStandaloneSfx && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        loading={isExportingSfx}
+                        onClick={() => void handleExportSfx(pkg)}
+                        title={txt.card.actions.exportSfx}
+                      >
+                        <FileOutput className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">{txt.card.actions.exportSfx}</span>
+                      </Button>
+                    )}
 
                     <Button
                       size="sm"

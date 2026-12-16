@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { useJobStore } from '@/core/store/useJobStore';
-import type { JobProgressEvent } from '@/types/clonebox';
+import { getRouteForJobType, useJobStore } from '@/core/store/useJobStore';
+import type { JobProgressEvent, PackResult, RestoreResult } from '@/types/clonebox';
 
 function makeJobEvent(overrides: Partial<JobProgressEvent> = {}): JobProgressEvent {
   return {
@@ -25,6 +25,10 @@ describe('useJobStore', () => {
       toasts: [],
       pendingPackagePath: null,
       isAdmin: false,
+      packSession: null,
+      restoreSession: null,
+      cancellingJobId: null,
+      pendingElevationArgs: null,
     });
   });
 
@@ -111,5 +115,121 @@ describe('useJobStore', () => {
 
     store.setIsAdmin(true);
     expect(useJobStore.getState().isAdmin).toBe(true);
+  });
+
+  it('maps jobType to the correct route via getRouteForJobType', () => {
+    expect(getRouteForJobType('pack')).toBe('/pack');
+    expect(getRouteForJobType('sfx')).toBe('/pack');
+    expect(getRouteForJobType('restore')).toBe('/restore');
+    expect(getRouteForJobType('cache_merge')).toBe('/restore');
+    expect(getRouteForJobType('move')).toBe('/mover');
+    expect(getRouteForJobType('purge')).toBe('/mover');
+  });
+
+  it('persists and clears packSession, restoreSession, and cancellingJobId', () => {
+    const store = useJobStore.getState();
+
+    const mockPackResult: PackResult = {
+      packagePath: 'D:\\Vault\\dev.clonebox',
+      totalUncompressedBytes: 2048,
+      totalCompressedBytes: 1024,
+      compressionRatio: 0.5,
+      blockCount: 2,
+      durationMs: 500,
+      encrypted: false,
+    };
+
+    const mockRestoreResult: RestoreResult = {
+      success: true,
+      restoredFilesCount: 10,
+      restoredRegistryCount: 1,
+      updatedEnvCount: 1,
+      rolledBack: false,
+      durationMs: 300,
+      healthChecks: [],
+    };
+
+    store.setPackSession({
+      inProgress: true,
+      packageName: 'dev',
+      outputPath: 'D:\\Vault\\dev.clonebox',
+      result: null,
+      error: null,
+    });
+    expect(useJobStore.getState().packSession?.inProgress).toBe(true);
+
+    store.setPackSession({
+      inProgress: false,
+      packageName: 'dev',
+      outputPath: 'D:\\Vault\\dev.clonebox',
+      result: mockPackResult,
+      error: null,
+    });
+    expect(useJobStore.getState().packSession?.result?.packagePath).toBe('D:\\Vault\\dev.clonebox');
+
+    store.setRestoreSession({
+      inProgress: true,
+      packagePath: 'D:\\Vault\\dev.clonebox',
+      result: null,
+      error: null,
+    });
+    expect(useJobStore.getState().restoreSession?.inProgress).toBe(true);
+
+    store.setRestoreSession({
+      inProgress: false,
+      packagePath: 'D:\\Vault\\dev.clonebox',
+      result: mockRestoreResult,
+      error: null,
+    });
+    expect(useJobStore.getState().restoreSession?.result?.restoredFilesCount).toBe(10);
+
+    store.setCancellingJobId('job-99');
+    expect(useJobStore.getState().cancellingJobId).toBe('job-99');
+
+    store.setPackSession(null);
+    store.setRestoreSession(null);
+    expect(useJobStore.getState().packSession).toBeNull();
+    expect(useJobStore.getState().restoreSession).toBeNull();
+  });
+
+  it('guards UAC elevation with pendingElevationArgs only when a job or session is running', () => {
+    const store = useJobStore.getState();
+
+    // Idle state: does not set pendingElevationArgs
+    store.requestAdminElevation(['--from-idle']);
+    expect(useJobStore.getState().pendingElevationArgs).toBeNull();
+
+    // Active job running
+    store.updateJobProgress(makeJobEvent({ jobId: 'job-active', jobType: 'pack' }));
+    store.requestAdminElevation(['--arg1']);
+    expect(useJobStore.getState().pendingElevationArgs).toEqual(['--arg1']);
+    store.clearElevationRequest();
+    expect(useJobStore.getState().pendingElevationArgs).toBeNull();
+
+    // Pack session inProgress
+    store.clearActiveJob();
+    store.setPackSession({
+      inProgress: true,
+      packageName: 'bundle',
+      outputPath: 'D:\\Vault\\bundle.clonebox',
+      result: null,
+      error: null,
+    });
+    store.requestAdminElevation([]);
+    expect(useJobStore.getState().pendingElevationArgs).toEqual([]);
+    store.clearElevationRequest();
+    store.setPackSession(null);
+
+    // Restore session inProgress
+    store.setRestoreSession({
+      inProgress: true,
+      packagePath: 'D:\\Vault\\bundle.clonebox',
+      result: null,
+      error: null,
+    });
+    store.requestAdminElevation(['D:\\Vault\\bundle.clonebox']);
+    expect(useJobStore.getState().pendingElevationArgs).toEqual(['D:\\Vault\\bundle.clonebox']);
+    store.clearElevationRequest();
+    expect(useJobStore.getState().pendingElevationArgs).toBeNull();
   });
 });

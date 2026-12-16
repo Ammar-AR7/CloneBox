@@ -1,5 +1,9 @@
 import type { SupportedLanguage } from '@/core/store/useUIStore';
-import type { RelocationSafety } from '@/types/clonebox';
+import type {
+  CompressionEstimateReport,
+  CompressionTierEstimate,
+  RelocationSafety,
+} from '@/types/clonebox';
 
 export const PACK_HANDOFF_KEY = 'clonebox:pack-handoff';
 
@@ -62,6 +66,101 @@ export function formatEta(seconds: number | undefined | null): string {
   const mins = Math.floor(s / 60);
   const rem = s % 60;
   return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+export function formatDurationSeconds(seconds: number | undefined | null): string {
+  if (seconds === undefined || seconds === null || !Number.isFinite(seconds) || seconds < 0) {
+    return '--';
+  }
+  const rounded = Math.round(seconds);
+  if (rounded <= 0) return '<1s';
+  if (rounded < 60) return `${rounded}s`;
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+export function buildFallbackCompressionEstimate(params: {
+  totalBytes: number;
+  runtimeBytes?: number;
+  memoryBytes?: number;
+  cacheBytes?: number;
+  level: number;
+  encrypted: boolean;
+  exportSfx?: boolean;
+}): CompressionEstimateReport {
+  const totalBytes = Math.max(0, params.totalBytes || 0);
+  const memoryBytes = Math.max(0, params.memoryBytes || 0);
+  const cacheBytes = Math.max(0, params.cacheBytes || 0);
+  const runtimeBytes =
+    params.runtimeBytes !== undefined
+      ? Math.max(0, params.runtimeBytes)
+      : Math.max(0, totalBytes - memoryBytes - cacheBytes);
+
+  const cores =
+    typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
+      ? Math.max(1, navigator.hardwareConcurrency)
+      : 4;
+  const scale = Math.min(cores, 4) * 0.72;
+
+  const estimateTier = (lvl: number): CompressionTierEstimate => {
+    const clampedLevel = Math.max(1, Math.min(19, Math.round(lvl)));
+    const tier: CompressionTierEstimate['tier'] =
+      clampedLevel <= 5 ? 'fast' : clampedLevel <= 12 ? 'balanced' : 'ultra';
+
+    const t = (clampedLevel - 1) / 18;
+    const memRatio = 0.42 - t * 0.07;
+    const cacheRatio = 0.58 - t * 0.1;
+    const runRatio = 0.68 - t * 0.1;
+
+    const estimatedOutputBytes =
+      totalBytes > 0
+        ? Math.max(
+            1,
+            Math.round(memoryBytes * memRatio + cacheBytes * cacheRatio + runtimeBytes * runRatio)
+          )
+        : 0;
+    const savingsPercent =
+      totalBytes > 0
+        ? Math.max(0, Math.min(99, Math.round((1 - estimatedOutputBytes / totalBytes) * 100)))
+        : 0;
+
+    const baseSingleCoreMbps =
+      clampedLevel <= 5
+        ? 145 - (clampedLevel - 1) * 8
+        : clampedLevel <= 12
+          ? 105 - (clampedLevel - 5) * 6.5
+          : 55 - (clampedLevel - 12) * 4.5;
+    const effectiveMbps = Math.max(12, Math.min(480, baseSingleCoreMbps * scale));
+    const encFactor = params.encrypted ? 1.15 : 1.0;
+    const sfxSeconds = params.exportSfx ? 1 : 0;
+    const totalMb = totalBytes / (1024 * 1024);
+    const estimatedSeconds =
+      totalBytes > 0
+        ? Math.max(1, Math.ceil((totalMb / effectiveMbps) * encFactor) + sfxSeconds)
+        : sfxSeconds;
+
+    return {
+      tier,
+      level: clampedLevel,
+      estimatedOutputBytes,
+      savingsPercent,
+      estimatedSeconds,
+      throughputMbps: Number(effectiveMbps.toFixed(1)),
+    };
+  };
+
+  return {
+    cpuName: 'Local Processor',
+    logicalCores: cores,
+    cpuMhz: 0,
+    benchmarkRan: false,
+    selected: estimateTier(params.level),
+    presets: [estimateTier(3), estimateTier(9), estimateTier(17)],
+  };
 }
 
 export function sanitizePackageName(name: string): string {

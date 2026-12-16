@@ -1,9 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import {
+  AlertTriangle,
   Archive,
   ArrowLeft,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   FolderOpen,
   Gauge,
@@ -20,13 +23,21 @@ import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import type { JobProgressEvent, PackResult } from '@/types/clonebox';
-import { formatBytes, formatDurationMs, formatEta, getPackCopy } from './utils';
+import {
+  formatBytes,
+  formatDurationMs,
+  formatDurationSeconds,
+  formatEta,
+  getPackCopy,
+} from './utils';
 
 interface StepProgressProps {
   isPacking: boolean;
   liveProgress: JobProgressEvent | null;
   packResult: PackResult | null;
   packError: string | null;
+  packageName?: string;
+  outputPath?: string;
   onRetry: () => void;
   onBackToSettings: () => void;
   onResetWizard: () => void;
@@ -37,26 +48,57 @@ export const StepProgress: React.FC<StepProgressProps> = ({
   liveProgress,
   packResult,
   packError,
+  packageName,
+  outputPath,
   onRetry,
   onBackToSettings,
   onResetWizard,
 }) => {
   const language = useUIStore((s) => s.language);
   const addToast = useJobStore((s) => s.addToast);
+  const cancellingJobId = useJobStore((s) => s.cancellingJobId);
+  const setCancellingJobId = useJobStore((s) => s.setCancellingJobId);
   const navigate = useNavigate();
   const copy = getPackCopy(language);
   const [cancelling, setCancelling] = useState(false);
+  const [showSkippedFiles, setShowSkippedFiles] = useState(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   const isCancelled = Boolean(liveProgress?.cancelled);
   const effectiveError = packError || liveProgress?.error || null;
+  const isRunning =
+    isPacking ||
+    Boolean(
+      liveProgress &&
+        !liveProgress.done &&
+        !liveProgress.cancelled &&
+        !liveProgress.error
+    );
+
+  useEffect(() => {
+    if (!isRunning) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const startMs = Date.now();
+    setElapsedSeconds(0);
+    const id = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startMs) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isRunning, liveProgress?.jobId]);
+  const isCancelling =
+    cancelling || Boolean(liveProgress?.jobId && cancellingJobId === liveProgress.jobId);
 
   const handleSafeCancel = async () => {
     const jobId = liveProgress?.jobId;
     if (!jobId) return;
     setCancelling(true);
+    setCancellingJobId(jobId);
     try {
       await cloneboxApi.cancelJob({ jobId });
     } catch (err) {
+      setCancellingJobId(null);
       addToast({
         title: language === 'ar' ? 'تعذر إرسال أمر الإلغاء' : 'Cancel failed',
         description: err instanceof Error ? err.message : String(err),
@@ -80,7 +122,9 @@ export const StepProgress: React.FC<StepProgressProps> = ({
   };
 
   // Completed State
-  if (!isPacking && packResult) {
+  if (!isRunning && packResult) {
+    const skippedLockedFiles =
+      (packResult as PackResult & { skippedLockedFiles?: string[] }).skippedLockedFiles ?? [];
     const ratioPercent = Number.isFinite(packResult.compressionRatio)
       ? Math.round(packResult.compressionRatio * 100)
       : packResult.totalUncompressedBytes > 0
@@ -162,6 +206,60 @@ export const StepProgress: React.FC<StepProgressProps> = ({
           </div>
         )}
 
+        {skippedLockedFiles.length > 0 && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 space-y-2">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-0.5">
+                  <p className="text-xs font-bold text-amber-800 dark:text-amber-200">
+                    {language === 'ar'
+                      ? `تم تخطي ${skippedLockedFiles.length} ملفاً مقفولاً من النظام بأمان دون إفساد الحزمة`
+                      : `Safely skipped ${skippedLockedFiles.length} system-locked live file(s) without corrupting the archive`}
+                  </p>
+                  <p className="text-[11px] text-amber-700/90 dark:text-amber-300/90 leading-relaxed">
+                    {language === 'ar'
+                      ? 'هذه الملفات كانت مقفولة حصرياً بواسطة النظام أو برنامج محمي أثناء التشغيل، والحزمة سليمة ومكتملة لباقي الملفات.'
+                      : 'These files held exclusive OS/antivirus locks during live copy; the rest of the bundle is intact and verified.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSkippedFiles((v) => !v)}
+                className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 dark:text-amber-300 hover:underline shrink-0"
+              >
+                <span>
+                  {showSkippedFiles
+                    ? language === 'ar'
+                      ? 'إخفاء المسارات'
+                      : 'Hide paths'
+                    : language === 'ar'
+                      ? 'عرض المسارات'
+                      : 'Show paths'}
+                </span>
+                {showSkippedFiles ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
+            {showSkippedFiles && (
+              <div
+                dir="ltr"
+                className="max-h-36 overflow-y-auto rounded-lg border border-amber-500/25 bg-[var(--surface-card,#FFFFFF)]/80 p-2 space-y-1 text-[11px] font-mono text-[var(--color-muted,#475E7A)] selectable-text"
+              >
+                {skippedLockedFiles.map((filePath, idx) => (
+                  <div key={`${filePath}-${idx}`} className="truncate" title={filePath}>
+                    {filePath}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="pt-2 border-t border-[var(--surface-border,#DDE7F3)] flex flex-wrap items-center justify-between gap-2">
           <Button variant="ghost" size="sm" onClick={onResetWizard}>
             <PackagePlus className="w-3.5 h-3.5" />
@@ -192,7 +290,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
   }
 
   // Cancelled or Error State
-  if (!isPacking && (isCancelled || effectiveError)) {
+  if (!isRunning && (isCancelled || effectiveError)) {
     return (
       <Card
         className={`p-5 sm:p-6 space-y-4 ${
@@ -237,6 +335,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
 
   // Running Live Progress State
   const percent = liveProgress?.percent ?? 0;
+  const clampedPercent = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
   const ratioPct =
     liveProgress?.compressionRatio !== undefined
       ? `${Math.round(liveProgress.compressionRatio * 100)}%`
@@ -245,37 +344,53 @@ export const StepProgress: React.FC<StepProgressProps> = ({
   return (
     <Card className="p-5 sm:p-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 min-w-0">
           <div className="w-9 h-9 rounded-xl bg-[#00A0FF]/12 text-[var(--color-primary,#00A0FF)] flex items-center justify-center shrink-0">
             <div className="w-4 h-4 rounded-full border-2 border-current border-t-transparent animate-spin" />
           </div>
-          <div>
-            <h2 className="text-sm sm:text-base font-extrabold text-[var(--color-title,#0E284D)]">
-              {copy.step4.packingTitle}
-            </h2>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm sm:text-base font-extrabold text-[var(--color-title,#0E284D)]">
+                {copy.step4.packingTitle}
+                {packageName ? ` (${packageName})` : ''}
+              </h2>
+              <Badge variant="primary" className="tabular-nums font-extrabold">
+                {Math.round(clampedPercent)}%
+              </Badge>
+            </div>
             <p className="text-xs text-[var(--color-muted,#475E7A)]">
-              {liveProgress?.stage || (language === 'ar' ? 'تهيئة التدفق...' : 'Initializing pipeline...')}
+              {liveProgress?.stage ||
+                (language === 'ar' ? 'تهيئة التدفق...' : 'Initializing pipeline...')}
             </p>
+            {outputPath && (
+              <p
+                dir="ltr"
+                className="text-[11px] font-mono text-[var(--color-muted,#475E7A)] truncate max-w-md mt-0.5"
+              >
+                {outputPath}
+              </p>
+            )}
           </div>
         </div>
 
         <Button
           variant="danger"
           size="sm"
-          disabled={!liveProgress?.jobId || cancelling}
-          loading={cancelling}
+          disabled={!liveProgress?.jobId || isCancelling}
+          loading={isCancelling}
           onClick={() => void handleSafeCancel()}
         >
-          {!cancelling && <Square className="w-3.5 h-3.5" />}
-          <span>{cancelling ? copy.step4.cancelling : copy.step4.cancelBtn}</span>
+          {!isCancelling && <Square className="w-3.5 h-3.5" />}
+          <span>{isCancelling ? copy.step4.cancelling : copy.step4.cancelBtn}</span>
         </Button>
       </div>
 
       <ProgressBar
-        value={percent}
+        value={clampedPercent}
         label={liveProgress?.currentBlock || liveProgress?.currentItem || copy.step4.stage}
+        showPercent
         size="lg"
-        animated={isPacking}
+        animated={isRunning}
       />
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -302,8 +417,8 @@ export const StepProgress: React.FC<StepProgressProps> = ({
         />
         <MetricBox
           icon={<Clock className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
-          label={copy.step4.eta}
-          value={formatEta(liveProgress?.etaSeconds)}
+          label={`${copy.step4.eta} • ${language === 'ar' ? 'المنقضي' : 'Elapsed'}`}
+          value={`${formatEta(liveProgress?.etaSeconds)} • ${formatDurationSeconds(elapsedSeconds)}`}
         />
       </div>
 

@@ -11,16 +11,16 @@ use crate::desktop::{get_system_drives, is_running_as_admin};
 use crate::discovery::footprint::create_windows_shortcut;
 use crate::discovery::registry::{
     broadcast_env_change, delete_registry_subtree, export_registry_subtree,
-    import_registry_subtree, read_env_vars, remove_env_var, write_env_var, RegistryKeyDump,
+    import_registry_subtree, is_app_running, make_app_id, read_env_vars, remove_env_var,
+    write_env_var, RegistryKeyDump,
 };
 use crate::models::{
-    emit_job_progress, ConflictItem, ConflictPolicy, DriveCheck, EnvVarEntry, HealthCheckItem,
-    HealthCheckResult, JobProgressEvent, PackageBlockInfo, PackageManifest, PreflightReport,
-    RestoreConfig, RestoreMode, RestoreResult, RuntimeCheck, ShortcutEntry,
+    emit_job_progress, ConflictItem, ConflictPolicy, DriveCheck, EnvVarEntry, ExistingAppStatus,
+    HealthCheckItem, HealthCheckResult, JobProgressEvent, PackageBlockInfo, PackageManifest,
+    PreflightReport, RestoreConfig, RestoreMode, RestoreResult, RuntimeCheck, ShortcutEntry,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::BufReader;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -330,6 +330,243 @@ pub fn collect_preflight_target_paths(
     paths
 }
 
+struct LightInstalledEntry {
+    id: String,
+    name_lower: String,
+    version: Option<String>,
+    install_location: String,
+    display_icon: String,
+}
+
+#[cfg(target_os = "windows")]
+fn collect_running_processes_light() -> (HashSet<String>, HashSet<String>) {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut running_paths = HashSet::new();
+    let mut running_names = HashSet::new();
+
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return (running_paths, running_names);
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let nul_pos = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos])
+                    .trim()
+                    .to_ascii_lowercase();
+                if !exe_name.is_empty() {
+                    running_names.insert(exe_name);
+                }
+
+                if entry.th32ProcessID > 4 {
+                    if let Ok(proc_handle) = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION,
+                        false,
+                        entry.th32ProcessID,
+                    ) {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(
+                            proc_handle,
+                            PROCESS_NAME_WIN32,
+                            PWSTR(buf.as_mut_ptr()),
+                            &mut len,
+                        )
+                        .is_ok()
+                            && len > 0
+                        {
+                            let path_str = String::from_utf16_lossy(&buf[..len as usize])
+                                .trim()
+                                .replace('/', "\\")
+                                .to_ascii_lowercase();
+                            if !path_str.is_empty() {
+                                running_paths.insert(path_str);
+                            }
+                        }
+                        let _ = CloseHandle(proc_handle);
+                    }
+                }
+
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+
+    (running_paths, running_names)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn collect_running_processes_light() -> (HashSet<String>, HashSet<String>) {
+    (HashSet::new(), HashSet::new())
+}
+
+#[cfg(target_os = "windows")]
+fn scan_installed_apps_light() -> Vec<LightInstalledEntry> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let mut out = Vec::new();
+    let roots = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+    ];
+
+    for (hive, subkey_path) in roots {
+        let root = RegKey::predef(hive);
+        let Ok(uninst) = root.open_subkey_with_flags(subkey_path, KEY_READ) else {
+            continue;
+        };
+        for key_name in uninst.enum_keys().flatten() {
+            let Ok(sub) = uninst.open_subkey_with_flags(&key_name, KEY_READ) else {
+                continue;
+            };
+            let display_name: String = match sub.get_value("DisplayName") {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            let trimmed_name = display_name.trim();
+            if trimmed_name.is_empty() {
+                continue;
+            }
+            let version: Option<String> = sub
+                .get_value::<String, _>("DisplayVersion")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let install_location: String = sub
+                .get_value::<String, _>("InstallLocation")
+                .unwrap_or_default()
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            let display_icon: String = sub
+                .get_value::<String, _>("DisplayIcon")
+                .unwrap_or_default();
+
+            out.push(LightInstalledEntry {
+                id: make_app_id(trimmed_name),
+                name_lower: trimmed_name.to_ascii_lowercase(),
+                version,
+                install_location,
+                display_icon,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn scan_installed_apps_light() -> Vec<LightInstalledEntry> {
+    Vec::new()
+}
+
+/// Lightweight check matching `manifest.apps` against installed Windows apps and running processes
+/// without icon decoding so preflight and standalone SFX stay fast (<30ms).
+pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<ExistingAppStatus> {
+    if manifest.apps.is_empty() {
+        return Vec::new();
+    }
+    let installed = scan_installed_apps_light();
+    let (running_paths, running_names) = collect_running_processes_light();
+
+    manifest
+        .apps
+        .iter()
+        .map(|app| {
+            let app_id_lower = app.id.to_ascii_lowercase();
+            let app_name_lower = app.name.trim().to_ascii_lowercase();
+            let app_norm_id = make_app_id(&app.name);
+            let recipe_lower = app
+                .recipe_id
+                .as_deref()
+                .map(|r| r.to_ascii_lowercase());
+
+            let matched = installed.iter().find(|inst| {
+                inst.id.eq_ignore_ascii_case(&app_id_lower)
+                    || inst.id == app_norm_id
+                    || inst.name_lower == app_name_lower
+                    || recipe_lower
+                        .as_deref()
+                        .map(|r| inst.id.eq_ignore_ascii_case(r))
+                        .unwrap_or(false)
+            });
+
+            if let Some(inst) = matched {
+                let running = is_app_running(
+                    &inst.install_location,
+                    &inst.display_icon,
+                    &running_paths,
+                    &running_names,
+                );
+                let install_loc = if inst.install_location.is_empty() {
+                    None
+                } else {
+                    Some(inst.install_location.clone())
+                };
+                ExistingAppStatus {
+                    app_id: app.id.clone(),
+                    app_name: app.name.clone(),
+                    already_installed: true,
+                    installed_version: inst.version.clone(),
+                    install_location: install_loc,
+                    is_running: running,
+                }
+            } else {
+                // Still check if an executable with matching app id/compact name is running
+                let compact_exe = format!(
+                    "{}.exe",
+                    app_name_lower
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .collect::<String>()
+                );
+                let id_exe = format!("{}.exe", app_id_lower);
+                let running = (compact_exe.len() > 6 && running_names.contains(&compact_exe))
+                    || (id_exe.len() > 6 && running_names.contains(&id_exe));
+                ExistingAppStatus {
+                    app_id: app.id.clone(),
+                    app_name: app.name.clone(),
+                    already_installed: false,
+                    installed_version: None,
+                    install_location: None,
+                    is_running: running,
+                }
+            }
+        })
+        .collect()
+}
+
 pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport, String> {
     let inspection = inspect_package_sync(&config.package_path, config.password.as_deref())?;
     if inspection.requires_password {
@@ -366,9 +603,8 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
         ));
     }
 
-    let file = File::open(&config.package_path)
-        .map_err(|e| format!("Failed to open package '{}': {}", config.package_path, e))?;
-    let mut reader = BufReader::new(file);
+    let (mut reader, _file_size, _is_sfx) =
+        crate::archive::sfx::open_package_reader(Path::new(&config.package_path))?;
     let (header, _) = format::read_archive_metadata(&mut reader)?;
     let key = if header.is_encrypted() {
         let pw = config.password.as_deref().unwrap_or("");
@@ -539,6 +775,22 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
     }
 
     let runtimes = check_windows_runtimes();
+    let existing_apps = detect_existing_apps_for_manifest(manifest);
+    let installed_count = existing_apps.iter().filter(|a| a.already_installed).count();
+    let running_count = existing_apps.iter().filter(|a| a.is_running).count();
+    if installed_count > 0 {
+        warnings.push(format!(
+            "{} app(s) in this package are already installed on this PC — consider skipping them or switching to Custom mode.",
+            installed_count
+        ));
+    }
+    if running_count > 0 {
+        warnings.push(format!(
+            "{} app(s) in this package are currently running — close or skip them before restoring.",
+            running_count
+        ));
+    }
+
     let can_proceed = arch_compatible && drive_checks.iter().all(|d| d.sufficient);
 
     Ok(PreflightReport {
@@ -553,6 +805,7 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
         conflicts,
         warnings,
         can_proceed,
+        existing_apps,
     })
 }
 
@@ -755,9 +1008,8 @@ pub fn restore_bundle_with_hook(
         .as_ref()
         .ok_or_else(|| "Archive missing manifest.json".to_string())?;
 
-    let file = File::open(&config.package_path)
-        .map_err(|e| format!("Failed to open package '{}': {}", config.package_path, e))?;
-    let mut reader = BufReader::new(file);
+    let (mut reader, _file_size, _is_sfx) =
+        crate::archive::sfx::open_package_reader(Path::new(&config.package_path))?;
     let (header, index) = format::read_archive_metadata(&mut reader)?;
 
     let key = if header.is_encrypted() {
