@@ -13,7 +13,8 @@ import { Badge, Button, Modal } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type { PackageInspection, PackageLayerType } from '@/types/clonebox';
 import { getTranslations } from '@/core/i18n/translations';
-import { formatBytes, formatDateTime, vaultTexts } from '../vaultI18n';
+import { BidiBytes, BidiRatio, BidiValue } from '@/shared/utils/format';
+import { formatDateTime, vaultTexts } from '../vaultI18n';
 
 interface InspectModalProps {
   open: boolean;
@@ -104,7 +105,9 @@ export const InspectModal: React.FC<InspectModalProps> = ({
                   <span className="text-[11px] text-[var(--color-muted,#475E7A)] block">
                     {txt.fileSize}
                   </span>
-                  <p className="font-bold mt-1">{formatBytes(inspection.fileSizeBytes)}</p>
+                  <p className="font-bold mt-1">
+                    <BidiBytes bytes={inspection.fileSizeBytes} lang={language} />
+                  </p>
                 </div>
                 <div className="p-2.5 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/50">
                   <span className="text-[11px] text-[var(--color-muted,#475E7A)] block">
@@ -177,8 +180,13 @@ export const InspectModal: React.FC<InspectModalProps> = ({
                             </Badge>
                           )}
                         </div>
-                        <span className="font-bold tabular-nums shrink-0">
-                          {formatBytes(blk.compressedSize)} / {formatBytes(blk.uncompressedSize)} ({ratio}%)
+                        <span className="font-bold tabular-nums shrink-0 inline-flex items-center gap-1.5">
+                          <BidiRatio
+                            processed={blk.compressedSize}
+                            total={blk.uncompressedSize}
+                            lang={language}
+                          />
+                          <BidiValue>({ratio}%)</BidiValue>
                         </span>
                       </div>
 

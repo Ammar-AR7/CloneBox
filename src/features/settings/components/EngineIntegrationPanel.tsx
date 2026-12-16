@@ -763,7 +763,7 @@ export const EngineIntegrationPanel: React.FC = () => {
                 <h3 className="text-sm font-extrabold text-[var(--color-title,#0E284D)]">
                   CloneBox Desktop
                 </h3>
-                <Badge variant="primary">v1.0.0</Badge>
+                <Badge variant="primary">v1.0.1</Badge>
               </div>
               <p className="text-xs text-[var(--color-muted,#475E7A)] mt-0.5">
                 {isRtl

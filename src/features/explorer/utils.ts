@@ -114,19 +114,7 @@ export function writeMoverHandoff(payload: MoverHandoffPayload): void {
   }
 }
 
-export function formatBytes(bytes: number | undefined | null): string {
-  if (bytes === undefined || bytes === null || !Number.isFinite(bytes) || bytes <= 0) {
-    return '0 B';
-  }
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let val = bytes;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
-}
+export { formatBytes } from '@/shared/utils/format';
 
 export function normalizeIconSrc(iconBase64?: string): string | null {
   if (!iconBase64 || typeof iconBase64 !== 'string') return null;

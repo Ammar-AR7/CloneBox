@@ -41,6 +41,7 @@ import type {
   MoveLocalResult,
   MoveStrategy,
 } from '@/types/clonebox';
+import { BidiBytes, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
 import {
   extractDriveLetter,
   formatBytes,
@@ -677,7 +678,7 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                             </p>
                           </div>
                           <Badge variant="neutral" className="text-[10px] shrink-0 tabular-nums">
-                            {formatBytes(app.estimatedSizeBytes, isRtl)}
+                            <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
                           </Badge>
                         </button>
                       );
@@ -726,7 +727,7 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                               {stack.name} • {dir.label}
                             </span>
                             <Badge variant="primary" className="text-[10px] shrink-0 tabular-nums">
-                              {formatBytes(dir.sizeBytes, isRtl)}
+                              <BidiBytes bytes={dir.sizeBytes} lang={language} />
                             </Badge>
                           </div>
                           <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate selectable-text">
@@ -797,7 +798,11 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
               <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
                 {isRtl ? 'المحدد:' : 'Selected:'}{' '}
                 <span className="font-semibold text-[var(--color-title,#0E284D)]">{sourceLabel}</span>
-                {sourceSizeBytes > 0 && ` (${formatBytes(sourceSizeBytes, isRtl)})`}
+                {sourceSizeBytes > 0 && (
+                  <>
+                    {' '}(<BidiBytes bytes={sourceSizeBytes} lang={language} />)
+                  </>
+                )}
               </p>
             )}
           </div>
@@ -845,7 +850,8 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                           : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:text-[var(--color-title,#0E284D)]'
                       } ${isSourceDrive ? 'opacity-60' : ''}`}
                     >
-                      {d.letter} ({formatBytes(d.freeBytes, isRtl)})
+                      <span dir="ltr">{d.letter}</span>{' '}
+                      <span>(<BidiBytes bytes={d.freeBytes} lang={language} />)</span>
                     </button>
                   );
                 })}
@@ -856,9 +862,17 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
               <p className="text-xs font-semibold text-rose-500 flex items-center gap-1">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 <span>
-                  {isRtl
-                    ? `المساحة المتاحة على ${targetDriveInfo.letter} غير كافية (${formatBytes(targetDriveInfo.freeBytes, true)}).`
-                    : `Insufficient free space on ${targetDriveInfo.letter} (${formatBytes(targetDriveInfo.freeBytes, false)}).`}
+                  {isRtl ? (
+                    <>
+                      المساحة المتاحة على <span dir="ltr">{targetDriveInfo.letter}</span> غير كافية (
+                      <BidiBytes bytes={targetDriveInfo.freeBytes} lang={language} />).
+                    </>
+                  ) : (
+                    <>
+                      Insufficient free space on {targetDriveInfo.letter} (
+                      <BidiBytes bytes={targetDriveInfo.freeBytes} lang={language} />).
+                    </>
+                  )}
                 </span>
               </p>
             )}
@@ -1199,11 +1213,12 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
             />
             {activeJob?.jobType === 'move' && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--color-muted,#475E7A)] tabular-nums">
-                <span>
-                  {formatBytes(activeJob.processedBytes, isRtl)} /{' '}
-                  {formatBytes(activeJob.totalBytes, isRtl)}
-                </span>
-                <span>{activeJob.speedMbps.toFixed(1)} MB/s</span>
+                <BidiRatio
+                  processed={activeJob.processedBytes}
+                  total={activeJob.totalBytes}
+                  lang={isRtl}
+                />
+                <BidiSpeed mbps={activeJob.speedMbps} lang={isRtl} />
               </div>
             )}
           </div>
@@ -1252,21 +1267,23 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                   {isRtl ? 'البيانات المنقولة' : 'Bytes Moved'}
                 </span>
                 <span className="font-bold tabular-nums">
-                  {formatBytes(moveResult.movedBytes, isRtl)}
+                  <BidiBytes bytes={moveResult.movedBytes} lang={language} />
                 </span>
               </div>
               <div className="rounded-lg bg-[var(--surface-card,#FFFFFF)]/70 dark:bg-slate-900/60 p-2.5 border border-[var(--surface-border,#DDE7F3)]">
                 <span className="text-[11px] text-[var(--color-muted,#475E7A)] block">
                   {isRtl ? 'عدد الملفات' : 'Files Moved'}
                 </span>
-                <span className="font-bold tabular-nums">{moveResult.filesMoved}</span>
+                <span className="font-bold tabular-nums">
+                  <BidiValue>{moveResult.filesMoved}</BidiValue>
+                </span>
               </div>
               <div className="rounded-lg bg-[var(--surface-card,#FFFFFF)]/70 dark:bg-slate-900/60 p-2.5 border border-[var(--surface-border,#DDE7F3)]">
                 <span className="text-[11px] text-[var(--color-muted,#475E7A)] block">
                   {isRtl ? 'المدة الزمنية' : 'Duration'}
                 </span>
                 <span className="font-bold tabular-nums">
-                  {formatDuration(moveResult.durationMs, isRtl)}
+                  <BidiValue>{formatDuration(moveResult.durationMs, isRtl)}</BidiValue>
                 </span>
               </div>
             </div>

@@ -29,6 +29,7 @@ import type {
   RestoreConfig,
   RestoreMode,
   RestoreResult,
+  SfxBootstrapInfo,
 } from '@/types/clonebox';
 import { isPasswordErrorMessage, restoreTexts } from './restoreI18n';
 import { PasswordModal } from './components/PasswordModal';
@@ -44,12 +45,20 @@ interface RestoreHandoffPayload {
   mode?: RestoreMode;
 }
 
-export const RestorePage: React.FC = () => {
+export interface RestoreWizardViewProps {
+  standaloneSfxBootstrap?: SfxBootstrapInfo;
+  onNavigateToVault?: () => void;
+}
+
+export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
+  standaloneSfxBootstrap,
+  onNavigateToVault,
+}) => {
+  const standaloneSfxMode = Boolean(standaloneSfxBootstrap?.packagePath);
   const language = useUIStore((s) => s.language);
   const t = getTranslations(language);
   const txt = restoreTexts[language];
   const isRtl = language === 'ar';
-  const navigate = useNavigate();
 
   const activeJob = useJobStore((s) => s.activeJob);
   const restoreSession = useJobStore((s) => s.restoreSession ?? null);
@@ -83,6 +92,8 @@ export const RestorePage: React.FC = () => {
   const [selectedMemorySubkeys, setSelectedMemorySubkeys] = useState<Record<string, string[]>>({});
   const [heavyDirOverrides, setHeavyDirOverrides] = useState<Record<string, string>>({});
   const [installRootOverrides, setInstallRootOverrides] = useState<Record<string, string>>({});
+  const [memoryDirOverrides, setMemoryDirOverrides] = useState<Record<string, string>>({});
+  const [linkRelocatedPaths, setLinkRelocatedPaths] = useState(true);
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('overwrite_with_backup');
   const [updateEnv, setUpdateEnv] = useState(true);
   const [rebuildShortcuts, setRebuildShortcuts] = useState(true);
@@ -158,6 +169,8 @@ export const RestorePage: React.FC = () => {
       setHealthCheckResults([]);
       setHeavyDirOverrides({});
       setInstallRootOverrides({});
+      setMemoryDirOverrides({});
+      setLinkRelocatedPaths(true);
       setUpdateEnv(true);
       setRebuildShortcuts(true);
 
@@ -267,9 +280,19 @@ export const RestorePage: React.FC = () => {
     }
   }, [isRestoreJobActive, loadAndInspectPackage, restoreSession?.inProgress, setRestoreSession]);
 
+  // Auto-load embedded package when running as standalone SFX installer
+  const sfxBootConsumedRef = useRef<string | null>(null);
+  useEffect(() => {
+    const pkgPath = standaloneSfxBootstrap?.packagePath;
+    if (!pkgPath || sfxBootConsumedRef.current === pkgPath) return;
+    sfxBootConsumedRef.current = pkgPath;
+    setPathInput(pkgPath);
+    void loadAndInspectPackage(pkgPath);
+  }, [standaloneSfxBootstrap?.packagePath, loadAndInspectPackage]);
+
   // Consume useJobStore.pendingPackagePath (from double-clicking .clonebox or IPC event)
   useEffect(() => {
-    if (!pendingPackagePath) return;
+    if (standaloneSfxMode || !pendingPackagePath) return;
     const target = pendingPackagePath;
     setPendingPackagePath(null);
     if (!isRestoreJobActive && !restoreSession?.inProgress) {
@@ -347,6 +370,11 @@ export const RestorePage: React.FC = () => {
       if (v.trim()) cleanRoots[k] = v.trim();
     }
 
+    const cleanMemory: Record<string, string> = {};
+    for (const [k, v] of Object.entries(memoryDirOverrides)) {
+      if (v.trim()) cleanMemory[k] = v.trim();
+    }
+
     return {
       packagePath,
       password: packagePassword || undefined,
@@ -363,6 +391,8 @@ export const RestorePage: React.FC = () => {
             : false,
       heavyDirOverrides: cleanHeavy,
       installRootOverrides: cleanRoots,
+      memoryDirOverrides: cleanMemory,
+      linkRelocatedPaths,
       conflictPolicy,
       updateEnv,
       rebuildShortcuts,
@@ -375,6 +405,8 @@ export const RestorePage: React.FC = () => {
     includeRuntime,
     inspection?.manifest?.appIds,
     installRootOverrides,
+    linkRelocatedPaths,
+    memoryDirOverrides,
     mode,
     packagePassword,
     packagePath,
@@ -513,7 +545,7 @@ export const RestorePage: React.FC = () => {
 
   const handleElevateAdmin = async () => {
     const state = useJobStore.getState();
-    const args = packagePath ? [packagePath] : [];
+    const args = !standaloneSfxMode && packagePath ? [packagePath] : [];
     if (state.activeJob || state.packSession?.inProgress || state.restoreSession?.inProgress) {
       state.requestAdminElevation(args);
       return;
@@ -692,6 +724,61 @@ export const RestorePage: React.FC = () => {
     setRestoreSession?.(null);
   };
 
+  const handleApplyQuickRelocate = useCallback(
+    (baseFolder: string) => {
+      const base = baseFolder.trim().replace(/[\\/]+$/, '');
+      if (!base || !inspection?.manifest) return;
+      const activeAppIds =
+        mode === 'custom' ? selectedAppIds : inspection.manifest.apps.map((a) => a.id);
+      const nextRoots: Record<string, string> = {};
+      const nextMemory: Record<string, string> = {};
+      const nextHeavy: Record<string, string> = {};
+
+      for (const app of inspection.manifest.apps) {
+        if (!activeAppIds.includes(app.id)) continue;
+        const safeApp = app.name.replace(/[<>:"/\\|?*]+/g, '_').trim() || app.id;
+        nextRoots[app.id] = `${base}\\Apps\\${safeApp}`;
+        const memList = app.memoryPaths ?? [];
+        if (memList.length > 0) {
+          for (const item of memList) {
+            nextMemory[`${app.id}.${item.subkey}`] = `${base}\\Memory\\${safeApp}\\${item.subkey}`;
+          }
+        } else {
+          const memBlocks = inspection.blocks.filter(
+            (b) => b.appId === app.id && b.layer === 'memory' && b.subkey
+          );
+          for (const blk of memBlocks) {
+            nextMemory[`${app.id}.${blk.subkey}`] = `${base}\\Memory\\${safeApp}\\${blk.subkey}`;
+          }
+        }
+      }
+
+      for (const dir of inspection.manifest.heavyDirs) {
+        if (dir.safety !== 'pinned') {
+          nextHeavy[dir.id] = `${base}\\Cache\\${dir.id}`;
+        }
+      }
+
+      setInstallRootOverrides(nextRoots);
+      setMemoryDirOverrides(nextMemory);
+      setHeavyDirOverrides(nextHeavy);
+    },
+    [inspection, mode, selectedAppIds]
+  );
+
+  const handleResetAllRelocations = useCallback(() => {
+    setInstallRootOverrides({});
+    setMemoryDirOverrides({});
+    setHeavyDirOverrides({});
+  }, []);
+
+  const handleCloseInstaller = useCallback(() => {
+    if (!isTauriRuntime()) return;
+    void getCurrentWebviewWindow()
+      .close()
+      .catch(() => {});
+  }, []);
+
   const NextArrow = isRtl ? ArrowLeft : ArrowRight;
   const BackArrow = isRtl ? ArrowRight : ArrowLeft;
 
@@ -701,14 +788,16 @@ export const RestorePage: React.FC = () => {
       <div className="flex flex-wrap items-start justify-between gap-3" data-tour="restore-header">
         <div className="min-w-0">
           <h1 className="text-lg sm:text-xl font-extrabold text-[var(--color-title,#0E284D)]">
-            {t.pages.restore.title}
+            {standaloneSfxMode
+              ? inspection?.manifest?.packageName || standaloneSfxBootstrap?.packageName || t.pages.restore.title
+              : t.pages.restore.title}
           </h1>
           <p className="text-xs sm:text-sm text-[var(--color-muted,#475E7A)] mt-1">
             {t.pages.restore.subtitle}
           </p>
         </div>
 
-        {(inspection?.manifest || showPersistedExecutionView) && !isRestoringActive && (
+        {!standaloneSfxMode && (inspection?.manifest || showPersistedExecutionView) && !isRestoringActive && (
           <Button size="sm" variant="outline" onClick={resetPackageSelection}>
             <FolderSearch className="w-3.5 h-3.5" />
             {txt.picker.changePackage}
@@ -749,13 +838,37 @@ export const RestorePage: React.FC = () => {
             onSafeCancel={() => void handleSafeCancel()}
             onRunHealthChecks={(checks) => void handleRunHealthChecks(checks)}
             onRestoreAnother={resetPackageSelection}
-            onGoToVault={() => void navigate({ to: '/vault' })}
+            onGoToVault={() => onNavigateToVault?.()}
+            standaloneSfxMode={standaloneSfxMode}
+            onCloseInstaller={handleCloseInstaller}
           />
         </div>
       )}
 
+      {/* Standalone SFX initial loading indicator */}
+      {standaloneSfxMode && !inspection?.manifest && !showPersistedExecutionView && (
+        <Card className="p-6 space-y-3 text-center">
+          {inspecting ? (
+            <div className="flex flex-col items-center gap-2 py-6">
+              <Loader2 className="w-7 h-7 animate-spin text-[var(--color-primary,#00A0FF)]" />
+              <p className="text-sm font-bold text-[var(--color-title,#0E284D)]">
+                {language === 'ar' ? 'جاري قراءة حزمة التثبيت...' : 'Reading installer package...'}
+              </p>
+            </div>
+          ) : inspectError ? (
+            <div className="p-3 rounded-xl border border-rose-500/35 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-300 break-words">
+              {inspectError}
+            </div>
+          ) : (
+            <div className="py-4 text-xs text-[var(--color-muted,#475E7A)]">
+              {language === 'ar' ? 'الحزمة محمية بكلمة مرور — أدخل كلمة المرور للمتابعة.' : 'Package is encrypted — enter password to continue.'}
+            </div>
+          )}
+        </Card>
+      )}
+
       {/* Package Picker & Drag-Drop Zone (shown when no manifest loaded yet) */}
-      {!inspection?.manifest && !showPersistedExecutionView && (
+      {!standaloneSfxMode && !inspection?.manifest && !showPersistedExecutionView && (
         <Card className="space-y-4">
           <div
             onDragOver={(e) => {
@@ -797,14 +910,16 @@ export const RestorePage: React.FC = () => {
                 <FileArchive className="w-4 h-4" />
                 {txt.picker.browseBtn}
               </Button>
-              <Button
-                variant="outline"
-                onClick={() => void navigate({ to: '/vault' })}
-                disabled={inspecting}
-              >
-                <Archive className="w-4 h-4" />
-                {txt.picker.vaultShortcut}
-              </Button>
+              {!standaloneSfxMode && (
+                <Button
+                  variant="outline"
+                  onClick={() => onNavigateToVault?.()}
+                  disabled={inspecting}
+                >
+                  <Archive className="w-4 h-4" />
+                  {txt.picker.vaultShortcut}
+                </Button>
+              )}
             </div>
           </div>
 
@@ -923,16 +1038,24 @@ export const RestorePage: React.FC = () => {
               }
               heavyDirOverrides={heavyDirOverrides}
               installRootOverrides={installRootOverrides}
+              memoryDirOverrides={memoryDirOverrides}
               updateEnv={updateEnv}
               rebuildShortcuts={rebuildShortcuts}
+              linkRelocatedPaths={linkRelocatedPaths}
               onHeavyDirOverrideChange={(dirId, val) =>
                 setHeavyDirOverrides((prev) => ({ ...prev, [dirId]: val }))
               }
               onInstallRootOverrideChange={(appId, val) =>
                 setInstallRootOverrides((prev) => ({ ...prev, [appId]: val }))
               }
+              onMemoryDirOverrideChange={(memKey, val) =>
+                setMemoryDirOverrides((prev) => ({ ...prev, [memKey]: val }))
+              }
               onUpdateEnvChange={setUpdateEnv}
               onRebuildShortcutsChange={setRebuildShortcuts}
+              onLinkRelocatedPathsChange={setLinkRelocatedPaths}
+              onApplyQuickRelocate={handleApplyQuickRelocate}
+              onResetAllRelocations={handleResetAllRelocations}
             />
           )}
 
@@ -971,7 +1094,9 @@ export const RestorePage: React.FC = () => {
               onSafeCancel={() => void handleSafeCancel()}
               onRunHealthChecks={(checks) => void handleRunHealthChecks(checks)}
               onRestoreAnother={resetPackageSelection}
-              onGoToVault={() => void navigate({ to: '/vault' })}
+              onGoToVault={() => onNavigateToVault?.()}
+              standaloneSfxMode={standaloneSfxMode}
+              onCloseInstaller={handleCloseInstaller}
             />
           )}
 
@@ -1032,6 +1157,11 @@ export const RestorePage: React.FC = () => {
       />
     </div>
   );
+};
+
+export const RestorePage: React.FC = () => {
+  const navigate = useNavigate();
+  return <RestoreWizardView onNavigateToVault={() => void navigate({ to: '/vault' })} />;
 };
 
 export default RestorePage;

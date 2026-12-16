@@ -22,9 +22,9 @@ import { Badge, Button, Card, ProgressBar } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
+import { BidiBytes, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
 import type { JobProgressEvent, PackResult } from '@/types/clonebox';
 import {
-  formatBytes,
   formatDurationMs,
   formatDurationSeconds,
   formatEta,
@@ -162,34 +162,56 @@ export const StepProgress: React.FC<StepProgressProps> = ({
         </div>
 
         {/* Metrics Grid */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
           <MetricBox
             icon={<HardDrive className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
             label={copy.step4.uncompressed}
-            value={formatBytes(packResult.totalUncompressedBytes)}
+            value={<BidiBytes bytes={packResult.totalUncompressedBytes} lang={language} />}
           />
           <MetricBox
             icon={<Archive className="w-4 h-4 text-emerald-500" />}
             label={copy.step4.compressed}
-            value={`${formatBytes(packResult.totalCompressedBytes)} (${ratioPercent}%)`}
+            value={
+              <span className="inline-flex items-center gap-1">
+                <BidiBytes bytes={packResult.totalCompressedBytes} lang={language} />
+                <BidiValue className="text-emerald-600 dark:text-emerald-400">
+                  ({ratioPercent}%)
+                </BidiValue>
+              </span>
+            }
+          />
+          <MetricBox
+            icon={<PackagePlus className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
+            label={copy.step4.producedFileSize}
+            value={
+              <BidiBytes
+                bytes={packResult.sfxFileBytes ?? packResult.outputFileBytes ?? packResult.totalCompressedBytes}
+                lang={language}
+              />
+            }
           />
           <MetricBox
             icon={<Layers className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
             label={copy.step4.blocks}
-            value={String(packResult.blockCount)}
+            value={<BidiValue>{packResult.blockCount}</BidiValue>}
           />
           <MetricBox
             icon={<Clock className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
             label={copy.step4.duration}
-            value={formatDurationMs(packResult.durationMs)}
+            value={<BidiValue>{formatDurationMs(packResult.durationMs, language)}</BidiValue>}
           />
         </div>
 
         {packResult.sfxPath && (
           <div className="rounded-xl border border-[#00A0FF]/30 bg-[#00A0FF]/5 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
-              <p className="text-[11px] font-bold text-[var(--color-primary,#00A0FF)]">
-                {copy.step4.sfxGenerated}
+              <p className="text-[11px] font-bold text-[var(--color-primary,#00A0FF)] flex items-center gap-1.5">
+                <span>{copy.step4.sfxGenerated}</span>
+                {packResult.sfxFileBytes !== undefined && packResult.sfxPath !== packResult.packagePath && (
+                  <Badge variant="neutral" className="text-[10px]">
+                    <BidiBytes bytes={packResult.sfxFileBytes} lang={language} />
+                  </Badge>
+                )}
               </p>
               <p dir="ltr" className="text-xs font-mono truncate selectable-text">
                 {packResult.sfxPath}
@@ -355,7 +377,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
                 {packageName ? ` (${packageName})` : ''}
               </h2>
               <Badge variant="primary" className="tabular-nums font-extrabold">
-                {Math.round(clampedPercent)}%
+                <BidiValue>{Math.round(clampedPercent)}%</BidiValue>
               </Badge>
             </div>
             <p className="text-xs text-[var(--color-muted,#475E7A)]">
@@ -393,32 +415,53 @@ export const StepProgress: React.FC<StepProgressProps> = ({
         animated={isRunning}
       />
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <MetricBox
           icon={<HardDrive className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
           label={copy.step4.processed}
-          value={`${formatBytes(liveProgress?.processedBytes)} / ${formatBytes(
-            liveProgress?.totalBytes
-          )}`}
+          value={
+            <BidiRatio
+              processed={liveProgress?.processedBytes}
+              total={liveProgress?.totalBytes}
+              lang={language}
+            />
+          }
+        />
+        <MetricBox
+          icon={<PackagePlus className="w-4 h-4 text-emerald-500" />}
+          label={copy.step4.compressedLive}
+          value={
+            liveProgress?.compressedBytes !== undefined ? (
+              <BidiBytes bytes={liveProgress.compressedBytes} lang={language} />
+            ) : (
+              '--'
+            )
+          }
         />
         <MetricBox
           icon={<Gauge className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
           label={copy.step4.speed}
           value={
-            liveProgress?.speedMbps !== undefined
-              ? `${liveProgress.speedMbps.toFixed(1)} MB/s`
-              : '--'
+            liveProgress?.speedMbps !== undefined ? (
+              <BidiSpeed mbps={liveProgress.speedMbps} lang={language} />
+            ) : (
+              '--'
+            )
           }
         />
         <MetricBox
           icon={<Archive className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
           label={copy.step4.ratio}
-          value={ratioPct}
+          value={<BidiValue>{ratioPct}</BidiValue>}
         />
         <MetricBox
           icon={<Clock className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
           label={`${copy.step4.eta} • ${language === 'ar' ? 'المنقضي' : 'Elapsed'}`}
-          value={`${formatEta(liveProgress?.etaSeconds)} • ${formatDurationSeconds(elapsedSeconds)}`}
+          value={
+            <BidiValue>
+              {`${formatEta(liveProgress?.etaSeconds)} • ${formatDurationSeconds(elapsedSeconds, language)}`}
+            </BidiValue>
+          }
         />
       </div>
 
@@ -443,7 +486,7 @@ function MetricBox({
 }: {
   icon: React.ReactNode;
   label: string;
-  value: string;
+  value: React.ReactNode;
 }) {
   return (
     <div className="rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/50 dark:bg-slate-900/40 p-3 space-y-1 min-w-0">

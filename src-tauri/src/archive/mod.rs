@@ -688,6 +688,7 @@ mod tests {
             compression_level: 12, // brotli
             password: Some("StrongPass!42".to_string()),
             export_sfx_exe: false,
+            output_mode: None,
             exclusion_globs: vec!["*.tmp".to_string(), "**/Crashpad/**".to_string()],
             include_runtime_snapshot: false,
         };
@@ -735,6 +736,8 @@ mod tests {
             include_cache: true,
             heavy_dir_overrides: heavy_ov,
             install_root_overrides: install_ov,
+            memory_dir_overrides: HashMap::new(),
+            link_relocated_paths: true,
             conflict_policy: ConflictPolicy::OverwriteWithBackup,
             update_env: false,
             rebuild_shortcuts: false,
@@ -778,6 +781,7 @@ mod tests {
             compression_level: 6,
             password: None,
             export_sfx_exe: false,
+            output_mode: None,
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
         };
@@ -803,6 +807,8 @@ mod tests {
             include_cache: true,
             heavy_dir_overrides: heavy_ov,
             install_root_overrides: HashMap::new(),
+            memory_dir_overrides: HashMap::new(),
+            link_relocated_paths: true,
             conflict_policy: ConflictPolicy::MergeNewer,
             update_env: false,
             rebuild_shortcuts: false,
@@ -843,6 +849,7 @@ mod tests {
             compression_level: 3,
             password: None,
             export_sfx_exe: false,
+            output_mode: None,
             exclusion_globs: vec!["*.tmp".to_string(), "**/Crashpad/**".to_string()],
             include_runtime_snapshot: false,
         };
@@ -867,6 +874,8 @@ mod tests {
             include_cache: true,
             heavy_dir_overrides: heavy_ov,
             install_root_overrides: install_ov,
+            memory_dir_overrides: HashMap::new(),
+            link_relocated_paths: true,
             conflict_policy: ConflictPolicy::OverwriteWithBackup,
             update_env: false,
             rebuild_shortcuts: false,
@@ -915,6 +924,7 @@ mod tests {
             compression_level: 5,
             password: None,
             export_sfx_exe: false,
+            output_mode: None,
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
         };
@@ -962,6 +972,7 @@ mod tests {
             compression_level: 6,
             password: Some("SfxPass99".to_string()),
             export_sfx_exe: false,
+            output_mode: None,
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
         };
@@ -978,6 +989,8 @@ mod tests {
             include_cache: false,
             heavy_dir_overrides: HashMap::new(),
             install_root_overrides: HashMap::new(),
+            memory_dir_overrides: HashMap::new(),
+            link_relocated_paths: true,
             conflict_policy: ConflictPolicy::OverwriteWithBackup,
             update_env: false,
             rebuild_shortcuts: false,
@@ -1000,6 +1013,13 @@ mod tests {
             .status()
             .expect("run sfx --verify-only");
         assert!(verify_status.success());
+
+        // Passing own exe path as positional arg (as UAC relaunch might do) must also succeed
+        let verify_self_arg_status = std::process::Command::new(&sfx_out)
+            .args([&sfx_out, "--verify-only", "--password", "SfxPass99"])
+            .status()
+            .expect("run sfx with self path arg --verify-only");
+        assert!(verify_self_arg_status.success());
 
         let extract_status = std::process::Command::new(&sfx_out)
             .args([
@@ -1093,5 +1113,186 @@ mod tests {
             Some(true),
         );
         assert!(enc_sfx.selected.estimated_seconds >= report.selected.estimated_seconds);
+    }
+
+    #[test]
+    fn pack_exe_only_writes_direct_exe_without_clonebox_file() {
+        let tmp = TempDirGuard::new("exe_only_direct");
+        let src_root = tmp.0.join("src");
+        let requested_exe = tmp.0.join("direct_bundle.exe");
+        let unwanted_cbx = tmp.0.join("direct_bundle.clonebox");
+
+        let fp = build_sample_footprint(&src_root);
+        let pack_cfg = PackConfig {
+            package_name: "DirectExeBundle".to_string(),
+            output_path: requested_exe.to_string_lossy().to_string(),
+            app_ids: vec![fp.app_id.clone()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: true,
+            include_linked_components: false,
+            compression_level: 6,
+            password: Some("DirectPass#1".to_string()),
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::ExeOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+        };
+
+        let res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("exe-only pack succeeds");
+        assert!(requested_exe.is_file(), "direct .exe must be created");
+        assert!(!unwanted_cbx.exists(), "no intermediate .clonebox file must exist");
+        assert_eq!(Path::new(&res.package_path), requested_exe.as_path());
+        assert_eq!(
+            res.sfx_path.as_deref(),
+            Some(requested_exe.to_string_lossy().as_ref())
+        );
+        assert!(res.output_file_bytes > 0);
+        assert_eq!(res.sfx_file_bytes, Some(res.output_file_bytes));
+
+        let insp = inspect_package_sync(&res.package_path, Some("DirectPass#1")).expect("inspect exe");
+        let manifest = insp.manifest.expect("manifest present");
+        assert_eq!(manifest.package_name, "DirectExeBundle");
+        assert!(manifest.apps[0].original_install_location.is_some());
+        assert!(!manifest.apps[0].memory_paths.is_empty());
+
+        let verify_res = verify_package_integrity_sync(&res.package_path, Some("DirectPass#1"), None, None)
+            .expect("verify direct exe");
+        assert!(verify_res.valid);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn restore_with_memory_overrides_and_junctions_and_env_synthesis() {
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                let _ = crate::discovery::registry::remove_env_var("user", self.0);
+                crate::discovery::registry::broadcast_env_change();
+            }
+        }
+        const TEST_ENV_VAR: &str = "CLONEBOX_TEST_SYNTH_CACHE_V101";
+        let _env_guard = EnvGuard(TEST_ENV_VAR);
+
+        let tmp = TempDirGuard::new("reloc_junction_env");
+        let orig_install = tmp.0.join("orig_install");
+        let orig_mem = tmp.0.join("orig_mem");
+        let orig_cache = tmp.0.join("orig_cache");
+        fs::create_dir_all(&orig_install).unwrap();
+        fs::create_dir_all(&orig_mem).unwrap();
+        fs::create_dir_all(&orig_cache).unwrap();
+        fs::write(orig_install.join("bin.exe"), b"APP_BINARY").unwrap();
+        fs::write(orig_mem.join("prefs.json"), b"{\"theme\":\"dark\"}").unwrap();
+        fs::write(orig_cache.join("pkg.blob"), b"CACHED_BLOB").unwrap();
+
+        let fp = AppFootprint {
+            app_id: "reloc_app".to_string(),
+            app_name: "Reloc App".to_string(),
+            version: Some("1.0".to_string()),
+            icon_base64: None,
+            install_location: Some(orig_install.to_string_lossy().to_string()),
+            runtime_size_bytes: 10,
+            memory_items: vec![MemorySubItem {
+                subkey: "settings".to_string(),
+                label: "Settings".to_string(),
+                path: orig_mem.to_string_lossy().to_string(),
+                size_bytes: 16,
+                selected_by_default: true,
+            }],
+            cache_paths: vec![HeavyDirInfo {
+                id: "synth_cache".to_string(),
+                label: "Synth Cache".to_string(),
+                path: orig_cache.to_string_lossy().to_string(),
+                size_bytes: 11,
+                safety: crate::models::RelocationSafety::Relocatable,
+                env_var_name: Some(TEST_ENV_VAR.to_string()),
+                description: None,
+            }],
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 37,
+            relocation_items: Vec::new(),
+        };
+
+        let pkg_path = tmp.0.join("reloc.clonebox");
+        let pack_cfg = PackConfig {
+            package_name: "RelocBundle".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["reloc_app".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: true,
+            include_linked_components: false,
+            compression_level: 6,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+        };
+        pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack reloc bundle");
+
+        // Remove original paths to simulate fresh machine / cleared C: location
+        fs::remove_dir_all(&orig_install).unwrap();
+        fs::remove_dir_all(&orig_mem).unwrap();
+        fs::remove_dir_all(&orig_cache).unwrap();
+
+        let dst_install = tmp.0.join("D_drive/Apps/RelocApp");
+        let dst_mem = tmp.0.join("D_drive/Memory/RelocApp");
+        let dst_cache = tmp.0.join("D_drive/Cache/RelocApp");
+
+        let mut install_ov = HashMap::new();
+        install_ov.insert("reloc_app".to_string(), dst_install.to_string_lossy().to_string());
+        let mut mem_ov = HashMap::new();
+        mem_ov.insert("reloc_app.settings".to_string(), dst_mem.to_string_lossy().to_string());
+        let mut heavy_ov = HashMap::new();
+        heavy_ov.insert("synth_cache".to_string(), dst_cache.to_string_lossy().to_string());
+
+        let restore_cfg = RestoreConfig {
+            package_path: pkg_path.to_string_lossy().to_string(),
+            password: None,
+            mode: RestoreMode::Full,
+            selected_app_ids: vec!["reloc_app".to_string()],
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: true,
+            heavy_dir_overrides: heavy_ov,
+            install_root_overrides: install_ov,
+            memory_dir_overrides: mem_ov,
+            link_relocated_paths: true,
+            conflict_policy: ConflictPolicy::OverwriteWithBackup,
+            update_env: true,
+            rebuild_shortcuts: false,
+            run_health_checks: false,
+        };
+
+        let res = restore_bundle_sync(&restore_cfg, None, None).expect("reloc restore ok");
+        assert!(res.success, "restore failed: {:?}", res.error);
+        assert!(res.created_junctions_count >= 3, "expected >=3 junctions, got {}, warnings: {:?}", res.created_junctions_count, res.junction_warnings);
+        assert!(res.updated_env_count >= 1);
+
+        // Files live at D_drive targets AND are transparently readable at original paths via junctions
+        assert_eq!(fs::read(dst_install.join("bin.exe")).unwrap(), b"APP_BINARY");
+        assert_eq!(fs::read(orig_install.join("bin.exe")).unwrap(), b"APP_BINARY");
+        assert_eq!(fs::read(dst_mem.join("prefs.json")).unwrap(), b"{\"theme\":\"dark\"}");
+        assert_eq!(fs::read(orig_mem.join("prefs.json")).unwrap(), b"{\"theme\":\"dark\"}");
+        assert_eq!(fs::read(dst_cache.join("pkg.blob")).unwrap(), b"CACHED_BLOB");
+        assert_eq!(fs::read(orig_cache.join("pkg.blob")).unwrap(), b"CACHED_BLOB");
+
+        // Verify synthesized user ENV variable points to relocated cache path
+        let envs = crate::discovery::registry::read_env_vars();
+        let synth = envs
+            .iter()
+            .find(|e| e.scope.eq_ignore_ascii_case("user") && e.name == TEST_ENV_VAR)
+            .expect("synthesized ENV var must be written");
+        assert_eq!(synth.value, dst_cache.to_string_lossy());
     }
 }

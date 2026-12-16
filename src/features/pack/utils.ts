@@ -35,27 +35,21 @@ export function clearPackHandoff(): void {
   }
 }
 
-export function formatBytes(bytes: number | undefined | null): string {
-  if (bytes === undefined || bytes === null || !Number.isFinite(bytes) || bytes <= 0) {
-    return '0 B';
-  }
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  let val = bytes;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
-}
+import { resolveFormatLang } from '@/shared/utils/format';
 
-export function formatDurationMs(ms: number | undefined | null): string {
-  if (!ms || !Number.isFinite(ms) || ms <= 0) return '0s';
+export { formatBytes } from '@/shared/utils/format';
+
+export function formatDurationMs(
+  ms: number | undefined | null,
+  lang?: SupportedLanguage | boolean
+): string {
+  const isAr = resolveFormatLang(lang) === 'ar';
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return isAr ? '0 ث' : '0s';
   const totalSec = Math.max(1, Math.round(ms / 1000));
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
-  if (mins === 0) return `${secs}s`;
-  return `${mins}m ${secs}s`;
+  if (mins === 0) return isAr ? `${secs} ث` : `${secs}s`;
+  return isAr ? `${mins} د ${secs} ث` : `${mins}m ${secs}s`;
 }
 
 export function formatEta(seconds: number | undefined | null): string {
@@ -68,18 +62,26 @@ export function formatEta(seconds: number | undefined | null): string {
   return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
-export function formatDurationSeconds(seconds: number | undefined | null): string {
+export function formatDurationSeconds(
+  seconds: number | undefined | null,
+  lang?: SupportedLanguage | boolean
+): string {
+  const isAr = resolveFormatLang(lang) === 'ar';
   if (seconds === undefined || seconds === null || !Number.isFinite(seconds) || seconds < 0) {
     return '--';
   }
   const rounded = Math.round(seconds);
-  if (rounded <= 0) return '<1s';
-  if (rounded < 60) return `${rounded}s`;
+  if (rounded <= 0) return isAr ? '<1 ث' : '<1s';
+  if (rounded < 60) return isAr ? `${rounded} ث` : `${rounded}s`;
   const mins = Math.floor(rounded / 60);
   const secs = rounded % 60;
-  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  if (mins < 60) {
+    if (isAr) return secs > 0 ? `${mins} د ${secs} ث` : `${mins} د`;
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
+  if (isAr) return remMins > 0 ? `${hours} س ${remMins} د` : `${hours} س`;
   return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
 }
 
@@ -358,11 +360,12 @@ export function getPackCopy(lang: SupportedLanguage) {
       exclusionPlaceholder: isAr ? 'مثال: **/*.bak أو **/dist/**' : 'e.g. **/*.bak or **/dist/**',
       inspectingFootprint: isAr ? 'جاري تحليل البصمة والطبقات...' : 'Inspecting layers & footprint...',
       estTotal: isAr ? 'الحجم التقديري غير المضغوط' : 'Estimated Uncompressed Size',
+      estCompressed: isAr ? 'الحجم المضغوط المتوقع' : 'Est. Compressed Output',
     },
     step3: {
       packageInfoTitle: isAr ? 'هوية الحزمة ومكان الحفظ' : 'Package Identity & Destination',
       packageName: isAr ? 'اسم الحزمة' : 'Package Name',
-      outputPath: isAr ? 'مسار حفظ ملف .clonebox' : 'Output .clonebox Path',
+      outputPath: isAr ? 'مسار حفظ الحزمة' : 'Output File Path',
       browseSave: isAr ? 'اختيار المسار' : 'Choose Path',
       compressionTitle: isAr ? 'ضغط Zstd ومستوى الأداء' : 'Zstd Compression Level',
       securityTitle: isAr ? 'التشفير والحماية (AES-256-GCM + Argon2id)' : 'Encryption (AES-256-GCM + Argon2id)',
@@ -374,10 +377,22 @@ export function getPackCopy(lang: SupportedLanguage) {
       confirmPassword: isAr ? 'تأكيد كلمة المرور' : 'Confirm Password',
       passwordMismatch: isAr ? 'كلمتا المرور غير متطابقتين' : 'Passwords do not match',
       passwordRequired: isAr ? 'أدخل كلمة المرور لإتمام التشفير' : 'Enter a password to enable encryption',
-      sfxTitle: isAr ? 'تصدير مثبّت ذاتي التشغيل (.exe)' : 'Export Self-Extracting Installer (.exe)',
+      sfxTitle: isAr ? 'صيغة التصدير والمخرجات' : 'Export Output Format',
       sfxDesc: isAr
-        ? 'إنشاء ملف .exe مستقل بجانب الحزمة للاستعادة بنقرة واحدة على أي جهاز.'
-        : 'Generate a standalone .exe alongside the package for 1-click restore on any PC.',
+        ? 'اختر هل تريد حزمة .clonebox أو مثبّت .exe مستقل فقط (يوفر ~50% من المساحة) أو كليهما.'
+        : 'Choose whether to export .clonebox only, a standalone .exe only (saves ~50% disk space), or both.',
+      modeCloneboxTitle: isAr ? 'حزمة .clonebox فقط' : '.clonebox Bundle Only',
+      modeCloneboxDesc: isAr
+        ? 'الأرشيف القياسي مضغوط بأصغر حجم (يُفتح عبر CloneBox).'
+        : 'Compact archive file opened inside CloneBox.',
+      modeExeOnlyTitle: isAr ? 'مثبّت .exe مستقل فقط' : 'Standalone .exe Only',
+      modeExeOnlyDesc: isAr
+        ? 'ملف تثبيت ذاتي يعمل مباشرة على أي جهاز بدون CloneBox — يوفر ~50% من المساحة دون ملف مكرر.'
+        : 'Single self-installing GUI executable working on any PC — saves ~50% space without duplicate file.',
+      modeBothTitle: isAr ? 'كلاهما (.clonebox + .exe)' : 'Both (.clonebox + .exe)',
+      modeBothDesc: isAr
+        ? 'إنشاء أرشيف .clonebox وبجانبه مثبّت .exe ذاتي التشغيل.'
+        : 'Generate both .clonebox archive and standalone .exe installer.',
       processGuardTitle: isAr ? 'حارس العمليات النشطة (Running Process Guard)' : 'Running Process Guard',
       processGuardDesc: isAr
         ? 'تحقق من وجود برامج مفتوحة تقفل الملفات قبل التغليف لتفادي فشل القراءة.'
@@ -408,7 +423,9 @@ export function getPackCopy(lang: SupportedLanguage) {
       retryBtn: isAr ? 'إعادة المحاولة' : 'Retry',
       backToSettings: isAr ? 'العودة للإعدادات' : 'Back to Settings',
       uncompressed: isAr ? 'الحجم الأصلي' : 'Uncompressed',
-      compressed: isAr ? 'الحجم المضغوط' : 'Compressed',
+      compressed: isAr ? 'الحجم المضغوط الناتج' : 'Compressed Output',
+      producedFileSize: isAr ? 'حجم الملف الناتج' : 'Output File Size',
+      compressedLive: isAr ? 'المخرج المضغوط حتى الآن' : 'Compressed So Far',
       blocks: isAr ? 'عدد الكتل' : 'Blocks',
       duration: isAr ? 'المدة المستغرقة' : 'Duration',
       encryptedBadge: isAr ? 'مشفّرة AES-256-GCM' : 'AES-256-GCM Encrypted',

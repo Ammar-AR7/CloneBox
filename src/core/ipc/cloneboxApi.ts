@@ -24,6 +24,7 @@ import type {
   PurgeResult,
   RestoreConfig,
   RestoreResult,
+  SfxBootstrapInfo,
   UacStatus,
   VaultPackageSummary,
   VerifyPackageResult,
@@ -189,6 +190,9 @@ export const cloneboxApi = {
 
   getPendingOpenPackage: (): Promise<string | null> =>
     safeInvoke<string | null>('get_pending_open_package'),
+
+  getSfxBootstrapInfo: (): Promise<SfxBootstrapInfo | null> =>
+    safeInvoke<SfxBootstrapInfo | null>('get_sfx_bootstrap_info'),
 
   // Tauri Event Listeners
   onJobProgress: (handler: (event: JobProgressEvent) => void): Promise<() => void> =>

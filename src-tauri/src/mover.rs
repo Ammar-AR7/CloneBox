@@ -144,6 +144,7 @@ fn emit_move_progress(
             current_item,
             percent: percent.clamp(0.0, 100.0),
             processed_bytes,
+            compressed_bytes: None,
             total_bytes,
             speed_mbps,
             compression_ratio: None,
@@ -237,7 +238,7 @@ fn get_free_bytes_for_target(_target_path: &Path) -> Option<u64> {
 
 /// Removes a file, directory, or junction safely without following reparse points and
 /// clears Windows read-only attributes if needed (e.g. `.git` pack files).
-fn remove_path_robust(path: &Path) -> Result<(), String> {
+pub(crate) fn remove_path_robust(path: &Path) -> Result<(), String> {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(());
     };
@@ -367,7 +368,7 @@ fn copy_file_verified_sha256(src: &Path, dst: &Path) -> Result<u64, String> {
     Ok(bytes_copied)
 }
 
-fn create_ntfs_junction(source_link: &Path, target_dir: &Path) -> Result<(), String> {
+pub(crate) fn create_ntfs_junction(source_link: &Path, target_dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;

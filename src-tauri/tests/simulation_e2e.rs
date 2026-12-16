@@ -192,6 +192,7 @@ fn build_default_pack_config(
         compression_level,
         password: password.map(|s| s.to_string()),
         export_sfx_exe: false,
+        output_mode: None,
         exclusion_globs: vec!["*.tmp".to_string(), "Crashpad/**".to_string()],
         include_runtime_snapshot: false,
     }
@@ -273,7 +274,13 @@ fn sim_1_layered_pack_inspect_verify_and_tamper_detection() {
         let pack_res = pack_bundle_sync(&cfg, &[footprint.clone()], None, None)
             .expect("pack_bundle_sync succeeds");
         assert!(!pack_res.encrypted);
-        assert!(pack_res.block_count >= 5); // runtime + settings + plugins + cache + manifest
+        assert!(
+            pack_res.block_count >= 5,
+            "expected >=5 blocks for {}, got {} (uncompressed={})",
+            label,
+            pack_res.block_count,
+            pack_res.total_uncompressed_bytes
+        ); // runtime + settings + plugins + cache + manifest
         assert!(pkg_path.is_file());
 
         // Instant inspect without extracting payload
@@ -344,6 +351,8 @@ fn sim_1_layered_pack_inspect_verify_and_tamper_detection() {
             include_cache: true,
             heavy_dir_overrides: heavy_ov,
             install_root_overrides: install_ov,
+            memory_dir_overrides: HashMap::new(),
+            link_relocated_paths: true,
             conflict_policy: ConflictPolicy::OverwriteWithBackup,
             update_env: false,
             rebuild_shortcuts: false,
@@ -498,6 +507,8 @@ fn sim_2_cross_path_selective_restore_and_config_remapping() {
         include_cache: false,
         heavy_dir_overrides: heavy_ov,
         install_root_overrides: install_ov,
+        memory_dir_overrides: HashMap::new(),
+        link_relocated_paths: true,
         conflict_policy: ConflictPolicy::OverwriteWithBackup,
         update_env: false,
         rebuild_shortcuts: false,
@@ -595,6 +606,8 @@ fn sim_3_smart_cache_merge_restores_missing_and_preserves_newer() {
         include_cache: true,
         heavy_dir_overrides: heavy_ov.clone(),
         install_root_overrides: HashMap::new(),
+        memory_dir_overrides: HashMap::new(),
+        link_relocated_paths: true,
         conflict_policy: ConflictPolicy::OverwriteWithBackup,
         update_env: false,
         rebuild_shortcuts: false,
@@ -707,6 +720,8 @@ fn sim_4_encrypted_archive_password_enforcement_and_roundtrip() {
         include_cache: false,
         heavy_dir_overrides: HashMap::new(),
         install_root_overrides: install_ov,
+        memory_dir_overrides: HashMap::new(),
+        link_relocated_paths: true,
         conflict_policy: ConflictPolicy::OverwriteWithBackup,
         update_env: false,
         rebuild_shortcuts: false,
@@ -796,6 +811,8 @@ fn sim_5_transactional_rollback_restores_preexisting_files_on_failure() {
         include_cache: false,
         heavy_dir_overrides: HashMap::new(),
         install_root_overrides: install_ov,
+        memory_dir_overrides: HashMap::new(),
+        link_relocated_paths: true,
         conflict_policy: ConflictPolicy::OverwriteWithBackup,
         update_env: false,
         rebuild_shortcuts: false,

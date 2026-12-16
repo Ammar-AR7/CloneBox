@@ -179,6 +179,14 @@ pub struct AppFootprint {
     pub relocation_items: Vec<HeavyDirInfo>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PackOutputMode {
+    CloneboxOnly,
+    ExeOnly,
+    Both,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackConfig {
@@ -195,8 +203,22 @@ pub struct PackConfig {
     pub compression_level: i32,
     pub password: Option<String>,
     pub export_sfx_exe: bool,
+    #[serde(default)]
+    pub output_mode: Option<PackOutputMode>,
     pub exclusion_globs: Vec<String>,
     pub include_runtime_snapshot: bool,
+}
+
+impl PackConfig {
+    pub fn effective_output_mode(&self) -> PackOutputMode {
+        if let Some(mode) = self.output_mode {
+            mode
+        } else if self.export_sfx_exe {
+            PackOutputMode::Both
+        } else {
+            PackOutputMode::CloneboxOnly
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +228,10 @@ pub struct PackResult {
     pub sfx_path: Option<String>,
     pub total_uncompressed_bytes: u64,
     pub total_compressed_bytes: u64,
+    #[serde(default)]
+    pub output_file_bytes: u64,
+    #[serde(default)]
+    pub sfx_file_bytes: Option<u64>,
     pub compression_ratio: f64,
     pub block_count: usize,
     pub duration_ms: u64,
@@ -259,6 +285,10 @@ pub struct PackageAppSummary {
     pub icon_base64: Option<String>,
     pub recipe_id: Option<String>,
     pub linked_app_ids: Vec<String>,
+    #[serde(default)]
+    pub original_install_location: Option<String>,
+    #[serde(default)]
+    pub memory_paths: Vec<MemorySubItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -359,6 +389,10 @@ pub struct PreflightReport {
     pub existing_apps: Vec<ExistingAppStatus>,
 }
 
+fn default_link_relocated_paths() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreConfig {
@@ -371,6 +405,10 @@ pub struct RestoreConfig {
     pub include_cache: bool,
     pub heavy_dir_overrides: HashMap<String, String>,
     pub install_root_overrides: HashMap<String, String>,
+    #[serde(default)]
+    pub memory_dir_overrides: HashMap<String, String>,
+    #[serde(default = "default_link_relocated_paths")]
+    pub link_relocated_paths: bool,
     pub conflict_policy: ConflictPolicy,
     pub update_env: bool,
     pub rebuild_shortcuts: bool,
@@ -402,6 +440,10 @@ pub struct RestoreResult {
     pub restored_files_count: u64,
     pub restored_registry_count: u64,
     pub updated_env_count: u64,
+    #[serde(default)]
+    pub created_junctions_count: u64,
+    #[serde(default)]
+    pub junction_warnings: Vec<String>,
     pub rolled_back: bool,
     pub rollback_message: Option<String>,
     pub error: Option<String>,
@@ -567,6 +609,8 @@ pub struct JobProgressEvent {
     pub current_item: Option<String>,
     pub percent: f64,
     pub processed_bytes: u64,
+    #[serde(default)]
+    pub compressed_bytes: Option<u64>,
     pub total_bytes: u64,
     pub speed_mbps: f64,
     pub compression_ratio: Option<f64>,

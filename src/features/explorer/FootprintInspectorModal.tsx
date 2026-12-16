@@ -20,8 +20,8 @@ import { Badge, Button, Modal } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import type { AppFootprint } from '@/types/clonebox';
+import { BidiBytes } from '@/shared/utils/format';
 import {
-  formatBytes,
   getExplorerCopy,
   getSafetyMeta,
   normalizeIconSrc,
@@ -196,7 +196,7 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
                   {copy.inspector.runtimeSize}
                 </p>
                 <p className="text-xs font-extrabold tabular-nums text-[var(--color-title,#0E284D)]">
-                  {formatBytes(footprint.runtimeSizeBytes)}
+                  <BidiBytes bytes={footprint.runtimeSizeBytes} lang={language} />
                 </p>
               </div>
               <div className="px-3 py-1.5 rounded-xl border border-[#00A0FF]/30 bg-[#00A0FF]/10 text-center">
@@ -204,7 +204,7 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
                   {copy.inspector.totalSize}
                 </p>
                 <p className="text-xs font-extrabold tabular-nums text-[var(--color-primary,#00A0FF)]">
-                  {formatBytes(footprint.totalSizeBytes)}
+                  <BidiBytes bytes={footprint.totalSizeBytes} lang={language} />
                 </p>
               </div>
             </div>
@@ -255,7 +255,7 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
                       </p>
                     </div>
                     <Badge variant="neutral" className="self-start sm:self-center shrink-0 tabular-nums">
-                      {formatBytes(item.sizeBytes)}
+                      <BidiBytes bytes={item.sizeBytes} lang={language} />
                     </Badge>
                   </div>
                 ))}
@@ -299,7 +299,7 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
                         </p>
                       </div>
                       <Badge variant="neutral" className="self-start sm:self-center shrink-0 tabular-nums">
-                        {formatBytes(dir.sizeBytes)}
+                        <BidiBytes bytes={dir.sizeBytes} lang={language} />
                       </Badge>
                     </div>
                   );

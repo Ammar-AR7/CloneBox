@@ -4,6 +4,7 @@ import { Badge, Button, Modal } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type { VerifyPackageResult } from '@/types/clonebox';
 import { getTranslations } from '@/core/i18n/translations';
+import { BidiValue } from '@/shared/utils/format';
 import { formatDuration, vaultTexts } from '../vaultI18n';
 
 interface VerifyReportModalProps {
@@ -91,7 +92,7 @@ export const VerifyReportModal: React.FC<VerifyReportModalProps> = ({
                 {txt.duration}
               </span>
               <p className="text-base font-black mt-1 tabular-nums">
-                {formatDuration(report.durationMs, language)}
+                <BidiValue>{formatDuration(report.durationMs, language)}</BidiValue>
               </p>
             </div>
           </div>

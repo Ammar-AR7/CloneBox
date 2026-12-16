@@ -1,13 +1,7 @@
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type { EnvVarEntry, HeavyDirInfo } from '@/types/clonebox';
 
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const val = bytes / Math.pow(1024, exp);
-  return `${val >= 100 || exp === 0 ? Math.round(val) : val.toFixed(val >= 10 ? 1 : 2)} ${units[exp]}`;
-}
+export { formatBytes } from '@/shared/utils/format';
 
 export function formatDuration(ms: number, lang: SupportedLanguage): string {
   if (!Number.isFinite(ms) || ms <= 0) return lang === 'ar' ? '0 ث' : '0s';
@@ -206,6 +200,17 @@ export const restoreTexts = {
       resetPath: 'إعادة للأصلي',
       installRootsTitle: 'تخصيص جذور التثبيت للبرامج (اختياري)',
       installRootPlaceholder: 'اتركه فارغاً للاستعادة في المسار الأصلي...',
+      quickRelocateTitle: 'نقل شامل سريع (تحرير قرص C بنقرة واحدة)',
+      quickRelocateDesc: 'اختر قرصاً أو مجلداً رئيسياً ليتم توجيه البرامج والذاكرة والكاش إليه تلقائياً مع الحفاظ على ربطها بالنظام.',
+      quickRelocatePlaceholder: 'مثال: D:\\CloneBoxApps',
+      quickRelocateApply: 'تطبيق على الكل',
+      quickRelocateReset: 'إعادة للأصلي',
+      memoryDirsTitle: 'تخصيص مسارات الذاكرة والإعدادات (AppData / Settings)',
+      memoryDirPlaceholder: 'اتركه فارغاً للاستعادة في المسار الأصلي...',
+      noMemoryDirs: 'لا توجد مسارات ذاكرة مخصصة في هذه الحزمة.',
+      linkRelocated: 'ربط المسارات المنقولة تلقائياً (NTFS Junctions)',
+      linkRelocatedDesc: 'إنشاء روابط نظام شفافة من المسارات الأصلية إلى المسارات الجديدة حتى تتعرف البرامج عليها فوراً.',
+      envSynthesized: 'جديد (تلقائي)',
       envPreviewTitle: 'معاينة حية لمتغيرات البيئة (ENV Preview)',
       envScope: 'النطاق',
       envName: 'المتغير',
@@ -290,7 +295,9 @@ export const restoreTexts = {
       filesRestored: 'ملفات مستعادة',
       registryRestored: 'مفاتيح ريجستري',
       envUpdated: 'متغيرات بيئة',
+      junctionsCreated: 'روابط ربط (Junctions)',
       duration: 'المدة الزمنية',
+      closeInstaller: 'إغلاق المثبّت',
       healthTitle: 'فحص الجاهزية بعد الاستعادة (Post-Restore Health Check)',
       healthSubtitle: 'تحقق من أن الأدوات والأوامر تعمل بشكل سليم بعد الاستعادة أو إعادة التوجيه.',
       runChecksBtn: 'تشغيل فحص الجاهزية',
@@ -406,6 +413,17 @@ export const restoreTexts = {
       resetPath: 'Reset',
       installRootsTitle: 'App Install Root Overrides (Optional)',
       installRootPlaceholder: 'Leave empty to restore to original install location...',
+      quickRelocateTitle: 'Quick Base Drive / Folder Relocator (Move Off C:)',
+      quickRelocateDesc: 'Pick a roomy drive or base folder to redirect Apps, Memory, and Caches together while keeping everything linked.',
+      quickRelocatePlaceholder: 'e.g. D:\\CloneBoxApps',
+      quickRelocateApply: 'Apply to All',
+      quickRelocateReset: 'Reset All',
+      memoryDirsTitle: 'Memory & Settings Path Overrides (AppData / Profiles)',
+      memoryDirPlaceholder: 'Leave empty to restore to default user profile path...',
+      noMemoryDirs: 'No memory subdirectories detected in this package.',
+      linkRelocated: 'Auto-Link Relocated Paths (NTFS Junctions)',
+      linkRelocatedDesc: 'Creates transparent NTFS junctions from original Windows paths to relocated drives so apps detect moved files.',
+      envSynthesized: 'Synthesized',
       envPreviewTitle: 'Live ENV Preview',
       envScope: 'Scope',
       envName: 'Variable',
@@ -490,7 +508,9 @@ export const restoreTexts = {
       filesRestored: 'Files Restored',
       registryRestored: 'Registry Keys',
       envUpdated: 'ENV Updated',
+      junctionsCreated: 'NTFS Links',
       duration: 'Duration',
+      closeInstaller: 'Close Installer',
       healthTitle: 'Post-Restore Health Check',
       healthSubtitle: 'Verify that restored tools and remapped paths respond cleanly.',
       runChecksBtn: 'Run Stack Health Checks',

@@ -21,7 +21,8 @@ import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import type { ActivityAction, ActivityLogEntry } from '@/types/clonebox';
-import { formatBytes, formatDateTime, formatDuration } from '../utils/format';
+import { BidiBytes, BidiValue } from '@/shared/utils/format';
+import { formatDateTime, formatDuration } from '../utils/format';
 
 const ACTION_OPTIONS: Array<{ value: 'all' | ActivityAction; ar: string; en: string }> = [
   { value: 'all', ar: 'جميع العمليات', en: 'All Actions' },
@@ -311,9 +312,9 @@ export const ActivityLogsTab: React.FC = () => {
                   <div className="flex items-center gap-3 text-[11px] font-semibold tabular-nums text-[var(--color-muted,#475E7A)]">
                     <span className="inline-flex items-center gap-1">
                       <HardDrive className="w-3 h-3" />
-                      {formatBytes(entry.bytesProcessed, isRtl)}
+                      <BidiBytes bytes={entry.bytesProcessed} lang={language} />
                     </span>
-                    <span>{formatDuration(entry.durationMs, isRtl)}</span>
+                    <BidiValue>{formatDuration(entry.durationMs, isRtl)}</BidiValue>
                   </div>
                   <Button
                     variant="outline"
@@ -365,7 +366,7 @@ export const ActivityLogsTab: React.FC = () => {
                   {isRtl ? 'الحجم المعالج' : 'Bytes Processed'}
                 </span>
                 <span className="font-bold tabular-nums mt-1 block">
-                  {formatBytes(selectedEntry.bytesProcessed, isRtl)}
+                  <BidiBytes bytes={selectedEntry.bytesProcessed} lang={language} />
                 </span>
               </div>
               <div className="rounded-xl border border-[var(--surface-border,#DDE7F3)] p-2.5">
@@ -373,7 +374,7 @@ export const ActivityLogsTab: React.FC = () => {
                   {isRtl ? 'المدة' : 'Duration'}
                 </span>
                 <span className="font-bold tabular-nums mt-1 block">
-                  {formatDuration(selectedEntry.durationMs, isRtl)}
+                  <BidiValue>{formatDuration(selectedEntry.durationMs, isRtl)}</BidiValue>
                 </span>
               </div>
               <div className="rounded-xl border border-[var(--surface-border,#DDE7F3)] p-2.5">

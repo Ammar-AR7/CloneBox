@@ -9,13 +9,13 @@ use crate::archive::tokens::{
 use crate::discovery::recipes::{collect_runtime_snapshot, resolve_dependency_order};
 use crate::discovery::registry::{export_registry_subtree, read_env_vars, RegistryKeyDump};
 use crate::models::{
-    emit_job_progress, AppFootprint, EnvVarEntry, HeavyDirInfo, JobProgressEvent, PackConfig,
-    PackResult, PackageAppSummary, PackageManifest, ShortcutEntry,
+    emit_job_progress, AppFootprint, EnvVarEntry, HeavyDirInfo, JobProgressEvent, MemorySubItem,
+    PackConfig, PackOutputMode, PackResult, PackageAppSummary, PackageManifest, ShortcutEntry,
 };
 use glob::Pattern;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -229,6 +229,7 @@ impl<'a> CollectionProgressCtx<'a> {
                 current_item: Some(current_item.to_string()),
                 percent: pct,
                 processed_bytes: done_bytes,
+                compressed_bytes: None,
                 total_bytes: self.estimated_total_bytes.max(done_bytes),
                 speed_mbps,
                 compression_ratio: None,
@@ -518,6 +519,7 @@ pub fn pack_bundle_with_job(
                 current_item: None,
                 percent: 5.0,
                 processed_bytes: 0,
+                compressed_bytes: None,
                 total_bytes: estimated_collect_bytes,
                 speed_mbps: 0.0,
                 compression_ratio: None,
@@ -539,12 +541,28 @@ pub fn pack_bundle_with_job(
     let mut dep_graph: HashMap<String, Vec<String>> = HashMap::new();
     let mut app_ids: Vec<String> = Vec::new();
 
+    let standard_ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
+
     for fp in footprints {
         if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
             return Err("Pack operation cancelled by user".to_string());
         }
         app_ids.push(fp.app_id.clone());
         dep_graph.insert(fp.app_id.clone(), fp.linked_app_ids.clone());
+        let selected_subkeys_for_summary = config.selected_memory_subkeys.get(&fp.app_id);
+        let memory_paths: Vec<MemorySubItem> = fp
+            .memory_items
+            .iter()
+            .filter(|mem| match selected_subkeys_for_summary {
+                Some(list) => list.iter().any(|s| s == &mem.subkey),
+                None => mem.selected_by_default,
+            })
+            .map(|mem| {
+                let mut cloned = mem.clone();
+                cloned.path = tokenize_string(&cloned.path, &standard_ctx);
+                cloned
+            })
+            .collect();
         app_summaries.push(PackageAppSummary {
             id: fp.app_id.clone(),
             name: fp.app_name.clone(),
@@ -552,12 +570,17 @@ pub fn pack_bundle_with_job(
             icon_base64: fp.icon_base64.clone(),
             recipe_id: None,
             linked_app_ids: fp.linked_app_ids.clone(),
+            original_install_location: fp
+                .install_location
+                .as_ref()
+                .map(|p| tokenize_string(p, &standard_ctx)),
+            memory_paths,
         });
 
         for hd in fp.cache_paths.iter().chain(fp.relocation_items.iter()) {
             if seen_heavy_ids.insert(hd.id.clone()) {
                 let mut tokenized_hd = hd.clone();
-                tokenized_hd.path = tokenize_string(&hd.path, &ctx);
+                tokenized_hd.path = tokenize_string(&hd.path, &standard_ctx);
                 all_heavy_dirs.push(tokenized_hd);
             }
         }
@@ -930,6 +953,7 @@ pub fn pack_bundle_with_job(
                 current_item: None,
                 percent: 25.0,
                 processed_bytes: 0,
+                compressed_bytes: Some(0),
                 total_bytes: total_uncompressed_bytes,
                 speed_mbps: 0.0,
                 compression_ratio: None,
@@ -941,11 +965,12 @@ pub fn pack_bundle_with_job(
         );
     }
 
-    // Parallel compression + per-block AEAD encryption
+    // Parallel chunked compression + per-block AEAD encryption
     let compress_start = Instant::now();
     let next_idx = AtomicUsize::new(0);
     let processed_bytes_atomic = AtomicU64::new(0);
     let compressed_bytes_atomic = AtomicU64::new(0);
+    let last_emit_ms = AtomicU64::new(0);
     let results_slots: Vec<Mutex<Option<PreparedBlock>>> =
         (0..total_blocks).map(|_| Mutex::new(None)).collect();
     let first_error: Mutex<Option<String>> = Mutex::new(None);
@@ -958,6 +983,74 @@ pub fn pack_bundle_with_job(
     let compression_level = config.compression_level;
     let key_ref = derived_key.as_deref();
     let nonce_ref = salt_nonce.as_ref().map(|(_, n)| n);
+
+    let emit_compress_progress =
+        |block_key: &str, item_label: Option<&str>, force: bool| {
+            let Some(handle) = app else {
+                return;
+            };
+            let now_ms = compress_start.elapsed().as_millis() as u64;
+            if !force {
+                let last_ms = last_emit_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(last_ms) < 120 {
+                    return;
+                }
+                if last_emit_ms
+                    .compare_exchange(last_ms, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_err()
+                {
+                    return;
+                }
+            } else {
+                last_emit_ms.store(now_ms, Ordering::Relaxed);
+            }
+
+            let done_uncompressed = processed_bytes_atomic.load(Ordering::Relaxed);
+            let done_compressed = compressed_bytes_atomic.load(Ordering::Relaxed);
+            let pct = if total_uncompressed_bytes > 0 {
+                25.0 + (done_uncompressed as f64 / total_uncompressed_bytes as f64) * 67.0
+            } else {
+                60.0
+            };
+            let elapsed = compress_start.elapsed().as_secs_f64().max(0.001);
+            let speed_bps = done_uncompressed as f64 / elapsed;
+            let speed_mbps = speed_bps / (1024.0 * 1024.0);
+            let compression_ratio = if done_uncompressed > 0 {
+                Some(
+                    (1.0 - (done_compressed as f64 / done_uncompressed as f64)).clamp(0.0, 0.99),
+                )
+            } else {
+                None
+            };
+            let remaining_bytes = total_uncompressed_bytes.saturating_sub(done_uncompressed);
+            let eta_seconds = if remaining_bytes == 0 {
+                Some(0)
+            } else if speed_bps > 1.0 {
+                Some(((remaining_bytes as f64) / speed_bps).ceil().max(1.0) as u64)
+            } else {
+                None
+            };
+            emit_job_progress(
+                handle,
+                JobProgressEvent {
+                    job_id: job_id.to_string(),
+                    job_type: "pack".to_string(),
+                    stage: format!("Compressing {}", block_key),
+                    current_block: Some(block_key.to_string()),
+                    current_item: item_label.map(|s| s.to_string()),
+                    percent: pct.min(92.0),
+                    processed_bytes: done_uncompressed,
+                    compressed_bytes: Some(done_compressed),
+                    total_bytes: total_uncompressed_bytes,
+                    speed_mbps,
+                    compression_ratio,
+                    eta_seconds,
+                    done: false,
+                    cancelled: false,
+                    error: None,
+                },
+            );
+        };
 
     std::thread::scope(|s| {
         for _ in 0..worker_count {
@@ -980,7 +1073,21 @@ pub fn pack_bundle_with_job(
 
                 let raw = &raw_blocks[idx];
                 let sha_hex = format::sha256_hex(&raw.payload);
-                let compressed = match format::compress_payload(&raw.payload, compression_level) {
+                let mut reported_comp: usize = 0;
+                let compressed = match format::compress_payload_with_progress(
+                    &raw.payload,
+                    compression_level,
+                    &|| cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false),
+                    |chunk_raw_len, comp_so_far| {
+                        processed_bytes_atomic.fetch_add(chunk_raw_len as u64, Ordering::Relaxed);
+                        if comp_so_far >= reported_comp {
+                            let delta = comp_so_far - reported_comp;
+                            reported_comp = comp_so_far;
+                            compressed_bytes_atomic.fetch_add(delta as u64, Ordering::Relaxed);
+                        }
+                        emit_compress_progress(&raw.key, None, false);
+                    },
+                ) {
                     Ok(c) => c,
                     Err(e) => {
                         let mut err_guard = first_error.lock().unwrap();
@@ -1008,6 +1115,12 @@ pub fn pack_bundle_with_job(
 
                 let raw_len = raw.payload.len() as u64;
                 let comp_len = payload_on_disk.len() as u64;
+                let reported_u64 = reported_comp as u64;
+                if comp_len >= reported_u64 {
+                    compressed_bytes_atomic.fetch_add(comp_len - reported_u64, Ordering::Relaxed);
+                } else {
+                    compressed_bytes_atomic.fetch_sub(reported_u64 - comp_len, Ordering::Relaxed);
+                }
 
                 let prepared = PreparedBlock {
                     key: raw.key.clone(),
@@ -1021,58 +1134,7 @@ pub fn pack_bundle_with_job(
                 };
 
                 *results_slots[idx].lock().unwrap() = Some(prepared);
-
-                let done_uncompressed =
-                    processed_bytes_atomic.fetch_add(raw_len, Ordering::SeqCst) + raw_len;
-                let done_compressed =
-                    compressed_bytes_atomic.fetch_add(comp_len, Ordering::SeqCst) + comp_len;
-
-                if let Some(handle) = app {
-                    let pct = if total_uncompressed_bytes > 0 {
-                        25.0 + (done_uncompressed as f64 / total_uncompressed_bytes as f64) * 67.0
-                    } else {
-                        60.0
-                    };
-                    let elapsed = compress_start.elapsed().as_secs_f64().max(0.001);
-                    let speed_bps = done_uncompressed as f64 / elapsed;
-                    let speed_mbps = speed_bps / (1024.0 * 1024.0);
-                    let compression_ratio = if done_uncompressed > 0 {
-                        Some(
-                            (1.0 - (done_compressed as f64 / done_uncompressed as f64))
-                                .clamp(0.0, 0.99),
-                        )
-                    } else {
-                        None
-                    };
-                    let remaining_bytes =
-                        total_uncompressed_bytes.saturating_sub(done_uncompressed);
-                    let eta_seconds = if remaining_bytes == 0 {
-                        Some(0)
-                    } else if speed_bps > 1.0 {
-                        Some(((remaining_bytes as f64) / speed_bps).ceil().max(1.0) as u64)
-                    } else {
-                        None
-                    };
-                    emit_job_progress(
-                        handle,
-                        JobProgressEvent {
-                            job_id: job_id.to_string(),
-                            job_type: "pack".to_string(),
-                            stage: format!("Compressing {}", raw.key),
-                            current_block: Some(raw.key.clone()),
-                            current_item: None,
-                            percent: pct.min(92.0),
-                            processed_bytes: done_uncompressed,
-                            total_bytes: total_uncompressed_bytes,
-                            speed_mbps,
-                            compression_ratio,
-                            eta_seconds,
-                            done: false,
-                            cancelled: false,
-                            error: None,
-                        },
-                    );
-                }
+                emit_compress_progress(&raw.key, None, false);
             });
         }
     });
@@ -1094,6 +1156,7 @@ pub fn pack_bundle_with_job(
                     current_item: None,
                     percent: 0.0,
                     processed_bytes: 0,
+                    compressed_bytes: None,
                     total_bytes: total_uncompressed_bytes,
                     speed_mbps: 0.0,
                     compression_ratio: None,
@@ -1112,11 +1175,20 @@ pub fn pack_bundle_with_job(
         .map(|m| m.into_inner().unwrap().expect("block slot populated"))
         .collect();
 
+    let output_mode = config.effective_output_mode();
+    let requested_out = PathBuf::from(&config.output_path);
+    let requested_is_exe = requested_out
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+
+    let final_comp_bytes: u64 = prepared_blocks
+        .iter()
+        .map(|b| b.payload_on_disk.len() as u64)
+        .sum();
+
     if let Some(handle) = app {
-        let final_comp_bytes: u64 = prepared_blocks
-            .iter()
-            .map(|b| b.payload_on_disk.len() as u64)
-            .sum();
         let live_ratio = if total_uncompressed_bytes > 0 {
             Some(
                 (1.0 - (final_comp_bytes as f64 / total_uncompressed_bytes as f64))
@@ -1132,11 +1204,16 @@ pub fn pack_bundle_with_job(
             JobProgressEvent {
                 job_id: job_id.to_string(),
                 job_type: "pack".to_string(),
-                stage: "Writing package file".to_string(),
+                stage: match output_mode {
+                    PackOutputMode::ExeOnly => "Writing standalone .exe installer".to_string(),
+                    PackOutputMode::Both => "Writing .clonebox & .exe installer".to_string(),
+                    PackOutputMode::CloneboxOnly => "Writing package file".to_string(),
+                },
                 current_block: None,
                 current_item: Some(config.output_path.clone()),
                 percent: 94.0,
                 processed_bytes: total_uncompressed_bytes,
+                compressed_bytes: Some(final_comp_bytes),
                 total_bytes: total_uncompressed_bytes,
                 speed_mbps,
                 compression_ratio: live_ratio,
@@ -1148,82 +1225,215 @@ pub fn pack_bundle_with_job(
         );
     }
 
-    // Write atomically to temp file and rename on success
-    let out_path = PathBuf::from(&config.output_path);
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create output directory: {}", e))?;
-        }
-    }
-    let tmp_path = out_path.with_extension(format!("clonebox.tmp.{}", uuid::Uuid::new_v4()));
+    let total_compressed_bytes = final_comp_bytes;
 
-    let write_res = (|| -> Result<u64, String> {
-        if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
-            return Err("Pack operation cancelled by user".to_string());
-        }
-        let file = File::create(&tmp_path)
-            .map_err(|e| format!("Failed to create temporary archive '{}': {}", tmp_path.display(), e))?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        let index = format::write_archive(&mut writer, encrypted, salt_nonce, &prepared_blocks)?;
-        drop(writer);
-        let compressed_total: u64 = index.blocks.iter().map(|b| b.compressed_size).sum();
-        Ok(compressed_total)
-    })();
-
-    let total_compressed_bytes = match write_res {
-        Ok(c) => c,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            let cancelled = cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false);
-            if let Some(handle) = app {
-                emit_job_progress(
-                    handle,
-                    JobProgressEvent {
-                        job_id: job_id.to_string(),
-                        job_type: "pack".to_string(),
-                        stage: "Pack failed".to_string(),
-                        current_block: None,
-                        current_item: None,
-                        percent: 0.0,
-                        processed_bytes: 0,
-                        total_bytes: total_uncompressed_bytes,
-                        speed_mbps: 0.0,
-                        compression_ratio: None,
-                        eta_seconds: None,
-                        done: true,
-                        cancelled,
-                        error: Some(err.clone()),
-                    },
-                );
+    let (primary_package_path, sfx_path, output_file_bytes, sfx_file_bytes) = match output_mode {
+        PackOutputMode::ExeOnly => {
+            let exe_out = if requested_is_exe {
+                requested_out.clone()
+            } else {
+                requested_out.with_extension("exe")
+            };
+            if let Some(parent) = exe_out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create output directory: {}", e))?;
+                }
             }
-            return Err(err);
+            let stub = sfx::find_sfx_stub_exe()?;
+            let tmp_exe = exe_out.with_extension(format!("exe.tmp.{}", uuid::Uuid::new_v4()));
+
+            let write_exe_res = (|| -> Result<(), String> {
+                if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                    return Err("Pack operation cancelled by user".to_string());
+                }
+                let file = File::create(&tmp_exe).map_err(|e| {
+                    format!(
+                        "Failed to create temporary SFX output '{}': {}",
+                        tmp_exe.display(),
+                        e
+                    )
+                })?;
+                let mut writer = BufWriter::with_capacity(256 * 1024, file);
+                let stub_len = sfx::copy_stub_to_writer(&stub, &mut writer, cancel_flag)?;
+                format::write_archive_at_offset(
+                    &mut writer,
+                    stub_len,
+                    encrypted,
+                    salt_nonce,
+                    &prepared_blocks,
+                )?;
+                sfx::write_sfx_trailer(&mut writer, stub_len)?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("Failed to flush SFX executable: {}", e))?;
+                Ok(())
+            })();
+
+            if let Err(err) = write_exe_res {
+                let _ = fs::remove_file(&tmp_exe);
+                let cancelled = cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false);
+                if let Some(handle) = app {
+                    emit_job_progress(
+                        handle,
+                        JobProgressEvent {
+                            job_id: job_id.to_string(),
+                            job_type: "pack".to_string(),
+                            stage: "Pack failed".to_string(),
+                            current_block: None,
+                            current_item: None,
+                            percent: 0.0,
+                            processed_bytes: 0,
+                            compressed_bytes: None,
+                            total_bytes: total_uncompressed_bytes,
+                            speed_mbps: 0.0,
+                            compression_ratio: None,
+                            eta_seconds: None,
+                            done: true,
+                            cancelled,
+                            error: Some(err.clone()),
+                        },
+                    );
+                }
+                return Err(err);
+            }
+
+            if exe_out.exists() {
+                let _ = fs::remove_file(&exe_out);
+            }
+            fs::rename(&tmp_exe, &exe_out).map_err(|e| {
+                let _ = fs::remove_file(&tmp_exe);
+                format!(
+                    "Failed to finalize SFX executable '{}': {}",
+                    exe_out.display(),
+                    e
+                )
+            })?;
+
+            let exe_len = fs::metadata(&exe_out)
+                .map(|m| m.len())
+                .unwrap_or(total_compressed_bytes);
+            let exe_str = exe_out.to_string_lossy().to_string();
+            (exe_str.clone(), Some(exe_str), exe_len, Some(exe_len))
         }
-    };
+        PackOutputMode::CloneboxOnly | PackOutputMode::Both => {
+            let cbx_out = if requested_is_exe {
+                requested_out.with_extension("clonebox")
+            } else {
+                requested_out.clone()
+            };
+            if let Some(parent) = cbx_out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create output directory: {}", e))?;
+                }
+            }
+            let tmp_path =
+                cbx_out.with_extension(format!("clonebox.tmp.{}", uuid::Uuid::new_v4()));
 
-    if out_path.exists() {
-        let _ = fs::remove_file(&out_path);
-    }
-    fs::rename(&tmp_path, &out_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Failed to finalize package '{}': {}", config.output_path, e)
-    })?;
+            let write_res = (|| -> Result<(), String> {
+                if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                    return Err("Pack operation cancelled by user".to_string());
+                }
+                let file = File::create(&tmp_path).map_err(|e| {
+                    format!(
+                        "Failed to create temporary archive '{}': {}",
+                        tmp_path.display(),
+                        e
+                    )
+                })?;
+                let mut writer = BufWriter::with_capacity(256 * 1024, file);
+                format::write_archive(&mut writer, encrypted, salt_nonce, &prepared_blocks)?;
+                Ok(())
+            })();
 
-    let sfx_path = if config.export_sfx_exe {
-        let exe_out = out_path.with_extension("exe");
-        let stub = sfx::find_sfx_stub_exe()?;
-        let sfx_job = format!("{}-sfx", job_id);
-        let created = sfx::export_sfx_exe_with_stub(
-            &stub,
-            &out_path.to_string_lossy(),
-            &exe_out.to_string_lossy(),
-            app,
-            cancel_flag,
-            &sfx_job,
-        )?;
-        Some(created)
-    } else {
-        None
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                let cancelled = cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false);
+                if let Some(handle) = app {
+                    emit_job_progress(
+                        handle,
+                        JobProgressEvent {
+                            job_id: job_id.to_string(),
+                            job_type: "pack".to_string(),
+                            stage: "Pack failed".to_string(),
+                            current_block: None,
+                            current_item: None,
+                            percent: 0.0,
+                            processed_bytes: 0,
+                            compressed_bytes: None,
+                            total_bytes: total_uncompressed_bytes,
+                            speed_mbps: 0.0,
+                            compression_ratio: None,
+                            eta_seconds: None,
+                            done: true,
+                            cancelled,
+                            error: Some(err.clone()),
+                        },
+                    );
+                }
+                return Err(err);
+            }
+
+            if cbx_out.exists() {
+                let _ = fs::remove_file(&cbx_out);
+            }
+            fs::rename(&tmp_path, &cbx_out).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!(
+                    "Failed to finalize package '{}': {}",
+                    cbx_out.display(),
+                    e
+                )
+            })?;
+
+            let cbx_len = fs::metadata(&cbx_out)
+                .map(|m| m.len())
+                .unwrap_or(total_compressed_bytes);
+            let cbx_str = cbx_out.to_string_lossy().to_string();
+
+            if output_mode == PackOutputMode::Both {
+                if let Some(handle) = app {
+                    let elapsed = compress_start.elapsed().as_secs_f64().max(0.001);
+                    let speed_mbps = (total_uncompressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                    emit_job_progress(
+                        handle,
+                        JobProgressEvent {
+                            job_id: job_id.to_string(),
+                            job_type: "pack".to_string(),
+                            stage: "Building standalone .exe installer".to_string(),
+                            current_block: None,
+                            current_item: Some(cbx_out.with_extension("exe").to_string_lossy().to_string()),
+                            percent: 97.0,
+                            processed_bytes: total_uncompressed_bytes,
+                            compressed_bytes: Some(final_comp_bytes),
+                            total_bytes: total_uncompressed_bytes,
+                            speed_mbps,
+                            compression_ratio: None,
+                            eta_seconds: Some(1),
+                            done: false,
+                            cancelled: false,
+                            error: None,
+                        },
+                    );
+                }
+                let exe_out = cbx_out.with_extension("exe");
+                let stub = sfx::find_sfx_stub_exe()?;
+                let sfx_job = format!("{}-sfx", job_id);
+                let created = sfx::export_sfx_exe_with_stub(
+                    &stub,
+                    &cbx_str,
+                    &exe_out.to_string_lossy(),
+                    None,
+                    cancel_flag,
+                    &sfx_job,
+                )?;
+                let exe_len = fs::metadata(&created).map(|m| m.len()).ok();
+                (cbx_str, Some(created), cbx_len, exe_len)
+            } else {
+                (cbx_str, None, cbx_len, None)
+            }
+        }
     };
 
     let compression_ratio = if total_uncompressed_bytes > 0 {
@@ -1243,9 +1453,10 @@ pub fn pack_bundle_with_job(
                 job_type: "pack".to_string(),
                 stage: "Package ready".to_string(),
                 current_block: None,
-                current_item: Some(config.output_path.clone()),
+                current_item: Some(primary_package_path.clone()),
                 percent: 100.0,
                 processed_bytes: total_uncompressed_bytes,
+                compressed_bytes: Some(sfx_file_bytes.unwrap_or(output_file_bytes)),
                 total_bytes: total_uncompressed_bytes,
                 speed_mbps,
                 compression_ratio: Some(compression_ratio),
@@ -1260,10 +1471,12 @@ pub fn pack_bundle_with_job(
     let skipped_locked_files = skipped_locked.into_inner().unwrap_or_default();
 
     Ok(PackResult {
-        package_path: config.output_path.clone(),
+        package_path: primary_package_path,
         sfx_path,
         total_uncompressed_bytes,
         total_compressed_bytes,
+        output_file_bytes,
+        sfx_file_bytes,
         compression_ratio,
         block_count: total_blocks,
         duration_ms,

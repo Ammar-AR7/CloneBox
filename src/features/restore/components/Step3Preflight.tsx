@@ -18,7 +18,8 @@ import {
 import { Badge, Button, Card, PlainTechHint, ProgressBar, cn } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type { ConflictPolicy, PreflightReport } from '@/types/clonebox';
-import { formatBytes, restoreTexts } from '../restoreI18n';
+import { BidiBytes } from '@/shared/utils/format';
+import { restoreTexts } from '../restoreI18n';
 
 interface Step3PreflightProps {
   language: SupportedLanguage;
@@ -335,10 +336,16 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
                   />
                   <div className="flex items-center justify-between text-[11px] text-[var(--color-muted,#475E7A)] tabular-nums">
                     <span>
-                      {txt.required}: <strong className="text-[var(--color-title,#0E284D)]">{formatBytes(dc.requiredBytes)}</strong>
+                      {txt.required}:{' '}
+                      <strong className="text-[var(--color-title,#0E284D)]">
+                        <BidiBytes bytes={dc.requiredBytes} lang={language} />
+                      </strong>
                     </span>
                     <span>
-                      {txt.available}: <strong className="text-[var(--color-title,#0E284D)]">{formatBytes(dc.freeBytes)}</strong>
+                      {txt.available}:{' '}
+                      <strong className="text-[var(--color-title,#0E284D)]">
+                        <BidiBytes bytes={dc.freeBytes} lang={language} />
+                      </strong>
                     </span>
                   </div>
                 </div>

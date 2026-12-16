@@ -19,7 +19,8 @@ import { isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import type { DevStack, InstalledApp } from '@/types/clonebox';
-import { formatBytes, getPackCopy, normalizeIconSrc } from './utils';
+import { BidiBytes } from '@/shared/utils/format';
+import { getPackCopy, normalizeIconSrc } from './utils';
 
 export interface CatalogItem {
   id: string;
@@ -249,7 +250,7 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
                   <div className="flex items-center gap-2 shrink-0">
                     {info && info.sizeBytes > 0 && (
                       <Badge variant="neutral" className="tabular-nums">
-                        {formatBytes(info.sizeBytes)}
+                        <BidiBytes bytes={info.sizeBytes} lang={language} />
                       </Badge>
                     )}
                     <button
@@ -549,7 +550,7 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
                       </div>
                     </div>
                     <Badge variant="neutral" className="shrink-0 tabular-nums">
-                      {formatBytes(app.estimatedSizeBytes)}
+                      <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
                     </Badge>
                   </label>
                 );

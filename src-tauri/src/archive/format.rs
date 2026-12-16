@@ -192,32 +192,94 @@ pub fn decrypt_block(
     Ok(in_out)
 }
 
-pub fn compress_payload(data: &[u8], level: i32) -> Result<Vec<u8>, String> {
+struct TrackedVecWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    written: &'a std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> Write for TrackedVecWriter<'a> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        self.written
+            .store(self.buf.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn compress_payload_with_progress<F>(
+    data: &[u8],
+    level: i32,
+    cancel_check: &dyn Fn() -> bool,
+    mut on_chunk: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(usize, usize),
+{
+    const CHUNK_SIZE: usize = 512 * 1024;
     let lvl = level.clamp(1, 19);
+    let written = std::sync::atomic::AtomicUsize::new(1);
+
     if lvl <= 9 {
-        let out = vec![CODEC_FLATE2];
-        let mut encoder =
-            flate2::write::ZlibEncoder::new(out, flate2::Compression::new(lvl as u32));
-        encoder
-            .write_all(data)
-            .map_err(|e| format!("Flate2 compression write failed: {}", e))?;
-        encoder
-            .finish()
-            .map_err(|e| format!("Flate2 compression finish failed: {}", e))
+        let mut out = vec![CODEC_FLATE2];
+        {
+            let tracked = TrackedVecWriter {
+                buf: &mut out,
+                written: &written,
+            };
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(tracked, flate2::Compression::new(lvl as u32));
+            for chunk in data.chunks(CHUNK_SIZE) {
+                if cancel_check() {
+                    return Err("Job cancelled by user".to_string());
+                }
+                encoder
+                    .write_all(chunk)
+                    .map_err(|e| format!("Flate2 compression write failed: {}", e))?;
+                on_chunk(
+                    chunk.len(),
+                    written.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
+            encoder
+                .finish()
+                .map_err(|e| format!("Flate2 compression finish failed: {}", e))?;
+        }
+        Ok(out)
     } else {
         let quality = (lvl - 6).clamp(4, 11) as u32;
         let mut out = vec![CODEC_BROTLI];
         {
-            let mut writer = brotli::CompressorWriter::new(&mut out, 4096, quality, 22);
-            writer
-                .write_all(data)
-                .map_err(|e| format!("Brotli compression write failed: {}", e))?;
+            let tracked = TrackedVecWriter {
+                buf: &mut out,
+                written: &written,
+            };
+            let mut writer = brotli::CompressorWriter::new(tracked, 4096, quality, 22);
+            for chunk in data.chunks(CHUNK_SIZE) {
+                if cancel_check() {
+                    return Err("Job cancelled by user".to_string());
+                }
+                writer
+                    .write_all(chunk)
+                    .map_err(|e| format!("Brotli compression write failed: {}", e))?;
+                on_chunk(
+                    chunk.len(),
+                    written.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
             writer
                 .flush()
                 .map_err(|e| format!("Brotli compression flush failed: {}", e))?;
         }
         Ok(out)
     }
+}
+
+pub fn compress_payload(data: &[u8], level: i32) -> Result<Vec<u8>, String> {
+    compress_payload_with_progress(data, level, &|| false, |_, _| {})
 }
 
 pub fn decompress_payload(encoded: &[u8]) -> Result<Vec<u8>, String> {
@@ -447,6 +509,20 @@ pub fn write_archive<W: Write + Seek>(
     salt_nonce: Option<([u8; SALT_LEN], [u8; NONCE_LEN])>,
     blocks: &[PreparedBlock],
 ) -> Result<ArchiveIndex, String> {
+    write_archive_at_offset(writer, 0, encrypted, salt_nonce, blocks)
+}
+
+/// Write an archive beginning at `base_offset` inside `writer`.
+/// All stored block offsets and `index_offset` are recorded relative to `base_offset`
+/// so slice readers (e.g. SFX executables) can open the payload transparently.
+/// On success, seeks `writer` to the byte immediately following the archive index.
+pub fn write_archive_at_offset<W: Write + Seek>(
+    writer: &mut W,
+    base_offset: u64,
+    encrypted: bool,
+    salt_nonce: Option<([u8; SALT_LEN], [u8; NONCE_LEN])>,
+    blocks: &[PreparedBlock],
+) -> Result<ArchiveIndex, String> {
     let flags = if encrypted { FLAG_ENCRYPTED } else { 0 };
     let (salt, base_nonce) = match (encrypted, salt_nonce) {
         (true, Some((s, n))) => (Some(s), Some(n)),
@@ -466,7 +542,7 @@ pub fn write_archive<W: Write + Seek>(
     };
 
     writer
-        .seek(SeekFrom::Start(0))
+        .seek(SeekFrom::Start(base_offset))
         .map_err(|e| format!("Failed to seek archive start: {}", e))?;
     writer
         .write_all(&header.to_bytes())
@@ -516,16 +592,23 @@ pub fn write_archive<W: Write + Seek>(
 
     header.index_offset = cursor;
     header.index_length = idx_bytes.len() as u64;
+    let archive_end = base_offset
+        .checked_add(header.index_offset)
+        .and_then(|v| v.checked_add(header.index_length))
+        .ok_or_else(|| "Archive end offset overflow".to_string())?;
 
     writer
         .write_all(&idx_bytes)
         .map_err(|e| format!("Failed to write archive index: {}", e))?;
     writer
-        .seek(SeekFrom::Start(0))
+        .seek(SeekFrom::Start(base_offset))
         .map_err(|e| format!("Failed to seek header for finalization: {}", e))?;
     writer
         .write_all(&header.to_bytes())
         .map_err(|e| format!("Failed to write finalized archive header: {}", e))?;
+    writer
+        .seek(SeekFrom::Start(archive_end))
+        .map_err(|e| format!("Failed to seek archive end: {}", e))?;
     writer
         .flush()
         .map_err(|e| format!("Failed to flush archive writer: {}", e))?;
@@ -634,5 +717,67 @@ mod tests {
         let wrong_res =
             read_block_verified(&mut cursor, &hdr, 0, &read_idx.blocks[0], Some(&*wrong_key));
         assert!(wrong_res.is_err());
+    }
+
+    #[test]
+    fn chunked_compression_reports_progress_and_supports_cancellation() {
+        let payload = vec![b'A'; 1_200_000];
+        let mut chunks_seen = 0usize;
+        let mut total_chunk_bytes = 0usize;
+        let compressed = compress_payload_with_progress(
+            &payload,
+            6,
+            &|| false,
+            |chunk_bytes, _compressed_so_far| {
+                chunks_seen += 1;
+                total_chunk_bytes += chunk_bytes;
+            },
+        )
+        .expect("chunked flate2 compress");
+        assert!(chunks_seen >= 3);
+        assert_eq!(total_chunk_bytes, payload.len());
+        assert_eq!(decompress_payload(&compressed).expect("decompress"), payload);
+
+        let mut brotli_chunks = 0usize;
+        let br = compress_payload_with_progress(&payload, 12, &|| false, |_, _| {
+            brotli_chunks += 1;
+        })
+        .expect("chunked brotli compress");
+        assert!(brotli_chunks >= 3);
+        assert_eq!(decompress_payload(&br).expect("decompress brotli"), payload);
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = compress_payload_with_progress(
+            &payload,
+            6,
+            &|| calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1,
+            |_, _| {},
+        );
+        assert!(cancelled.is_err());
+    }
+
+    #[test]
+    fn write_archive_at_offset_uses_relative_offsets_and_positions_at_end() {
+        let plain = b"SFX offset payload bytes";
+        let compressed = compress_payload(plain, 6).expect("compress");
+        let prepared = vec![PreparedBlock {
+            key: "app.runtime".to_string(),
+            app_id: "app".to_string(),
+            layer: "runtime".to_string(),
+            subkey: None,
+            uncompressed_size: plain.len() as u64,
+            sha256_hex: sha256_hex(plain),
+            payload_on_disk: compressed,
+            encrypted: false,
+        }];
+
+        let prefix = b"FAKE_STUB_EXE_BINARY_PREFIX_1234";
+        let base_offset = prefix.len() as u64;
+        let mut buf = Cursor::new(prefix.to_vec());
+        let idx = write_archive_at_offset(&mut buf, base_offset, false, None, &prepared)
+            .expect("write at offset");
+        let end_pos = buf.position();
+        assert_eq!(end_pos, buf.get_ref().len() as u64);
+        assert_eq!(idx.blocks[0].offset, HEADER_SIZE as u64);
     }
 }

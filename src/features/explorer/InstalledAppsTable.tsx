@@ -30,8 +30,8 @@ import { Badge, Button, Card, EmptyState } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
 import type { InstalledApp, SmartAppGroup } from '@/types/clonebox';
 import type { InspectTarget } from './FootprintInspectorModal';
+import { BidiBytes } from '@/shared/utils/format';
 import {
-  formatBytes,
   getCategoryLabel,
   getExplorerCopy,
   getSmartGroupLabel,
@@ -231,7 +231,7 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
                 {/* Compact deps & size shown on narrow viewports (< lg) */}
                 <div className="flex flex-wrap items-center gap-1.5 lg:hidden pt-0.5">
                   <Badge variant="neutral" className="text-[10px] tabular-nums">
-                    {formatBytes(app.estimatedSizeBytes)}
+                    <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
                   </Badge>
                   {app.linkedAppIds.slice(0, 2).map((depId) => (
                     <Badge key={depId} variant="primary" className="text-[10px]">
@@ -254,7 +254,7 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
         header: () => <span>{copy.table.size}</span>,
         cell: ({ row }) => (
           <span className="text-xs font-bold tabular-nums text-[var(--color-title,#0E284D)]">
-            {formatBytes(row.original.estimatedSizeBytes)}
+            <BidiBytes bytes={row.original.estimatedSizeBytes} lang={language} />
           </span>
         ),
       }),

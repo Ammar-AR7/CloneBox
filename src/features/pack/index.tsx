@@ -13,7 +13,7 @@ import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
-import type { JobProgressEvent, PackConfig, PackResult } from '@/types/clonebox';
+import type { JobProgressEvent, PackConfig, PackOutputMode, PackResult } from '@/types/clonebox';
 import { StepComponents } from './StepComponents';
 import { StepLayers } from './StepLayers';
 import { StepSecurity } from './StepSecurity';
@@ -91,7 +91,18 @@ export const PackPage: React.FC = () => {
   const [encryptWithPassword, setEncryptWithPassword] = useState<boolean>(false);
   const [password, setPassword] = useState<string>('');
   const [confirmPassword, setConfirmPassword] = useState<string>('');
-  const [exportSfxExe, setExportSfxExe] = useState<boolean>(false);
+  const [outputMode, setOutputMode] = useState<PackOutputMode>('clonebox_only');
+  const exportSfxExe = outputMode === 'exe_only' || outputMode === 'both';
+
+  const applyOutputExtension = (rawPath: string, mode: PackOutputMode): string => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return trimmed;
+    const desiredExt = mode === 'exe_only' ? '.exe' : '.clonebox';
+    if (/\.(clonebox|exe)$/i.test(trimmed)) {
+      return trimmed.replace(/\.(clonebox|exe)$/i, desiredExt);
+    }
+    return `${trimmed}${desiredExt}`;
+  };
 
   const userEditedNameRef = useRef(false);
   const userEditedPathRef = useRef(false);
@@ -140,10 +151,11 @@ export const PackPage: React.FC = () => {
       );
     }
     if (settings.vaultDir && !userEditedPathRef.current) {
-      const fileName = `${sanitizePackageName(packageName)}.clonebox`;
+      const ext = outputMode === 'exe_only' ? 'exe' : 'clonebox';
+      const fileName = `${sanitizePackageName(packageName)}.${ext}`;
       setOutputPath(joinWindowsPath(settings.vaultDir, fileName));
     }
-  }, [settingsQuery.data, packageName]);
+  }, [settingsQuery.data, packageName, outputMode]);
 
   // Suggest smart default packageName from first selected app if user hasn't edited it
   useEffect(() => {
@@ -158,10 +170,11 @@ export const PackPage: React.FC = () => {
         : sanitizePackageName(baseName);
     setPackageName(nextName);
     if (!userEditedPathRef.current) {
-      const fileName = `${nextName}.clonebox`;
+      const ext = outputMode === 'exe_only' ? 'exe' : 'clonebox';
+      const fileName = `${nextName}.${ext}`;
       setOutputPath(vaultDir ? joinWindowsPath(vaultDir, fileName) : fileName);
     }
-  }, [selectedAppIds, installedApps, devStacks, vaultDir]);
+  }, [selectedAppIds, installedApps, devStacks, vaultDir, outputMode]);
 
   // Compute suggested linked dependencies from selected catalog items
   const suggestedLinkedIds = useMemo(() => {
@@ -290,7 +303,8 @@ export const PackPage: React.FC = () => {
     userEditedNameRef.current = true;
     setPackageName(name);
     if (!userEditedPathRef.current) {
-      const fileName = `${sanitizePackageName(name)}.clonebox`;
+      const ext = outputMode === 'exe_only' ? 'exe' : 'clonebox';
+      const fileName = `${sanitizePackageName(name)}.${ext}`;
       setOutputPath(vaultDir ? joinWindowsPath(vaultDir, fileName) : fileName);
     }
   };
@@ -298,6 +312,11 @@ export const PackPage: React.FC = () => {
   const handleOutputPathChange = (path: string) => {
     userEditedPathRef.current = true;
     setOutputPath(path);
+  };
+
+  const handleOutputModeChange = (mode: PackOutputMode) => {
+    setOutputMode(mode);
+    setOutputPath((prev) => applyOutputExtension(prev, mode));
   };
 
   const canGoStep2 = selectedAppIds.length > 0 || extraPaths.length > 0;
@@ -333,6 +352,7 @@ export const PackPage: React.FC = () => {
       compressionLevel,
       password: encryptWithPassword ? password : undefined,
       exportSfxExe,
+      outputMode,
       exclusionGlobs,
       includeRuntimeSnapshot,
     };
@@ -512,6 +532,7 @@ export const PackPage: React.FC = () => {
           onChangeSelectedMemorySubkeys={setSelectedMemorySubkeys}
           exclusionGlobs={exclusionGlobs}
           onChangeExclusionGlobs={setExclusionGlobs}
+          compressionLevel={compressionLevel}
         />
       )}
 
@@ -529,8 +550,8 @@ export const PackPage: React.FC = () => {
           onChangePassword={setPassword}
           confirmPassword={confirmPassword}
           onChangeConfirmPassword={setConfirmPassword}
-          exportSfxExe={exportSfxExe}
-          onToggleExportSfx={setExportSfxExe}
+          outputMode={outputMode}
+          onChangeOutputMode={handleOutputModeChange}
           targetPathsForGuard={targetPathsForGuard}
           uncompressedBreakdown={uncompressedBreakdown}
         />

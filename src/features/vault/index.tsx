@@ -32,8 +32,8 @@ import type {
   VaultPackageSummary,
   VerifyPackageResult,
 } from '@/types/clonebox';
+import { BidiBytes } from '@/shared/utils/format';
 import {
-  formatBytes,
   formatDateTime,
   isPasswordErrorMessage,
   vaultTexts,
@@ -391,7 +391,7 @@ export const VaultPage: React.FC = () => {
               {txt.stats.totalStorage}
             </span>
             <p className="text-base font-black mt-1 tabular-nums">
-              {formatBytes(stats.totalBytes)}
+              <BidiBytes bytes={stats.totalBytes} lang={language} />
             </p>
           </div>
           <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/40">
@@ -522,7 +522,7 @@ export const VaultPage: React.FC = () => {
 
                   <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
                     <Badge variant="primary" className="tabular-nums">
-                      {formatBytes(pkg.fileSizeBytes)}
+                      <BidiBytes bytes={pkg.fileSizeBytes} lang={language} />
                     </Badge>
                     <Badge variant="neutral">
                       <Layers className="w-3 h-3" />

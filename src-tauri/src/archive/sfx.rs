@@ -185,6 +185,47 @@ pub fn read_sfx_trailer<R: Read + Seek>(reader: &mut R) -> Result<(u64, u64), St
     Ok((payload_offset, trailer_offset))
 }
 
+pub fn copy_stub_to_writer<W: Write>(
+    stub_path: &Path,
+    writer: &mut W,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Result<u64, String> {
+    if !stub_path.is_file() {
+        return Err(format!("SFX stub binary does not exist: {}", stub_path.display()));
+    }
+    let mut stub_reader = BufReader::new(
+        File::open(stub_path).map_err(|e| format!("Failed to open SFX stub: {}", e))?,
+    );
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut actual_stub_len = 0u64;
+    loop {
+        if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            return Err("SFX export cancelled by user".to_string());
+        }
+        let n = stub_reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading SFX stub: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("Failed writing SFX stub bytes: {}", e))?;
+        actual_stub_len += n as u64;
+    }
+    Ok(actual_stub_len)
+}
+
+pub fn write_sfx_trailer<W: Write>(writer: &mut W, payload_offset: u64) -> Result<(), String> {
+    writer
+        .write_all(&payload_offset.to_le_bytes())
+        .map_err(|e| format!("Failed to write SFX payload offset: {}", e))?;
+    writer
+        .write_all(SFX_TRAILER_MAGIC)
+        .map_err(|e| format!("Failed to write SFX trailer magic: {}", e))?;
+    Ok(())
+}
+
 pub fn export_sfx_exe_with_stub(
     stub_path: &Path,
     package_path: &str,
@@ -231,30 +272,10 @@ pub fn export_sfx_exe_with_stub(
             .map_err(|e| format!("Failed to create temporary SFX output: {}", e))?;
         let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
         let mut buf = vec![0u8; 256 * 1024];
-        let mut copied = 0u64;
 
         // 1. Copy stub binary
-        let mut stub_reader = BufReader::new(
-            File::open(stub_path)
-                .map_err(|e| format!("Failed to open SFX stub: {}", e))?,
-        );
-        let mut actual_stub_len = 0u64;
-        loop {
-            if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
-                return Err("SFX export cancelled by user".to_string());
-            }
-            let n = stub_reader
-                .read(&mut buf)
-                .map_err(|e| format!("Failed reading SFX stub: {}", e))?;
-            if n == 0 {
-                break;
-            }
-            writer
-                .write_all(&buf[..n])
-                .map_err(|e| format!("Failed writing SFX stub bytes: {}", e))?;
-            actual_stub_len += n as u64;
-            copied += n as u64;
-        }
+        let actual_stub_len = copy_stub_to_writer(stub_path, &mut writer, cancel_flag)?;
+        let mut copied = actual_stub_len;
 
         // 2. Copy .clonebox payload (if source is already SFX .exe, open_package_reader yields only the inner payload slice)
         let (mut pkg_reader, _, _) = open_package_reader(pkg_path)?;
@@ -291,6 +312,7 @@ pub fn export_sfx_exe_with_stub(
                         current_item: Some(output_exe_path.to_string()),
                         percent: pct.min(98.0),
                         processed_bytes: copied,
+                        compressed_bytes: Some(copied),
                         total_bytes,
                         speed_mbps,
                         compression_ratio: None,
@@ -304,12 +326,7 @@ pub fn export_sfx_exe_with_stub(
         }
 
         // 3. Append 16-byte trailer: [u64 payload_offset LE][b"CBXSFX01"]
-        writer
-            .write_all(&actual_stub_len.to_le_bytes())
-            .map_err(|e| format!("Failed to write SFX payload offset: {}", e))?;
-        writer
-            .write_all(SFX_TRAILER_MAGIC)
-            .map_err(|e| format!("Failed to write SFX trailer magic: {}", e))?;
+        write_sfx_trailer(&mut writer, actual_stub_len)?;
         writer
             .flush()
             .map_err(|e| format!("Failed to flush SFX executable: {}", e))?;
@@ -330,6 +347,7 @@ pub fn export_sfx_exe_with_stub(
                     current_item: None,
                     percent: 0.0,
                     processed_bytes: 0,
+                    compressed_bytes: None,
                     total_bytes,
                     speed_mbps: 0.0,
                     compression_ratio: None,
@@ -364,6 +382,7 @@ pub fn export_sfx_exe_with_stub(
                 current_item: Some(output_exe_path.to_string()),
                 percent: 100.0,
                 processed_bytes: total_bytes,
+                compressed_bytes: Some(total_bytes + 16),
                 total_bytes,
                 speed_mbps,
                 compression_ratio: None,

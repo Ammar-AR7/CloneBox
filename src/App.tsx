@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { RouterProvider } from '@tanstack/react-router';
+import { Globe, Moon, PackageCheck, Sun } from 'lucide-react';
 import { getAppQueryClient } from '@/core/query/queryClient';
 import { router } from '@/core/router/router';
 import {
@@ -11,7 +12,19 @@ import {
 } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
-import { ToastContainer } from '@/shared/ui';
+import { Badge, Button, ToastContainer } from '@/shared/ui';
+import { RestoreWizardView } from '@/features/restore';
+import type { SfxBootstrapInfo } from '@/types/clonebox';
+
+function getWindowSfxBootstrap(): SfxBootstrapInfo | null {
+  if (typeof window === 'undefined') return null;
+  const raw = (window as unknown as { __CLONEBOX_SFX_BOOTSTRAP__?: SfxBootstrapInfo })
+    .__CLONEBOX_SFX_BOOTSTRAP__;
+  if (raw && typeof raw.packagePath === 'string' && raw.packagePath.trim().length > 0) {
+    return raw;
+  }
+  return null;
+}
 
 function normalizeStatusHex(hex: string | undefined, fallback: string): string {
   if (!hex || typeof hex !== 'string') return fallback;
@@ -104,7 +117,7 @@ function ThemeLocaleSync() {
   return null;
 }
 
-function DesktopRuntimeBridge() {
+function DesktopRuntimeBridge({ isSfxInstaller }: { isSfxInstaller: boolean }) {
   useEffect(() => {
     const handleDragStart = (e: DragEvent) => {
       const target = e.target as HTMLElement | null;
@@ -138,15 +151,17 @@ function DesktopRuntimeBridge() {
         .then((res) => useJobStore.getState().setIsAdmin(Boolean(res?.isAdmin)))
         .catch(() => {});
 
-      void cloneboxApi
-        .getPendingOpenPackage()
-        .then((pkgPath) => {
-          if (pkgPath) {
-            useJobStore.getState().setPendingPackagePath(pkgPath);
-            void router.navigate({ to: '/restore' });
-          }
-        })
-        .catch(() => {});
+      if (!isSfxInstaller) {
+        void cloneboxApi
+          .getPendingOpenPackage()
+          .then((pkgPath) => {
+            if (pkgPath) {
+              useJobStore.getState().setPendingPackagePath(pkgPath);
+              void router.navigate({ to: '/restore' });
+            }
+          })
+          .catch(() => {});
+      }
 
       void cloneboxApi
         .onJobProgress((evt) => {
@@ -156,26 +171,28 @@ function DesktopRuntimeBridge() {
           unlistenProgress = unsub;
         });
 
-      void cloneboxApi
-        .onOpenPackage((pkgPath) => {
-          if (pkgPath) {
-            useJobStore.getState().setPendingPackagePath(pkgPath);
-            void router.navigate({ to: '/restore' });
-          }
-        })
-        .then((unsub) => {
-          unlistenOpenPackage = unsub;
-        });
+      if (!isSfxInstaller) {
+        void cloneboxApi
+          .onOpenPackage((pkgPath) => {
+            if (pkgPath) {
+              useJobStore.getState().setPendingPackagePath(pkgPath);
+              void router.navigate({ to: '/restore' });
+            }
+          })
+          .then((unsub) => {
+            unlistenOpenPackage = unsub;
+          });
 
-      void cloneboxApi
-        .onNavigate((route) => {
-          if (typeof route === 'string' && route.startsWith('/')) {
-            void router.navigate({ to: route });
-          }
-        })
-        .then((unsub) => {
-          unlistenNavigate = unsub;
-        });
+        void cloneboxApi
+          .onNavigate((route) => {
+            if (typeof route === 'string' && route.startsWith('/')) {
+              void router.navigate({ to: route });
+            }
+          })
+          .then((unsub) => {
+            unlistenNavigate = unsub;
+          });
+      }
     }
 
     return () => {
@@ -185,19 +202,98 @@ function DesktopRuntimeBridge() {
       unlistenOpenPackage?.();
       unlistenNavigate?.();
     };
-  }, []);
+  }, [isSfxInstaller]);
 
   return null;
 }
 
+const SfxInstallerFrame: React.FC<{ bootstrap: SfxBootstrapInfo }> = ({ bootstrap }) => {
+  const language = useUIStore((s) => s.language);
+  const setLanguage = useUIStore((s) => s.setLanguage);
+  const theme = useUIStore((s) => s.theme);
+  const setTheme = useUIStore((s) => s.setTheme);
+  const dark = isDarkTheme(theme);
+
+  return (
+    <div className="min-h-screen bg-[var(--background,#F3F7FC)] text-[var(--foreground,#0E284D)] flex flex-col">
+      <header className="sticky top-0 z-30 border-b border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)]/95 backdrop-blur-md px-4 sm:px-6 py-3">
+        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#00A0FF] to-[#0077CC] text-white flex items-center justify-center shadow-sm shrink-0">
+              <PackageCheck className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-black tracking-tight text-[var(--color-title,#0E284D)]">
+                  CloneBox Setup
+                </span>
+                <Badge variant="primary" className="text-[10px]">
+                  {language === 'ar' ? 'مثبّت مستقل' : 'Standalone Installer'}
+                </Badge>
+              </div>
+              {bootstrap.packageName && (
+                <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
+                  {bootstrap.packageName}
+                </p>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setLanguage(language === 'ar' ? 'en' : 'ar')}
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>{language === 'ar' ? 'EN' : 'عربي'}</span>
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              aria-label="Toggle theme"
+              onClick={() => setTheme(dark ? 'light' : 'dark')}
+            >
+              {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            </Button>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 w-full max-w-5xl mx-auto p-4 sm:p-6">
+        <RestoreWizardView standaloneSfxBootstrap={bootstrap} />
+      </main>
+    </div>
+  );
+};
+
 export const App: React.FC = () => {
   const [queryClient] = useState(() => getAppQueryClient());
+  const [sfxBootstrap, setSfxBootstrap] = useState<SfxBootstrapInfo | null>(() =>
+    getWindowSfxBootstrap()
+  );
+
+  useEffect(() => {
+    if (sfxBootstrap || !isTauriRuntime()) return;
+    void cloneboxApi
+      .getSfxBootstrapInfo()
+      .then((info) => {
+        if (info?.packagePath) {
+          setSfxBootstrap(info);
+        }
+      })
+      .catch(() => {});
+  }, [sfxBootstrap]);
 
   return (
     <QueryClientProvider client={queryClient}>
       <ThemeLocaleSync />
-      <DesktopRuntimeBridge />
-      <RouterProvider router={router} />
+      <DesktopRuntimeBridge isSfxInstaller={Boolean(sfxBootstrap)} />
+      {sfxBootstrap ? (
+        <SfxInstallerFrame bootstrap={sfxBootstrap} />
+      ) : (
+        <RouterProvider router={router} />
+      )}
       <ToastContainer />
     </QueryClientProvider>
   );

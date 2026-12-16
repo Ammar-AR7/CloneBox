@@ -8,19 +8,7 @@ export interface MoverHandoffPayload {
   label?: string;
 }
 
-export function formatBytes(bytes: number, isRtl = false): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return isRtl ? '0 بايت' : '0 B';
-  }
-  const units = isRtl
-    ? ['بايت', 'ك.ب', 'م.ب', 'ج.ب', 'ت.ب']
-    : ['B', 'KB', 'MB', 'GB', 'TB'];
-  const k = 1024;
-  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(k)));
-  const val = bytes / Math.pow(k, i);
-  const formatted = val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2);
-  return `${formatted} ${units[i]}`;
-}
+export { formatBytes } from '@/shared/utils/format';
 
 export function formatDuration(ms: number, isRtl = false): string {
   if (!Number.isFinite(ms) || ms < 0) return isRtl ? '0 ث' : '0s';

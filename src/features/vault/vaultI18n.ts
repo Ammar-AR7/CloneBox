@@ -1,12 +1,6 @@
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const val = bytes / Math.pow(1024, exp);
-  return `${val >= 100 || exp === 0 ? Math.round(val) : val.toFixed(val >= 10 ? 1 : 2)} ${units[exp]}`;
-}
+export { formatBytes } from '@/shared/utils/format';
 
 export function formatDuration(ms: number, lang: SupportedLanguage): string {
   if (!Number.isFinite(ms) || ms <= 0) return lang === 'ar' ? '0 ث' : '0s';

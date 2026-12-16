@@ -22,6 +22,7 @@ import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import type { AppFootprint, InstalledApp, PurgeResult } from '@/types/clonebox';
+import { BidiBytes } from '@/shared/utils/format';
 import { formatBytes } from '../utils/format';
 
 function pathRequiresAdmin(paths: string[], regKeys: string[]): boolean {
@@ -369,7 +370,7 @@ export const CleanPurgeTab: React.FC = () => {
                     </p>
                   </div>
                   <Badge variant="neutral" className="text-[10px] shrink-0 tabular-nums">
-                    {formatBytes(app.estimatedSizeBytes, isRtl)}
+                    <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
                   </Badge>
                 </button>
               );
@@ -389,9 +390,8 @@ export const CleanPurgeTab: React.FC = () => {
                   {isRtl ? `2. تحديد العناصر المراد إزالتها — ${selectedApp.name}` : `2. Select Footprint Items — ${selectedApp.name}`}
                 </h3>
                 <p className="text-xs text-[var(--color-muted,#475E7A)]">
-                  {isRtl
-                    ? `المساحة المتوقع تحريرها: ${formatBytes(estimatedPurgeBytes, true)}`
-                    : `Estimated space to free: ${formatBytes(estimatedPurgeBytes, false)}`}
+                  {isRtl ? 'المساحة المتوقع تحريرها:' : 'Estimated space to free:'}{' '}
+                  <BidiBytes bytes={estimatedPurgeBytes} lang={language} className="font-bold" />
                 </p>
               </div>
             </div>
@@ -426,7 +426,10 @@ export const CleanPurgeTab: React.FC = () => {
                     <span>{isRtl ? 'مجلد التثبيت الرئيسي (Install Folder)' : 'Main Install Folder'}</span>
                   </span>
                   <Badge variant="danger" className="text-[10px] tabular-nums">
-                    {formatBytes(footprint?.runtimeSizeBytes ?? selectedApp.estimatedSizeBytes, isRtl)}
+                    <BidiBytes
+                      bytes={footprint?.runtimeSizeBytes ?? selectedApp.estimatedSizeBytes}
+                      lang={language}
+                    />
                   </Badge>
                 </div>
                 <p className="text-[11px] font-mono text-[var(--color-muted,#475E7A)] break-all mt-1 selectable-text">
@@ -466,7 +469,7 @@ export const CleanPurgeTab: React.FC = () => {
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-semibold truncate">{item.label}</span>
                           <span className="text-[10px] tabular-nums text-[var(--color-muted,#475E7A)] shrink-0">
-                            {formatBytes(item.sizeBytes, isRtl)}
+                            <BidiBytes bytes={item.sizeBytes} lang={language} />
                           </span>
                         </div>
                         <p className="text-[10px] font-mono text-[var(--color-muted,#475E7A)] truncate">
@@ -512,7 +515,7 @@ export const CleanPurgeTab: React.FC = () => {
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-semibold truncate">{cache.label}</span>
                           <span className="text-[10px] tabular-nums text-[var(--color-muted,#475E7A)] shrink-0">
-                            {formatBytes(cache.sizeBytes, isRtl)}
+                            <BidiBytes bytes={cache.sizeBytes} lang={language} />
                           </span>
                         </div>
                         <p className="text-[10px] font-mono text-[var(--color-muted,#475E7A)] truncate">

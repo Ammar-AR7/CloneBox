@@ -192,9 +192,105 @@ fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-fn resolve_root_destination(meta: &BlockRootMeta, ctx: &TokenContext) -> Result<PathBuf, String> {
+fn build_default_token_context(manifest: &PackageManifest) -> TokenContext {
+    let empty_map = HashMap::new();
+    let base_ctx = TokenContext::from_current_env(&[], &empty_map, &empty_map);
+    let mut heavy_dirs = HashMap::new();
+    for hd in &manifest.heavy_dirs {
+        let resolved = detokenize_standard_only(&hd.path, &base_ctx);
+        if !resolved.is_empty() {
+            heavy_dirs.insert(hd.id.clone(), resolved);
+        }
+    }
+    let mut standard_env = HashMap::new();
+    for key in [
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            standard_env.insert(key.to_string(), val);
+        }
+    }
+    if !standard_env.contains_key("USERPROFILE") {
+        if let Ok(home) = std::env::var("HOME") {
+            standard_env.insert("USERPROFILE".to_string(), home);
+        }
+    }
+    if let Some(up) = standard_env.get("USERPROFILE").cloned() {
+        standard_env
+            .entry("APPDATA".to_string())
+            .or_insert_with(|| format!("{}\\AppData\\Roaming", up));
+        standard_env
+            .entry("LOCALAPPDATA".to_string())
+            .or_insert_with(|| format!("{}\\AppData\\Local", up));
+    }
+    standard_env
+        .entry("PROGRAMDATA".to_string())
+        .or_insert_with(|| "C:\\ProgramData".to_string());
+    standard_env
+        .entry("ProgramFiles".to_string())
+        .or_insert_with(|| "C:\\Program Files".to_string());
+    standard_env
+        .entry("ProgramFiles(x86)".to_string())
+        .or_insert_with(|| "C:\\Program Files (x86)".to_string());
+
+    TokenContext::with_roots(&standard_env, &empty_map, &heavy_dirs)
+}
+
+fn resolve_memory_override(
+    config: &RestoreConfig,
+    app_id: &str,
+    subkey: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(sk) = subkey {
+        let composite = format!("{}.{}", app_id, sk);
+        if let Some(ov) = config.memory_dir_overrides.get(&composite) {
+            let t = ov.trim();
+            if !t.is_empty() {
+                return Some(PathBuf::from(t));
+            }
+        }
+        if let Some(app_base) = config.memory_dir_overrides.get(app_id) {
+            let t = app_base.trim();
+            if !t.is_empty() {
+                return Some(PathBuf::from(t).join(sk));
+            }
+        }
+    } else if let Some(app_base) = config.memory_dir_overrides.get(app_id) {
+        let t = app_base.trim();
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    None
+}
+
+fn resolve_root_destination(
+    meta: &BlockRootMeta,
+    ctx: &TokenContext,
+    manifest: Option<&PackageManifest>,
+) -> Result<PathBuf, String> {
     let resolved = detokenize_string(&meta.tokenized_root, ctx, false);
     if resolved.contains("{{INSTALL_ROOT:") {
+        if let Some(m) = manifest {
+            if let Some(app) = m
+                .apps
+                .iter()
+                .find(|a| meta.app_id.as_deref() == Some(a.id.as_str()))
+            {
+                if let Some(ref orig) = app.original_install_location {
+                    let candidate = detokenize_string(orig, ctx, false);
+                    let trimmed = candidate.trim();
+                    if !trimmed.is_empty() && !trimmed.contains("{{") {
+                        return Ok(PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
         let fallback = ctx
             .pairs
             .iter()
@@ -211,6 +307,16 @@ fn resolve_root_destination(meta: &BlockRootMeta, ctx: &TokenContext) -> Result<
         ));
     }
     Ok(PathBuf::from(resolved))
+}
+
+fn paths_equivalent_win(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> String {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 fn extract_drive_letter(path: &str) -> String {
@@ -656,10 +762,15 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
                 }
             }
             "memory" => {
-                let default_drive = std::env::var("USERPROFILE")
-                    .map(|p| extract_drive_letter(&p))
-                    .unwrap_or_else(|_| "C:".to_string());
-                *drive_required.entry(default_drive).or_insert(0) += blk.uncompressed_size;
+                let target_override =
+                    resolve_memory_override(config, &blk.app_id, blk.subkey.as_deref());
+                let drv = match target_override {
+                    Some(p) => extract_drive_letter(&p.to_string_lossy()),
+                    None => std::env::var("USERPROFILE")
+                        .map(|p| extract_drive_letter(&p))
+                        .unwrap_or_else(|_| "C:".to_string()),
+                };
+                *drive_required.entry(drv).or_insert(0) += blk.uncompressed_size;
             }
             "registry" => {
                 if let Ok(bytes) =
@@ -843,6 +954,7 @@ struct RollbackState {
     backed_up_files: Vec<(PathBuf, PathBuf)>,
     created_files: Vec<PathBuf>,
     created_dirs: Vec<PathBuf>,
+    created_junctions: Vec<PathBuf>,
     env_backups: Vec<(String, String, Option<String>)>,
     registry_backups: Vec<(String, String, Option<RegistryKeyDump>)>,
     backup_seq: u64,
@@ -859,6 +971,7 @@ impl RollbackState {
             backed_up_files: Vec::new(),
             created_files: Vec::new(),
             created_dirs: Vec::new(),
+            created_junctions: Vec::new(),
             env_backups: Vec::new(),
             registry_backups: Vec::new(),
             backup_seq: 0,
@@ -913,6 +1026,10 @@ impl RollbackState {
         let mut removed_files = 0usize;
         let mut restored_reg = 0usize;
         let mut restored_env = 0usize;
+
+        for junc in self.created_junctions.iter().rev() {
+            let _ = crate::mover::remove_path_robust(junc);
+        }
 
         for (bak, orig) in self.backed_up_files.iter().rev() {
             if let Some(parent) = orig.parent() {
@@ -1028,6 +1145,7 @@ pub fn restore_bundle_with_hook(
     };
 
     let ctx = build_restore_token_context(manifest, config);
+    let default_ctx = build_default_token_context(manifest);
     let token_replacements = build_detokenize_replacements(&ctx);
 
     let mut selected_indices: Vec<usize> = index
@@ -1056,11 +1174,15 @@ pub fn restore_bundle_with_hook(
 
     let total_bytes: u64 = selected_blocks_bytes(&index, &selected_indices);
     let mut processed_bytes = 0u64;
+    let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
 
     let mut rollback = RollbackState::new()?;
     let mut restored_files_count = 0u64;
     let mut restored_registry_count = 0u64;
     let mut updated_env_count = 0u64;
+    let mut created_junctions_count = 0u64;
+    let mut junction_warnings: Vec<String> = Vec::new();
+    let mut seen_junctions: HashSet<(String, String)> = HashSet::new();
     let mut env_changed = false;
     let mut seen_env_snapshot: HashSet<(String, String)> = HashSet::new();
     let mut seen_reg_snapshot: HashSet<(String, String)> = HashSet::new();
@@ -1104,6 +1226,7 @@ pub fn restore_bundle_with_hook(
                         current_item: None,
                         percent: pct.min(95.0),
                         processed_bytes,
+                        compressed_bytes: None,
                         total_bytes,
                         speed_mbps,
                         compression_ratio: None,
@@ -1134,8 +1257,27 @@ pub fn restore_bundle_with_hook(
 
                     let multi_root = roots_meta.len() > 1;
                     let mut root_map: HashMap<String, PathBuf> = HashMap::new();
+                    let mut junction_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+                    let mut in_block_bytes = 0u64;
                     for rm in &roots_meta {
-                        let dest_root = resolve_root_destination(rm, &ctx)?;
+                        let mem_override = if blk.layer == "memory" {
+                            resolve_memory_override(config, &blk.app_id, blk.subkey.as_deref())
+                        } else {
+                            None
+                        };
+                        let dest_root = match mem_override {
+                            Some(ov) => ov,
+                            None => resolve_root_destination(rm, &ctx, Some(manifest))?,
+                        };
+                        if config.link_relocated_paths {
+                            if let Ok(orig_root) =
+                                resolve_root_destination(rm, &default_ctx, Some(manifest))
+                            {
+                                if !paths_equivalent_win(&orig_root, &dest_root) {
+                                    junction_pairs.push((orig_root, dest_root.clone()));
+                                }
+                            }
+                        }
                         root_map.insert(rm.id.clone(), dest_root);
                     }
 
@@ -1176,11 +1318,13 @@ pub fn restore_bundle_with_hook(
                         if entry.entry_type == ENTRY_TYPE_DIR {
                             rollback.ensure_dir_tracked(&dest_path)?;
                         } else if entry.entry_type == ENTRY_TYPE_FILE {
+                            in_block_bytes = in_block_bytes.saturating_add(entry.data.len() as u64);
                             if let Some(parent) = dest_path.parent() {
                                 rollback.ensure_dir_tracked(parent)?;
                             }
 
                             let exists = dest_path.exists();
+                            let mut wrote_file = false;
                             if exists {
                                 let should_write = match config.mode {
                                     RestoreMode::CacheMerge => {
@@ -1198,28 +1342,171 @@ pub fn restore_bundle_with_hook(
                                     },
                                 };
 
-                                if !should_write {
-                                    continue;
+                                if should_write {
+                                    rollback.backup_existing_file(&dest_path)?;
+                                    wrote_file = true;
                                 }
-                                rollback.backup_existing_file(&dest_path)?;
                             } else {
                                 rollback.record_created_file(&dest_path);
+                                wrote_file = true;
                             }
 
-                            let final_bytes =
-                                detokenize_config_bytes(&sub_rel_str, &entry.data, &ctx);
-                            let mut out_file = File::create(&dest_path).map_err(|e| {
-                                format!("Failed to write file '{}': {}", dest_path.display(), e)
-                            })?;
-                            std::io::Write::write_all(&mut out_file, &final_bytes).map_err(|e| {
-                                format!("Failed writing data to '{}': {}", dest_path.display(), e)
-                            })?;
-                            if entry.mtime_secs > 0 {
-                                let _ = out_file.set_modified(
-                                    UNIX_EPOCH + Duration::from_secs(entry.mtime_secs),
-                                );
+                            if wrote_file {
+                                let final_bytes =
+                                    detokenize_config_bytes(&sub_rel_str, &entry.data, &ctx);
+                                let mut out_file = File::create(&dest_path).map_err(|e| {
+                                    format!("Failed to write file '{}': {}", dest_path.display(), e)
+                                })?;
+                                std::io::Write::write_all(&mut out_file, &final_bytes).map_err(|e| {
+                                    format!("Failed writing data to '{}': {}", dest_path.display(), e)
+                                })?;
+                                if entry.mtime_secs > 0 {
+                                    let _ = out_file.set_modified(
+                                        UNIX_EPOCH + Duration::from_secs(entry.mtime_secs),
+                                    );
+                                }
+                                restored_files_count += 1;
                             }
-                            restored_files_count += 1;
+
+                            if let Some(handle) = app {
+                                if last_progress_emit.elapsed() >= Duration::from_millis(140) {
+                                    last_progress_emit = Instant::now();
+                                    let live_processed = processed_bytes
+                                        .saturating_add(in_block_bytes.min(blk.uncompressed_size));
+                                    let pct = if total_bytes > 0 {
+                                        (live_processed as f64 / total_bytes as f64) * 95.0
+                                    } else {
+                                        15.0
+                                    };
+                                    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                                    let speed_bps = live_processed as f64 / elapsed;
+                                    let speed_mbps = speed_bps / (1024.0 * 1024.0);
+                                    let remaining = total_bytes.saturating_sub(live_processed);
+                                    let eta_seconds = if remaining == 0 {
+                                        Some(0)
+                                    } else if speed_bps > 1.0 {
+                                        Some(((remaining as f64) / speed_bps).ceil().max(1.0) as u64)
+                                    } else {
+                                        None
+                                    };
+                                    emit_job_progress(
+                                        handle,
+                                        JobProgressEvent {
+                                            job_id: job_id.to_string(),
+                                            job_type: if config.mode == RestoreMode::CacheMerge {
+                                                "cache_merge".to_string()
+                                            } else {
+                                                "restore".to_string()
+                                            },
+                                            stage: format!("Restoring {}", blk.key),
+                                            current_block: Some(blk.key.clone()),
+                                            current_item: Some(sub_rel_str.clone()),
+                                            percent: pct.min(95.0),
+                                            processed_bytes: live_processed,
+                                            compressed_bytes: None,
+                                            total_bytes,
+                                            speed_mbps,
+                                            compression_ratio: None,
+                                            eta_seconds,
+                                            done: false,
+                                            cancelled: false,
+                                            error: None,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    for (orig_root, dest_root) in junction_pairs {
+                        let pair_key = (
+                            orig_root.to_string_lossy().to_ascii_lowercase(),
+                            dest_root.to_string_lossy().to_ascii_lowercase(),
+                        );
+                        if !seen_junctions.insert(pair_key) {
+                            continue;
+                        }
+                        if rollback.ensure_dir_tracked(&dest_root).is_err() {
+                            continue;
+                        }
+                        if let Ok(meta) = fs::symlink_metadata(&orig_root) {
+                            if meta.file_type().is_symlink() {
+                                if let (Ok(c_orig), Ok(c_dest)) =
+                                    (fs::canonicalize(&orig_root), fs::canonicalize(&dest_root))
+                                {
+                                    if c_orig == c_dest {
+                                        continue;
+                                    }
+                                }
+                                if config.conflict_policy == ConflictPolicy::Skip {
+                                    junction_warnings.push(format!(
+                                        "Skipped junction '{}' -> '{}' (existing link preserved by Skip policy)",
+                                        orig_root.display(),
+                                        dest_root.display()
+                                    ));
+                                    continue;
+                                }
+                                if let Err(e) = crate::mover::remove_path_robust(&orig_root) {
+                                    junction_warnings.push(format!(
+                                        "Could not replace existing link '{}': {}",
+                                        orig_root.display(),
+                                        e
+                                    ));
+                                    continue;
+                                }
+                            } else if meta.is_dir() {
+                                let is_empty = fs::read_dir(&orig_root)
+                                    .map(|mut d| d.next().is_none())
+                                    .unwrap_or(false);
+                                if is_empty {
+                                    if let Err(e) = fs::remove_dir(&orig_root) {
+                                        junction_warnings.push(format!(
+                                            "Could not replace empty dir '{}': {}",
+                                            orig_root.display(),
+                                            e
+                                        ));
+                                        continue;
+                                    }
+                                } else {
+                                    junction_warnings.push(format!(
+                                        "Skipped junction '{}' -> '{}' (existing non-empty folder preserved)",
+                                        orig_root.display(),
+                                        dest_root.display()
+                                    ));
+                                    continue;
+                                }
+                            } else {
+                                junction_warnings.push(format!(
+                                    "Skipped junction '{}' -> '{}' (a file exists at link path)",
+                                    orig_root.display(),
+                                    dest_root.display()
+                                ));
+                                continue;
+                            }
+                        }
+                        if let Some(parent) = orig_root.parent() {
+                            if let Err(e) = rollback.ensure_dir_tracked(parent) {
+                                junction_warnings.push(format!(
+                                    "Could not prepare parent for junction '{}': {}",
+                                    orig_root.display(),
+                                    e
+                                ));
+                                continue;
+                            }
+                        }
+                        match crate::mover::create_ntfs_junction(&orig_root, &dest_root) {
+                            Ok(()) => {
+                                rollback.created_junctions.push(orig_root);
+                                created_junctions_count += 1;
+                            }
+                            Err(e) => {
+                                junction_warnings.push(format!(
+                                    "Could not create NTFS junction '{}' -> '{}': {}",
+                                    orig_root.display(),
+                                    dest_root.display(),
+                                    e
+                                ));
+                            }
                         }
                     }
                 }
@@ -1322,6 +1609,42 @@ pub fn restore_bundle_with_hook(
             }
         }
 
+        // Synthesize user ENV variables for any heavy cache dir relocated via override
+        if config.update_env && !config.heavy_dir_overrides.is_empty() {
+            let existing_envs = read_env_vars();
+            for hd in &manifest.heavy_dirs {
+                let Some(ref var_name) = hd.env_var_name else {
+                    continue;
+                };
+                if var_name.trim().is_empty() {
+                    continue;
+                }
+                let Some(ov) = config.heavy_dir_overrides.get(&hd.id) else {
+                    continue;
+                };
+                let target_val = ov.trim();
+                if target_val.is_empty() {
+                    continue;
+                }
+                let env_id = ("user".to_string(), var_name.to_ascii_uppercase());
+                if seen_env_snapshot.insert(env_id) {
+                    let prev = existing_envs
+                        .iter()
+                        .find(|cur| {
+                            cur.scope.eq_ignore_ascii_case("user")
+                                && cur.name.eq_ignore_ascii_case(var_name)
+                        })
+                        .map(|cur| cur.value.clone());
+                    rollback
+                        .env_backups
+                        .push(("user".to_string(), var_name.clone(), prev));
+                }
+                write_env_var("user", var_name, target_val)?;
+                updated_env_count += 1;
+                env_changed = true;
+            }
+        }
+
         Ok(())
     })();
 
@@ -1343,6 +1666,7 @@ pub fn restore_bundle_with_hook(
                     current_item: None,
                     percent: 0.0,
                     processed_bytes: 0,
+                    compressed_bytes: None,
                     total_bytes,
                     speed_mbps: 0.0,
                     compression_ratio: None,
@@ -1358,6 +1682,8 @@ pub fn restore_bundle_with_hook(
             restored_files_count: 0,
             restored_registry_count: 0,
             updated_env_count: 0,
+            created_junctions_count: 0,
+            junction_warnings: Vec::new(),
             rolled_back: true,
             rollback_message: Some(rb_msg),
             error: Some(err_msg),
@@ -1395,6 +1721,7 @@ pub fn restore_bundle_with_hook(
                 current_item: None,
                 percent: 100.0,
                 processed_bytes: total_bytes,
+                compressed_bytes: None,
                 total_bytes,
                 speed_mbps,
                 compression_ratio: None,
@@ -1411,6 +1738,8 @@ pub fn restore_bundle_with_hook(
         restored_files_count,
         restored_registry_count,
         updated_env_count,
+        created_junctions_count,
+        junction_warnings,
         rolled_back: false,
         rollback_message: None,
         error: None,

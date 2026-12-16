@@ -5,7 +5,7 @@ import { Badge, Button, Card, ProgressBar } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import type { DriveInfo } from '@/types/clonebox';
-import { formatBytes } from '../utils/format';
+import { BidiBytes, BidiValue } from '@/shared/utils/format';
 
 export interface DiskOverviewBarProps {
   selectedTargetDrive?: string;
@@ -152,12 +152,26 @@ export const DiskOverviewBar: React.FC<DiskOverviewBarProps> = ({
                         : 'font-semibold text-[var(--color-title,#0E284D)]'
                     }
                   >
-                    {isRtl ? `متاح ${formatBytes(free, true)}` : `${formatBytes(free, false)} free`}
+                    {isRtl ? (
+                      <>
+                        متاح <BidiBytes bytes={free} lang={true} />
+                      </>
+                    ) : (
+                      <>
+                        <BidiBytes bytes={free} lang={false} /> free
+                      </>
+                    )}
                   </span>
                   <span className="text-[var(--color-muted,#475E7A)]">
-                    {isRtl
-                      ? `من ${formatBytes(total, true)} (${usedPct}%)`
-                      : `of ${formatBytes(total, false)} (${usedPct}%)`}
+                    {isRtl ? (
+                      <>
+                        من <BidiBytes bytes={total} lang={true} /> <BidiValue>({usedPct}%)</BidiValue>
+                      </>
+                    ) : (
+                      <>
+                        of <BidiBytes bytes={total} lang={false} /> <BidiValue>({usedPct}%)</BidiValue>
+                      </>
+                    )}
                   </span>
                 </div>
               </button>

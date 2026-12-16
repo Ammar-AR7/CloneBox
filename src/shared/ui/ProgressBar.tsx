@@ -47,9 +47,12 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
             <span />
           )}
           {showPercent && (
-            <span className="font-bold tabular-nums text-[var(--color-muted,#475E7A)] shrink-0">
+            <bdi
+              dir="ltr"
+              className="font-bold tabular-nums [unicode-bidi:isolate] text-[var(--color-muted,#475E7A)] shrink-0"
+            >
               {Math.round(clamped)}%
-            </span>
+            </bdi>
           )}
         </div>
       )}

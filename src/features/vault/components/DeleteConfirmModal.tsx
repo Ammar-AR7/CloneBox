@@ -4,7 +4,8 @@ import { Button, Modal } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type { VaultPackageSummary } from '@/types/clonebox';
 import { getTranslations } from '@/core/i18n/translations';
-import { formatBytes, vaultTexts } from '../vaultI18n';
+import { BidiBytes } from '@/shared/utils/format';
+import { vaultTexts } from '../vaultI18n';
 
 interface DeleteConfirmModalProps {
   open: boolean;
@@ -48,8 +49,9 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
     >
       {pkg && (
         <div className="p-3 rounded-xl border border-rose-500/30 bg-rose-500/10 space-y-1 text-xs">
-          <p className="font-extrabold text-[var(--color-title,#0E284D)]">
-            {pkg.packageName} ({formatBytes(pkg.fileSizeBytes)})
+          <p className="font-extrabold text-[var(--color-title,#0E284D)] flex flex-wrap items-center gap-1.5">
+            <span>{pkg.packageName}</span>
+            <span>(<BidiBytes bytes={pkg.fileSizeBytes} lang={language} />)</span>
           </p>
           <code className="block font-mono text-[11px] break-all text-[var(--color-muted,#475E7A)]" dir="ltr">
             {pkg.path}

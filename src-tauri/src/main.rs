@@ -52,6 +52,11 @@ fn get_pending_open_package() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+fn get_sfx_bootstrap_info() -> Option<serde_json::Value> {
+    None
+}
+
+#[tauri::command]
 fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
     desktop::reveal_and_focus_main_window(&app);
     Ok(())
@@ -156,6 +161,7 @@ fn main() {
             desktop::send_desktop_notification,
             desktop::open_in_explorer,
             get_pending_open_package,
+            get_sfx_bootstrap_info,
             show_main_window,
             hide_to_tray
         ])

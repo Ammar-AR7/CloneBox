@@ -6,6 +6,7 @@ import {
   Clock,
   FileCheck2,
   KeyRound,
+  Link2,
   Loader2,
   Play,
   RotateCcw,
@@ -22,7 +23,8 @@ import type {
   PackageManifest,
   RestoreResult,
 } from '@/types/clonebox';
-import { formatBytes, formatDuration, restoreTexts } from '../restoreI18n';
+import { BidiRatio, BidiSpeed, BidiValue, formatEtaSeconds } from '@/shared/utils/format';
+import { formatDuration, restoreTexts } from '../restoreI18n';
 
 interface Step4ExecutionProps {
   language: SupportedLanguage;
@@ -38,6 +40,8 @@ interface Step4ExecutionProps {
   onRunHealthChecks: (checks: HealthCheckItem[]) => void;
   onRestoreAnother: () => void;
   onGoToVault: () => void;
+  standaloneSfxMode?: boolean;
+  onCloseInstaller?: () => void;
 }
 
 const DEFAULT_QUICK_CHECKS: HealthCheckItem[] = [
@@ -75,6 +79,8 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
   onRunHealthChecks,
   onRestoreAnother,
   onGoToVault,
+  standaloneSfxMode = false,
+  onCloseInstaller,
 }) => {
   const txt = restoreTexts[language].step4;
   const [customCmd, setCustomCmd] = useState('');
@@ -169,15 +175,23 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
                   {txt.speedLabel}
                 </span>
                 <span className="font-bold tabular-nums">
-                  {activeJob.speedMbps > 0 ? `${activeJob.speedMbps.toFixed(1)} MB/s` : '—'}
+                  {activeJob.speedMbps > 0 ? (
+                    <BidiSpeed mbps={activeJob.speedMbps} lang={language} />
+                  ) : (
+                    '—'
+                  )}
                 </span>
               </div>
               <div className="p-2.5 rounded-xl bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/50 border border-[var(--surface-border,#DDE7F3)]">
                 <span className="text-[11px] text-[var(--color-muted,#475E7A)] block">
-                  {formatBytes(activeJob.processedBytes)}
+                  {language === 'ar' ? 'التقدم' : 'Progress'}
                 </span>
                 <span className="font-bold tabular-nums">
-                  / {formatBytes(activeJob.totalBytes)}
+                  <BidiRatio
+                    processed={activeJob.processedBytes}
+                    total={activeJob.totalBytes}
+                    lang={language}
+                  />
                 </span>
               </div>
               <div className="p-2.5 rounded-xl bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/50 border border-[var(--surface-border,#DDE7F3)]">
@@ -185,7 +199,9 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
                   {txt.etaLabel}
                 </span>
                 <span className="font-bold tabular-nums">
-                  {activeJob.etaSeconds !== undefined ? `${Math.round(activeJob.etaSeconds)}s` : '—'}
+                  <BidiValue>
+                    {formatEtaSeconds(activeJob.etaSeconds, language)}
+                  </BidiValue>
                 </span>
               </div>
             </div>
@@ -249,56 +265,92 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="outline" onClick={onGoToVault}>
-                <Archive className="w-3.5 h-3.5" />
-                {txt.goToVault}
-              </Button>
-              <Button size="sm" variant="primary" onClick={onRestoreAnother}>
-                {txt.restoreAnother}
-              </Button>
+              {standaloneSfxMode ? (
+                <Button size="sm" variant="primary" onClick={onCloseInstaller}>
+                  {txt.closeInstaller}
+                </Button>
+              ) : (
+                <>
+                  <Button size="sm" variant="outline" onClick={onGoToVault}>
+                    <Archive className="w-3.5 h-3.5" />
+                    {txt.goToVault}
+                  </Button>
+                  <Button size="sm" variant="primary" onClick={onRestoreAnother}>
+                    {txt.restoreAnother}
+                  </Button>
+                </>
+              )}
             </div>
           </div>
 
           {result && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center gap-2.5">
-                <FileCheck2 className="w-4 h-4 text-[var(--color-primary,#00A0FF)] shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-sm font-black tabular-nums">{result.restoredFilesCount}</p>
-                  <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
-                    {txt.filesRestored}
-                  </p>
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center gap-2.5">
+                  <FileCheck2 className="w-4 h-4 text-[var(--color-primary,#00A0FF)] shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-sm font-black tabular-nums">
+                      <BidiValue>{result.restoredFilesCount}</BidiValue>
+                    </p>
+                    <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
+                      {txt.filesRestored}
+                    </p>
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center gap-2.5">
+                  <KeyRound className="w-4 h-4 text-purple-500 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-sm font-black tabular-nums">
+                      <BidiValue>{result.restoredRegistryCount}</BidiValue>
+                    </p>
+                    <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
+                      {txt.registryRestored}
+                    </p>
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center gap-2.5">
+                  <Terminal className="w-4 h-4 text-emerald-500 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-sm font-black tabular-nums">
+                      <BidiValue>{result.updatedEnvCount}</BidiValue>
+                    </p>
+                    <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
+                      {txt.envUpdated}
+                    </p>
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center gap-2.5">
+                  <Link2 className="w-4 h-4 text-sky-500 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-sm font-black tabular-nums">
+                      <BidiValue>{result.createdJunctionsCount ?? 0}</BidiValue>
+                    </p>
+                    <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
+                      {txt.junctionsCreated}
+                    </p>
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center gap-2.5">
+                  <Clock className="w-4 h-4 text-amber-500 shrink-0" />
+                  <div className="min-w-0">
+                    <p className="text-sm font-black tabular-nums">
+                      <BidiValue>{formatDuration(result.durationMs, language)}</BidiValue>
+                    </p>
+                    <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
+                      {txt.duration}
+                    </p>
+                  </div>
                 </div>
               </div>
-              <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center gap-2.5">
-                <KeyRound className="w-4 h-4 text-purple-500 shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-sm font-black tabular-nums">{result.restoredRegistryCount}</p>
-                  <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
-                    {txt.registryRestored}
-                  </p>
+              {result.junctionWarnings && result.junctionWarnings.length > 0 && (
+                <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-[11px] text-amber-800 dark:text-amber-200 space-y-1">
+                  {result.junctionWarnings.map((w, idx) => (
+                    <p key={idx} className="break-words">
+                      • {w}
+                    </p>
+                  ))}
                 </div>
-              </div>
-              <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center gap-2.5">
-                <Terminal className="w-4 h-4 text-emerald-500 shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-sm font-black tabular-nums">{result.updatedEnvCount}</p>
-                  <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
-                    {txt.envUpdated}
-                  </p>
-                </div>
-              </div>
-              <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center gap-2.5">
-                <Clock className="w-4 h-4 text-amber-500 shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-sm font-black tabular-nums">
-                    {formatDuration(result.durationMs, language)}
-                  </p>
-                  <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
-                    {txt.duration}
-                  </p>
-                </div>
-              </div>
+              )}
             </div>
           )}
         </Card>

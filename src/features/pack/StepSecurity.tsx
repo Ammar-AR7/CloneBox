@@ -12,6 +12,7 @@ import {
   FolderOutput,
   Gauge,
   HardDrive,
+  Layers,
   Lock,
   ShieldAlert,
   ShieldCheck,
@@ -22,11 +23,11 @@ import { Badge, Button, Card, Input, PlainTechHint, Switch } from '@/shared/ui';
 import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
-import type { LockingProcessInfo } from '@/types/clonebox';
+import { BidiBytes, BidiSpeed, BidiValue } from '@/shared/utils/format';
+import type { LockingProcessInfo, PackOutputMode } from '@/types/clonebox';
 import {
   buildFallbackCompressionEstimate,
   evaluatePasswordStrength,
-  formatBytes,
   formatDurationSeconds,
   getCompressionProfile,
   getPackCopy,
@@ -53,8 +54,8 @@ interface StepSecurityProps {
   onChangePassword: (pw: string) => void;
   confirmPassword: string;
   onChangeConfirmPassword: (pw: string) => void;
-  exportSfxExe: boolean;
-  onToggleExportSfx: (enabled: boolean) => void;
+  outputMode: PackOutputMode;
+  onChangeOutputMode: (mode: PackOutputMode) => void;
   targetPathsForGuard: string[];
   uncompressedBreakdown?: UncompressedBreakdown;
 }
@@ -72,11 +73,12 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   onChangePassword,
   confirmPassword,
   onChangeConfirmPassword,
-  exportSfxExe,
-  onToggleExportSfx,
+  outputMode,
+  onChangeOutputMode,
   targetPathsForGuard,
   uncompressedBreakdown,
 }) => {
+  const exportSfxExe = outputMode === 'exe_only' || outputMode === 'both';
   const language = useUIStore((s) => s.language);
   const addToast = useJobStore((s) => s.addToast);
   const copy = getPackCopy(language);
@@ -156,11 +158,14 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
       return;
     }
     try {
-      const defaultFile = `${sanitizePackageName(packageName)}.clonebox`;
+      const isExeOnly = outputMode === 'exe_only';
+      const defaultFile = `${sanitizePackageName(packageName)}.${isExeOnly ? 'exe' : 'clonebox'}`;
       const picked = await save({
         title: copy.step3.browseSave,
         defaultPath: outputPath || defaultFile,
-        filters: [{ name: 'CloneBox Package', extensions: ['clonebox'] }],
+        filters: isExeOnly
+          ? [{ name: 'CloneBox Self-Extracting Installer', extensions: ['exe'] }]
+          : [{ name: 'CloneBox Package', extensions: ['clonebox'] }],
       });
       if (picked) {
         onChangeOutputPath(picked);
@@ -332,9 +337,11 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
             >
               <span>{language === 'ar' ? 'سريع (3)' : 'Fast (3)'}</span>
               {fastPreset && (
-                <span className="text-[10px] font-normal opacity-90 tabular-nums">
-                  ~{formatBytes(fastPreset.estimatedOutputBytes)} • ~
-                  {formatDurationSeconds(fastPreset.estimatedSeconds)}
+                <span className="text-[10px] font-normal opacity-90 tabular-nums inline-flex items-center gap-1">
+                  <span>~</span>
+                  <BidiBytes bytes={fastPreset.estimatedOutputBytes} lang={language} />
+                  <span>•</span>
+                  <BidiValue>~{formatDurationSeconds(fastPreset.estimatedSeconds, language)}</BidiValue>
                 </span>
               )}
             </Button>
@@ -346,9 +353,11 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
             >
               <span>{language === 'ar' ? 'متوازن (9)' : 'Balanced (9)'}</span>
               {balancedPreset && (
-                <span className="text-[10px] font-normal opacity-90 tabular-nums">
-                  ~{formatBytes(balancedPreset.estimatedOutputBytes)} • ~
-                  {formatDurationSeconds(balancedPreset.estimatedSeconds)}
+                <span className="text-[10px] font-normal opacity-90 tabular-nums inline-flex items-center gap-1">
+                  <span>~</span>
+                  <BidiBytes bytes={balancedPreset.estimatedOutputBytes} lang={language} />
+                  <span>•</span>
+                  <BidiValue>~{formatDurationSeconds(balancedPreset.estimatedSeconds, language)}</BidiValue>
                 </span>
               )}
             </Button>
@@ -360,9 +369,11 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
             >
               <span>{language === 'ar' ? 'فائق (17)' : 'Ultra (17)'}</span>
               {ultraPreset && (
-                <span className="text-[10px] font-normal opacity-90 tabular-nums">
-                  ~{formatBytes(ultraPreset.estimatedOutputBytes)} • ~
-                  {formatDurationSeconds(ultraPreset.estimatedSeconds)}
+                <span className="text-[10px] font-normal opacity-90 tabular-nums inline-flex items-center gap-1">
+                  <span>~</span>
+                  <BidiBytes bytes={ultraPreset.estimatedOutputBytes} lang={language} />
+                  <span>•</span>
+                  <BidiValue>~{formatDurationSeconds(ultraPreset.estimatedSeconds, language)}</BidiValue>
                 </span>
               )}
             </Button>
@@ -376,16 +387,20 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                 <p className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
                   {language === 'ar' ? 'الحجم المتوقع بعد الضغط' : 'Est. Output Size'}
                 </p>
-                <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)]">
-                  {formatBytes(estimate.selected.estimatedOutputBytes)}
+                <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)] flex flex-wrap items-center gap-1.5">
+                  <BidiBytes bytes={estimate.selected.estimatedOutputBytes} lang={language} />
                   {totalBytes > 0 && (
-                    <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
-                      {' '}
-                      {language === 'ar' ? 'من أصل' : 'of'} {formatBytes(totalBytes)} (
-                      <span className="text-emerald-600 dark:text-emerald-400">
-                        ~{estimate.selected.savingsPercent}%
-                      </span>
-                      )
+                    <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)] inline-flex items-center gap-1">
+                      <span>{language === 'ar' ? 'من أصل' : 'of'}</span>
+                      <BidiBytes bytes={totalBytes} lang={language} />
+                      <BidiValue className="text-emerald-600 dark:text-emerald-400">
+                        (~{estimate.selected.savingsPercent}%)
+                      </BidiValue>
+                    </span>
+                  )}
+                  {exportSfxExe && (
+                    <span className="text-[10px] font-semibold text-[var(--color-primary,#00A0FF)]">
+                      {language === 'ar' ? '+ ~17 م.ب واجهة SFX' : '+ ~17 MB SFX GUI'}
                     </span>
                   )}
                 </p>
@@ -398,10 +413,10 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                 <p className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
                   {language === 'ar' ? 'الوقت التقريبي المتوقع' : 'Est. Duration'}
                 </p>
-                <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)]">
-                  ~ {formatDurationSeconds(estimate.selected.estimatedSeconds)}{' '}
+                <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)] flex flex-wrap items-center gap-1.5">
+                  <BidiValue>~{formatDurationSeconds(estimate.selected.estimatedSeconds, language)}</BidiValue>
                   <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
-                    ({estimate.selected.throughputMbps.toFixed(0)} MB/s)
+                    (<BidiSpeed mbps={estimate.selected.throughputMbps} lang={language} />)
                   </span>
                 </p>
               </div>
@@ -413,30 +428,66 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
           </p>
         </Card>
 
-        <Card className="p-4 sm:p-5 flex flex-col justify-between gap-4">
-          <div className="space-y-3">
+        <Card className="p-4 sm:p-5 flex flex-col justify-between gap-3">
+          <div className="space-y-2.5">
             <div className="flex items-center gap-2">
               <TerminalSquare className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
               <h3 className="text-sm font-bold text-[var(--color-title,#0E284D)]">
                 {copy.step3.sfxTitle}
               </h3>
             </div>
-            <Switch
-              checked={exportSfxExe}
-              onChange={onToggleExportSfx}
-              label={copy.step3.sfxTitle}
-              description={copy.step3.sfxDesc}
-              className="w-full"
-            />
-          </div>
-          <div className="rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/40 px-3 py-2 text-[11px] text-[var(--color-muted,#475E7A)]">
-            {exportSfxExe
-              ? language === 'ar'
-                ? 'سيتم توليد ملف .exe بجانب ملف .clonebox تلقائياً.'
-                : 'A companion .exe will be generated alongside the .clonebox file.'
-              : language === 'ar'
-                ? 'سيتم حفظ حزمة .clonebox فقط (يمكنك تصدير .exe لاحقاً من الخزنة).'
-                : 'Only the .clonebox bundle will be written (SFX can be exported later from Vault).'}
+            <p className="text-xs text-[var(--color-muted,#475E7A)]">{copy.step3.sfxDesc}</p>
+
+            <div className="grid grid-cols-1 gap-2" role="radiogroup" aria-label={copy.step3.sfxTitle}>
+              {(
+                [
+                  {
+                    mode: 'clonebox_only' as PackOutputMode,
+                    title: copy.step3.modeCloneboxTitle,
+                    desc: copy.step3.modeCloneboxDesc,
+                    icon: <FileArchive className="w-4 h-4 text-[var(--color-primary,#00A0FF)] shrink-0" />,
+                  },
+                  {
+                    mode: 'exe_only' as PackOutputMode,
+                    title: copy.step3.modeExeOnlyTitle,
+                    desc: copy.step3.modeExeOnlyDesc,
+                    icon: <TerminalSquare className="w-4 h-4 text-emerald-500 shrink-0" />,
+                  },
+                  {
+                    mode: 'both' as PackOutputMode,
+                    title: copy.step3.modeBothTitle,
+                    desc: copy.step3.modeBothDesc,
+                    icon: <Layers className="w-4 h-4 text-amber-500 shrink-0" />,
+                  },
+                ]
+              ).map((opt) => {
+                const active = outputMode === opt.mode;
+                return (
+                  <button
+                    key={opt.mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => onChangeOutputMode(opt.mode)}
+                    className={`text-start rounded-xl border p-2.5 transition-all flex items-start gap-2.5 ${
+                      active
+                        ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/[0.07] ring-1 ring-[var(--color-primary,#00A0FF)]'
+                        : 'border-[var(--surface-border,#DDE7F3)] hover:border-[#00A0FF]/40'
+                    }`}
+                  >
+                    <div className="mt-0.5">{opt.icon}</div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+                        {opt.title}
+                      </p>
+                      <p className="text-[11px] text-[var(--color-muted,#475E7A)] leading-snug">
+                        {opt.desc}
+                      </p>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </Card>
       </div>

@@ -709,8 +709,8 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     setInputValue(pwInputs[1], 'StrongPass#2026');
     expect(pack.container.textContent).toContain('Very Strong');
 
-    // Toggle SFX .exe export
-    clickEl(findSwitchByLabel(pack.container, 'Export Self-Extracting Installer (.exe)'));
+    // Select Both (.clonebox + .exe) output mode
+    clickEl(findButtonByText(pack.container, 'Both (.clonebox + .exe)'));
 
     // Run Process Guard -> detect dart.exe -> terminate all -> verify clean
     clickEl(findButtonByText(pack.container, 'Check Locking Processes'));

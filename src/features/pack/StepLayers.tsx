@@ -11,7 +11,8 @@ import {
 import { Badge, Button, Card, Input, PlainTechHint, Switch } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
 import type { AppFootprint } from '@/types/clonebox';
-import { formatBytes, getPackCopy, getSafetyMeta } from './utils';
+import { BidiBytes } from '@/shared/utils/format';
+import { buildFallbackCompressionEstimate, getPackCopy, getSafetyMeta } from './utils';
 
 interface StepLayersProps {
   footprints: AppFootprint[];
@@ -28,6 +29,7 @@ interface StepLayersProps {
   onChangeSelectedMemorySubkeys: (next: Record<string, string[]>) => void;
   exclusionGlobs: string[];
   onChangeExclusionGlobs: (globs: string[]) => void;
+  compressionLevel?: number;
 }
 
 export const StepLayers: React.FC<StepLayersProps> = ({
@@ -45,6 +47,7 @@ export const StepLayers: React.FC<StepLayersProps> = ({
   onChangeSelectedMemorySubkeys,
   exclusionGlobs,
   onChangeExclusionGlobs,
+  compressionLevel = 9,
 }) => {
   const language = useUIStore((s) => s.language);
   const copy = getPackCopy(language);
@@ -77,24 +80,37 @@ export const StepLayers: React.FC<StepLayersProps> = ({
     setGlobInput('');
   };
 
-  const estimatedBytes = footprints.reduce((acc, fp) => {
-    let appSum = 0;
-    if (includeRuntime) {
-      appSum += fp.runtimeSizeBytes || 0;
-    }
-    const selectedSubs = new Set(selectedMemorySubkeys[fp.appId] ?? []);
-    for (const mem of fp.memoryItems) {
-      if (selectedSubs.has(mem.subkey)) {
-        appSum += mem.sizeBytes || 0;
+  const { runtimeBytes, memoryBytes, cacheBytes, estimatedBytes } = footprints.reduce(
+    (acc, fp) => {
+      if (includeRuntime) {
+        acc.runtimeBytes += fp.runtimeSizeBytes || 0;
       }
-    }
-    if (includeCache) {
-      for (const c of fp.cachePaths) {
-        appSum += c.sizeBytes || 0;
+      const selectedSubs = new Set(selectedMemorySubkeys[fp.appId] ?? []);
+      for (const mem of fp.memoryItems) {
+        if (selectedSubs.has(mem.subkey)) {
+          acc.memoryBytes += mem.sizeBytes || 0;
+        }
       }
-    }
-    return acc + appSum;
-  }, 0);
+      if (includeCache) {
+        for (const c of fp.cachePaths) {
+          acc.cacheBytes += c.sizeBytes || 0;
+        }
+      }
+      acc.estimatedBytes = acc.runtimeBytes + acc.memoryBytes + acc.cacheBytes;
+      return acc;
+    },
+    { runtimeBytes: 0, memoryBytes: 0, cacheBytes: 0, estimatedBytes: 0 }
+  );
+
+  const estimatedCompressedBytes = buildFallbackCompressionEstimate({
+    totalBytes: estimatedBytes,
+    runtimeBytes,
+    memoryBytes,
+    cacheBytes,
+    level: compressionLevel,
+    encrypted: false,
+    exportSfx: false,
+  }).selected.estimatedOutputBytes;
 
   const allHeavyItems = footprints.flatMap((fp) => {
     const seen = new Set<string>();
@@ -119,9 +135,17 @@ export const StepLayers: React.FC<StepLayersProps> = ({
               {copy.step2.layersTitle}
             </h2>
           </div>
-          <Badge variant="primary" className="tabular-nums">
-            {copy.step2.estTotal}: {formatBytes(estimatedBytes)}
-          </Badge>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="neutral" className="tabular-nums">
+              <span>{copy.step2.estTotal}:</span>{' '}
+              <BidiBytes bytes={estimatedBytes} lang={language} />
+            </Badge>
+            <Badge variant="success" className="tabular-nums">
+              <span>{copy.step2.estCompressed}:</span>{' '}
+              <span>~</span>
+              <BidiBytes bytes={estimatedCompressedBytes} lang={language} />
+            </Badge>
+          </div>
         </div>
 
         <PlainTechHint
@@ -276,7 +300,7 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                               </div>
                             </div>
                             <span className="text-[11px] font-bold tabular-nums text-[var(--color-muted,#475E7A)] shrink-0">
-                              {formatBytes(item.sizeBytes)}
+                              <BidiBytes bytes={item.sizeBytes} lang={language} />
                             </span>
                           </label>
                         );
@@ -332,7 +356,7 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                       </p>
                     </div>
                     <Badge variant="neutral" className="shrink-0 tabular-nums">
-                      {formatBytes(item.sizeBytes)}
+                      <BidiBytes bytes={item.sizeBytes} lang={language} />
                     </Badge>
                   </div>
                 );

@@ -110,6 +110,8 @@ export interface AppFootprint {
   relocationItems: HeavyDirInfo[];
 }
 
+export type PackOutputMode = 'clonebox_only' | 'exe_only' | 'both';
+
 export interface PackConfig {
   packageName: string;
   outputPath: string;
@@ -124,6 +126,7 @@ export interface PackConfig {
   compressionLevel: number;
   password?: string;
   exportSfxExe: boolean;
+  outputMode?: PackOutputMode;
   exclusionGlobs: string[];
   includeRuntimeSnapshot: boolean;
 }
@@ -133,6 +136,8 @@ export interface PackResult {
   sfxPath?: string;
   totalUncompressedBytes: number;
   totalCompressedBytes: number;
+  outputFileBytes?: number;
+  sfxFileBytes?: number;
   compressionRatio: number;
   blockCount: number;
   durationMs: number;
@@ -169,6 +174,8 @@ export interface PackageAppSummary {
   iconBase64?: string;
   recipeId?: string;
   linkedAppIds: string[];
+  originalInstallLocation?: string;
+  memoryPaths?: MemorySubItem[];
 }
 
 export interface RuntimeSnapshot {
@@ -260,6 +267,8 @@ export interface RestoreConfig {
   includeCache: boolean;
   heavyDirOverrides: Record<string, string>;
   installRootOverrides: Record<string, string>;
+  memoryDirOverrides?: Record<string, string>;
+  linkRelocatedPaths?: boolean;
   conflictPolicy: ConflictPolicy;
   updateEnv: boolean;
   rebuildShortcuts: boolean;
@@ -285,6 +294,8 @@ export interface RestoreResult {
   restoredFilesCount: number;
   restoredRegistryCount: number;
   updatedEnvCount: number;
+  createdJunctionsCount?: number;
+  junctionWarnings?: string[];
   rolledBack: boolean;
   rollbackMessage?: string;
   error?: string;
@@ -408,6 +419,7 @@ export interface JobProgressEvent {
   currentItem?: string;
   percent: number;
   processedBytes: number;
+  compressedBytes?: number;
   totalBytes: number;
   speedMbps: number;
   compressionRatio?: number;
@@ -415,6 +427,12 @@ export interface JobProgressEvent {
   done: boolean;
   cancelled: boolean;
   error?: string;
+}
+
+export interface SfxBootstrapInfo {
+  packagePath: string;
+  packageName?: string;
+  encrypted?: boolean;
 }
 
 export interface UacStatus {

@@ -86,6 +86,14 @@ pub fn inspect_reader<R: Read + Seek>(
 
 fn detokenize_manifest_for_preview(manifest: &mut PackageManifest) {
     let ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
+    for app in &mut manifest.apps {
+        if let Some(ref orig) = app.original_install_location {
+            app.original_install_location = Some(detokenize_standard_only(orig, &ctx));
+        }
+        for mem in &mut app.memory_paths {
+            mem.path = detokenize_standard_only(&mem.path, &ctx);
+        }
+    }
     for dir in &mut manifest.heavy_dirs {
         dir.path = detokenize_standard_only(&dir.path, &ctx);
     }
@@ -159,6 +167,7 @@ pub fn verify_package_integrity_with_job(
                         current_item: None,
                         percent: 0.0,
                         processed_bytes,
+                        compressed_bytes: None,
                         total_bytes,
                         speed_mbps: 0.0,
                         compression_ratio: None,
@@ -190,6 +199,7 @@ pub fn verify_package_integrity_with_job(
                     current_item: None,
                     percent: pct.min(99.0),
                     processed_bytes,
+                    compressed_bytes: None,
                     total_bytes,
                     speed_mbps,
                     compression_ratio: None,
@@ -252,6 +262,7 @@ pub fn verify_package_integrity_with_job(
                 current_item: None,
                 percent: 100.0,
                 processed_bytes: total_bytes,
+                compressed_bytes: None,
                 total_bytes,
                 speed_mbps,
                 compression_ratio: None,

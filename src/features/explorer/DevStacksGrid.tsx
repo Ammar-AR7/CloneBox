@@ -28,7 +28,8 @@ import { Badge, Button, Card, EmptyState } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
 import type { DevStack } from '@/types/clonebox';
 import type { InspectTarget } from './FootprintInspectorModal';
-import { formatBytes, getExplorerCopy, getSafetyMeta } from './utils';
+import { BidiBytes } from '@/shared/utils/format';
+import { getExplorerCopy, getSafetyMeta } from './utils';
 
 interface DevStacksGridProps {
   stacks: DevStack[];
@@ -199,7 +200,7 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
 
                 {totalHeavyBytes > 0 && (
                   <Badge variant="neutral" className="shrink-0 tabular-nums">
-                    {formatBytes(totalHeavyBytes)}
+                    <BidiBytes bytes={totalHeavyBytes} lang={language} />
                   </Badge>
                 )}
               </div>
@@ -262,7 +263,7 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
                             </p>
                           </div>
                           <span className="text-[11px] font-bold tabular-nums text-[var(--color-muted,#475E7A)] shrink-0">
-                            {formatBytes(dir.sizeBytes)}
+                            <BidiBytes bytes={dir.sizeBytes} lang={language} />
                           </span>
                         </div>
                       );

@@ -705,6 +705,7 @@ mod tests {
             compression_level: 6,
             password: None,
             export_sfx_exe: false,
+            output_mode: None,
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
         };
@@ -778,6 +779,7 @@ mod tests {
             compression_level: 6,
             password: None,
             export_sfx_exe: false,
+            output_mode: None,
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
         };

@@ -24,7 +24,8 @@ import type {
   PackageLayerType,
   RestoreMode,
 } from '@/types/clonebox';
-import { formatBytes, formatDateTime, restoreTexts } from '../restoreI18n';
+import { BidiBytes, BidiRatio } from '@/shared/utils/format';
+import { formatDateTime, restoreTexts } from '../restoreI18n';
 
 interface Step1PackageModeProps {
   language: SupportedLanguage;
@@ -159,7 +160,8 @@ export const Step1PackageMode: React.FC<Step1PackageModeProps> = ({
               {inspection.blocks.length} {txt.blocksCount}
             </Badge>
             <Badge variant="primary">
-              {txt.fileSize}: {formatBytes(inspection.fileSizeBytes)}
+              <span>{txt.fileSize}:</span>{' '}
+              <BidiBytes bytes={inspection.fileSizeBytes} lang={language} />
             </Badge>
           </div>
         </div>
@@ -186,7 +188,7 @@ export const Step1PackageMode: React.FC<Step1PackageModeProps> = ({
               {txt.totalUncompressed}
             </span>
             <p className="text-xs font-bold mt-1 truncate">
-              {formatBytes(blockStats.totalUncompressed)}
+              <BidiBytes bytes={blockStats.totalUncompressed} lang={language} />
             </p>
           </div>
           <div className="p-2.5 rounded-xl bg-[var(--background,#F3F7FC)]/80 dark:bg-slate-900/50 border border-[var(--surface-border,#DDE7F3)] min-w-0">
@@ -287,7 +289,11 @@ export const Step1PackageMode: React.FC<Step1PackageModeProps> = ({
                         </span>
                       </div>
                       <span className="text-[11px] font-bold tabular-nums shrink-0">
-                        {formatBytes(item.compressed)} / {formatBytes(item.uncompressed)}
+                        <BidiRatio
+                          processed={item.compressed}
+                          total={item.uncompressed}
+                          lang={language}
+                        />
                       </span>
                     </div>
                     <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
@@ -537,7 +543,7 @@ export const Step1PackageMode: React.FC<Step1PackageModeProps> = ({
                               </span>
                               <span>{sub}</span>
                               <span className="opacity-70 tabular-nums">
-                                ({formatBytes(blk.uncompressedSize)})
+                                (<BidiBytes bytes={blk.uncompressedSize} lang={language} />)
                               </span>
                             </button>
                           );

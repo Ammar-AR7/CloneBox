@@ -6,21 +6,19 @@ use clonebox_lib::archive::format::{
 use clonebox_lib::archive::restorer::detect_existing_apps_for_manifest;
 use clonebox_lib::archive::sfx::{self, PayloadSliceReader};
 use clonebox_lib::archive::tokens::{detokenize_config_bytes, detokenize_string, TokenContext};
-use clonebox_lib::models::{ExistingAppStatus, PackageManifest};
+use clonebox_lib::models::{ExistingAppStatus, JobRegistry, PackageManifest};
+use clonebox_lib::{archive, desktop, process_guard};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
-
-const SINGLE_INSTANCE_PORT: u16 = 47839;
 
 struct CliArgs {
     target: Option<PathBuf>,
     password: Option<String>,
     verify_only: bool,
     help: bool,
+    #[allow(dead_code)]
     force_standalone: bool,
     has_cli_action: bool,
 }
@@ -31,6 +29,10 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut verify_only = false;
     let mut help = false;
     let mut force_standalone = false;
+
+    let current_exe_canon = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase());
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -54,6 +56,13 @@ fn parse_args() -> Result<CliArgs, String> {
                 .next()
                 .ok_or_else(|| "--password requires a value".to_string())?;
             password = Some(val);
+        } else if !arg.starts_with('-')
+            && current_exe_canon
+                .as_deref()
+                .map(|exe| exe == arg.trim().trim_matches('"').to_ascii_lowercase())
+                .unwrap_or(false)
+        {
+            // Ignore self-executable path when relaunched via UAC elevation
         } else {
             return Err(format!("Unknown argument: {}", arg));
         }
@@ -349,134 +358,123 @@ where
     })
 }
 
-/// STEP A: Try handing off this SFX `.exe` to a running or installed CloneBox GUI.
-fn try_handoff_to_clonebox_gui(self_exe: &Path) -> bool {
-    let self_str = self_exe.to_string_lossy().to_string();
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SfxBootstrapPayload {
+    package_path: String,
+    package_name: Option<String>,
+    encrypted: bool,
+}
 
-    // 1. Try running CloneBox single-instance TCP IPC first
-    let addr = SocketAddr::from(([127, 0, 0, 1], SINGLE_INSTANCE_PORT));
-    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
-        let msg = format!("OPEN:{}\n", self_str);
-        if stream.write_all(msg.as_bytes()).is_ok() && stream.flush().is_ok() {
-            return true;
-        }
+struct SfxBootstrapState(SfxBootstrapPayload);
+
+#[tauri::command]
+fn get_sfx_bootstrap_info(
+    state: tauri::State<'_, SfxBootstrapState>,
+) -> Option<SfxBootstrapPayload> {
+    Some(state.0.clone())
+}
+
+fn run_tauri_installer_gui(exe_path: &Path) -> Result<(), String> {
+    // Verify embedded CBXSFX01 archive before starting WebView2
+    let (mut reader, _size, is_sfx) = sfx::open_package_reader(exe_path)?;
+    if !is_sfx {
+        return Err("This executable does not contain an embedded CloneBox package payload.".to_string());
     }
-
-    // 2. Locate installed clonebox.exe on disk or in Windows Registry
-    let Some(cb_exe) = find_installed_clonebox_exe(self_exe) else {
-        return false;
+    let (header, index) = format::read_archive_metadata(&mut reader)?;
+    let encrypted = header.is_encrypted();
+    let package_name = if !encrypted {
+        index
+            .blocks
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.key == "manifest.json" || b.layer == "manifest")
+            .and_then(|(i, b)| format::read_block_verified(&mut reader, &header, i, b, None).ok())
+            .and_then(|bytes| serde_json::from_slice::<PackageManifest>(&bytes).ok())
+            .map(|m| m.package_name)
+    } else {
+        None
     };
 
-    std::process::Command::new(cb_exe)
-        .arg(&self_str)
-        .spawn()
-        .is_ok()
-}
+    let bootstrap = SfxBootstrapPayload {
+        package_path: exe_path.to_string_lossy().to_string(),
+        package_name: package_name.clone(),
+        encrypted,
+    };
 
-fn same_path_ci(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
-}
+    let bootstrap_json = serde_json::to_string(&bootstrap)
+        .map_err(|e| format!("Failed to serialize SFX bootstrap payload: {}", e))?;
+    let init_script = format!("window.__CLONEBOX_SFX_BOOTSTRAP__ = {};", bootstrap_json);
 
-fn find_installed_clonebox_exe(self_exe: &Path) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let window_title = match package_name {
+        Some(ref name) if !name.trim().is_empty() => format!("{} — CloneBox Setup", name.trim()),
+        _ => "CloneBox Setup".to_string(),
+    };
 
-    if let Some(dir) = self_exe.parent() {
-        candidates.push(dir.join("clonebox.exe"));
-    }
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(&local_app).join("CloneBox").join("clonebox.exe"));
-        candidates.push(
-            PathBuf::from(&local_app)
-                .join("Programs")
-                .join("CloneBox")
-                .join("clonebox.exe"),
-        );
-    }
-    if let Ok(pf) = std::env::var("ProgramFiles") {
-        candidates.push(PathBuf::from(pf).join("CloneBox").join("clonebox.exe"));
-    }
-    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-        candidates.push(PathBuf::from(pf86).join("CloneBox").join("clonebox.exe"));
-    }
+    let wv2_data_dir =
+        std::env::temp_dir().join(format!("CloneBoxSfxWV2_{}", std::process::id()));
+    let _ = fs::create_dir_all(&wv2_data_dir);
+    let wv2_data_dir_cleanup = wv2_data_dir.clone();
 
-    #[cfg(target_os = "windows")]
-    {
-        use winreg::enums::*;
-        use winreg::RegKey;
+    let mut context = tauri::generate_context!();
+    context.config_mut().app.windows.clear();
 
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        if let Ok(cmd_key) =
-            hkcu.open_subkey(r"Software\Classes\CloneBox.Package\shell\open\command")
-        {
-            if let Ok(cmd) = cmd_key.get_value::<String, _>("") {
-                if let Some(exe) = extract_exe_from_command(&cmd) {
-                    candidates.push(exe);
-                }
+    let job_registry = JobRegistry::new();
+    let builder = tauri::Builder::default()
+        .manage(job_registry)
+        .manage(SfxBootstrapState(bootstrap))
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_os::init())
+        .plugin(tauri_plugin_notification::init())
+        .invoke_handler(tauri::generate_handler![
+            archive::inspect_package,
+            archive::verify_package_integrity,
+            archive::preflight_restore,
+            archive::restore_bundle,
+            archive::health_check_stack,
+            archive::cancel_job,
+            process_guard::check_locking_processes,
+            process_guard::terminate_processes,
+            desktop::get_system_drives,
+            desktop::get_uac_status,
+            desktop::restart_as_admin,
+            desktop::open_in_explorer,
+            get_sfx_bootstrap_info
+        ])
+        .setup(move |app| {
+            let win = tauri::WebviewWindowBuilder::new(
+                app,
+                "main",
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title(&window_title)
+            .inner_size(1060.0, 760.0)
+            .min_inner_size(760.0, 560.0)
+            .center()
+            .data_directory(wv2_data_dir.clone())
+            .initialization_script(&init_script)
+            .build()
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = win.hwnd() {
+                desktop::set_main_window_hwnd(hwnd.0 as isize);
             }
-        }
 
-        for (hive, sub) in [
-            (
-                HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-            ),
-            (
-                HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-            ),
-            (
-                HKEY_CURRENT_USER,
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-            ),
-        ] {
-            let root = RegKey::predef(hive);
-            let Ok(uninst) = root.open_subkey_with_flags(sub, KEY_READ) else {
-                continue;
-            };
-            for key_name in uninst.enum_keys().flatten() {
-                let Ok(entry) = uninst.open_subkey_with_flags(&key_name, KEY_READ) else {
-                    continue;
-                };
-                let Ok(display_name) = entry.get_value::<String, _>("DisplayName") else {
-                    continue;
-                };
-                if !display_name.to_ascii_lowercase().contains("clonebox") {
-                    continue;
-                }
-                if let Ok(loc) = entry.get_value::<String, _>("InstallLocation") {
-                    let trimmed = loc.trim().trim_matches('"');
-                    if !trimmed.is_empty() {
-                        candidates.push(PathBuf::from(trimmed).join("clonebox.exe"));
-                    }
-                }
-                if let Ok(icon) = entry.get_value::<String, _>("DisplayIcon") {
-                    let clean = icon.split(',').next().unwrap_or("").trim().trim_matches('"');
-                    if clean.to_ascii_lowercase().ends_with("clonebox.exe") {
-                        candidates.push(PathBuf::from(clean));
-                    }
-                }
-            }
-        }
-    }
+            let _ = win.show();
+            let _ = win.set_focus();
+            Ok(())
+        });
 
-    for cand in candidates {
-        if cand.is_file() && !same_path_ci(&cand, self_exe) && !sfx::is_sfx_executable(&cand) {
-            return Some(cand);
-        }
-    }
-    None
-}
+    let app = builder
+        .build(context)
+        .map_err(|e| format!("Failed to initialize CloneBox Setup UI: {}", e))?;
+    app.run(|_app_handle, _event| {});
 
-#[cfg(target_os = "windows")]
-fn extract_exe_from_command(cmd: &str) -> Option<PathBuf> {
-    let trimmed = cmd.trim();
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        let end = rest.find('"')?;
-        return Some(PathBuf::from(&rest[..end]));
-    }
-    let first = trimmed.split_whitespace().next()?;
-    Some(PathBuf::from(first))
+    let _ = fs::remove_dir_all(&wv2_data_dir_cleanup);
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -1542,27 +1540,44 @@ fn main() {
         }
     };
 
-    // STEP A: Hand off to installed CloneBox GUI unless --force-standalone was specified
-    if !cli.force_standalone && try_handoff_to_clonebox_gui(&exe_path) {
-        return;
-    }
-
-    // STEP B: Launch sleek native Win32 visual setup wizard (no black console window)
-    #[cfg(target_os = "windows")]
-    {
-        if let Err(err) = win32_wizard::run_visual_wizard(exe_path) {
-            let title: Vec<u16> = "CloneBox SFX Error\0".encode_utf16().collect();
-            let body: Vec<u16> = format!("{}\0", err).encode_utf16().collect();
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                    None,
-                    windows::core::PCWSTR(body.as_ptr()),
-                    windows::core::PCWSTR(title.as_ptr()),
-                    windows::Win32::UI::WindowsAndMessaging::MB_OK
-                        | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
-                );
+    // STEP A: Launch unified standalone Setup Wizard GUI directly (independent of installed CloneBox)
+    if let Err(tauri_err) = run_tauri_installer_gui(&exe_path) {
+        // If embedded payload is missing/corrupt, show crisp native error unless WebView2 itself failed
+        if !sfx::is_sfx_executable(&exe_path) {
+            #[cfg(target_os = "windows")]
+            {
+                let title: Vec<u16> = "CloneBox Setup\0".encode_utf16().collect();
+                let body: Vec<u16> = format!("{}\0", tauri_err).encode_utf16().collect();
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                        None,
+                        windows::core::PCWSTR(body.as_ptr()),
+                        windows::core::PCWSTR(title.as_ptr()),
+                        windows::Win32::UI::WindowsAndMessaging::MB_OK
+                            | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+                    );
+                }
             }
             std::process::exit(1);
+        }
+
+        // STEP B: Fallback to native Win32 setup wizard if WebView2 runtime is unavailable
+        #[cfg(target_os = "windows")]
+        {
+            if let Err(err) = win32_wizard::run_visual_wizard(exe_path) {
+                let title: Vec<u16> = "CloneBox SFX Error\0".encode_utf16().collect();
+                let body: Vec<u16> = format!("{}\0", err).encode_utf16().collect();
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                        None,
+                        windows::core::PCWSTR(body.as_ptr()),
+                        windows::core::PCWSTR(title.as_ptr()),
+                        windows::Win32::UI::WindowsAndMessaging::MB_OK
+                            | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+                    );
+                }
+                std::process::exit(1);
+            }
         }
     }
 
