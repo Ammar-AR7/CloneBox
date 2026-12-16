@@ -696,6 +696,338 @@ fn classify_app_category(name: &str, publisher: &str, uninstall_str: Option<&str
     }
 }
 
+/// Classify an installed Windows application into one of 5 smart explorer filter groups:
+/// `"games"`, `"system"`, `"dev"`, `"media_browsers"`, or `"apps"`.
+pub fn classify_app_group(
+    name: &str,
+    publisher: &str,
+    install_location: &str,
+    recipe_id: Option<&str>,
+) -> String {
+    let hay = format!("{} {} {}", name, publisher, install_location).to_ascii_lowercase();
+
+    let game_markers = [
+        "steam",
+        "steamapps",
+        "epic games",
+        "riot games",
+        "riot vanguard",
+        "valorant",
+        "league of legends",
+        "blizzard",
+        "battle.net",
+        "ubisoft",
+        "electronic arts",
+        "ea app",
+        "origin",
+        "gog galaxy",
+        "xbox",
+        "minecraft",
+        "roblox",
+        "rockstar",
+        "activision",
+        "cd projekt",
+        "hoyoverse",
+        "genshin",
+        "fortnite",
+        "counter-strike",
+        "dota 2",
+        "grand theft auto",
+        "unreal engine",
+        "\\games\\",
+    ];
+    if game_markers.iter().any(|m| hay.contains(m)) {
+        return "games".to_string();
+    }
+
+    let system_markers = [
+        "visual c++",
+        "c++ redistributable",
+        "microsoft .net",
+        ".net runtime",
+        ".net desktop",
+        ".net sdk",
+        "windows sdk",
+        "webview2",
+        "directx",
+        "driver",
+        "nvidia",
+        "amd ",
+        "intel(r)",
+        "realtek",
+        "qualcomm",
+        "vulkan",
+        "openal",
+        "bonjour",
+        "microsoft update",
+        "windows subsystem",
+        "chipset",
+        "physx",
+    ];
+    if system_markers.iter().any(|m| hay.contains(m)) {
+        return "system".to_string();
+    }
+
+    let dev_markers = [
+        "flutter",
+        "dart",
+        "node.js",
+        "nodejs",
+        "node-red",
+        "android studio",
+        "android sdk",
+        "python",
+        "anaconda",
+        "miniconda",
+        "rust",
+        "cargo",
+        "rustup",
+        "visual studio code",
+        "vscode",
+        "visual studio",
+        "jetbrains",
+        "pycharm",
+        "intellij",
+        "webstorm",
+        "clion",
+        "rider",
+        "goland",
+        "docker",
+        "cursor",
+        "windsurf",
+        "antigravity",
+        "postman",
+        "insomnia",
+        "dbeaver",
+        "mysql",
+        "postgresql",
+        "mongodb",
+        "xampp",
+        "wamp",
+        "cmake",
+        "llvm",
+        "mingw",
+        "msys2",
+        "putty",
+        "winscp",
+        "wireshark",
+        "figma",
+        "git ",
+        "git for windows",
+        "jdk",
+        "openjdk",
+        "temurin",
+        "windows terminal",
+        "powershell",
+        "wsl",
+    ];
+    if recipe_id.is_some()
+        || hay.trim() == "git"
+        || dev_markers.iter().any(|m| hay.contains(m))
+    {
+        return "dev".to_string();
+    }
+
+    let media_browser_markers = [
+        "chrome",
+        "edge",
+        "firefox",
+        "brave",
+        "opera",
+        "vivaldi",
+        "arc ",
+        "vlc",
+        "obs studio",
+        "spotify",
+        "discord",
+        "telegram",
+        "whatsapp",
+        "slack",
+        "zoom",
+        "microsoft teams",
+        "adobe",
+        "photoshop",
+        "premiere",
+        "illustrator",
+        "after effects",
+        "blender",
+        "gimp",
+        "audacity",
+        "davinci",
+        "sharex",
+        "potplayer",
+        "internet download manager",
+        "qbittorrent",
+    ];
+    if media_browser_markers.iter().any(|m| hay.contains(m)) {
+        return "media_browsers".to_string();
+    }
+
+    "apps".to_string()
+}
+
+fn is_too_broad_root_dir(norm_path: &str) -> bool {
+    let trimmed = norm_path.trim().trim_end_matches('\\').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() <= 3 {
+        return true;
+    }
+    matches!(
+        trimmed.as_str(),
+        "c:\\windows"
+            | "c:\\windows\\system32"
+            | "c:\\windows\\syswow64"
+            | "c:\\program files"
+            | "c:\\program files (x86)"
+            | "c:\\programdata"
+    )
+}
+
+fn extract_exe_filename_from_icon(display_icon: &str) -> Option<String> {
+    let trimmed = display_icon.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_idx = match trimmed.rfind(',') {
+        Some(idx) if trimmed[idx + 1..].trim().parse::<i32>().is_ok() => &trimmed[..idx],
+        _ => trimmed,
+    };
+    let clean = no_idx.trim().trim_matches('"').trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let fname = std::path::Path::new(clean)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if !fname.ends_with(".exe") {
+        return None;
+    }
+    let generic = [
+        "msiexec.exe",
+        "rundll32.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "explorer.exe",
+        "uninstall.exe",
+        "setup.exe",
+        "updater.exe",
+        "update.exe",
+    ];
+    if generic.contains(&fname.as_str()) || fname.starts_with("unins") {
+        return None;
+    }
+    Some(fname)
+}
+
+pub fn is_app_running(
+    install_location: &str,
+    display_icon: &str,
+    running_paths: &HashSet<String>,
+    running_names: &HashSet<String>,
+) -> bool {
+    let norm_loc = install_location
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if !norm_loc.is_empty() && !is_too_broad_root_dir(&norm_loc) {
+        let prefix = format!("{}\\", norm_loc);
+        if running_paths
+            .iter()
+            .any(|p| p == &norm_loc || p.starts_with(&prefix))
+        {
+            return true;
+        }
+    }
+    if let Some(exe_name) = extract_exe_filename_from_icon(display_icon) {
+        if running_names.contains(&exe_name) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn collect_running_process_snapshot() -> (HashSet<String>, HashSet<String>) {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut paths = HashSet::new();
+    let mut names = HashSet::new();
+
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return (paths, names);
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..end])
+                    .trim()
+                    .to_ascii_lowercase();
+                if !exe_name.is_empty() {
+                    names.insert(exe_name);
+                }
+
+                if entry.th32ProcessID > 4 {
+                    if let Ok(proc_handle) =
+                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID)
+                    {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(
+                            proc_handle,
+                            PROCESS_NAME_FORMAT(0),
+                            PWSTR(buf.as_mut_ptr()),
+                            &mut len,
+                        )
+                        .is_ok()
+                        {
+                            let full_path = String::from_utf16_lossy(&buf[..len as usize])
+                                .replace('/', "\\")
+                                .to_ascii_lowercase();
+                            if !full_path.is_empty() {
+                                paths.insert(full_path);
+                            }
+                        }
+                        let _ = CloseHandle(proc_handle);
+                    }
+                }
+
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+
+    (paths, names)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn collect_running_process_snapshot() -> (HashSet<String>, HashSet<String>) {
+    (HashSet::new(), HashSet::new())
+}
+
 fn clean_install_location(raw: &str, display_icon: &str) -> String {
     let trimmed = raw.trim().trim_matches('"').trim();
     if !trimmed.is_empty() && std::path::Path::new(trimmed).exists() {
@@ -759,6 +1091,8 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
                 r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
             ),
         ];
+
+        let (running_paths, running_names) = collect_running_process_snapshot();
 
         let mut seen_dedup: HashSet<String> = HashSet::new();
         let mut used_ids: HashSet<String> = HashSet::new();
@@ -856,6 +1190,18 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
 
                 let (category, recipe_id) =
                     classify_app_category(&name, &publisher, uninstall_string.as_deref());
+                let app_group = classify_app_group(
+                    &name,
+                    &publisher,
+                    &install_location,
+                    recipe_id.as_deref(),
+                );
+                let is_running = is_app_running(
+                    &install_location,
+                    &display_icon,
+                    &running_paths,
+                    &running_names,
+                );
                 let full_reg_key = format!("{}\\{}\\{}", hive_label, base_path, sub_name);
 
                 apps.push(InstalledApp {
@@ -873,6 +1219,8 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
                     registry_key: Some(full_reg_key),
                     linked_app_ids: Vec::new(),
                     recipe_id,
+                    app_group,
+                    is_running,
                 });
             }
         }
@@ -887,10 +1235,27 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
     for app in &mut apps {
         let lower = app.name.to_ascii_lowercase();
         let mut linked = Vec::new();
-        if lower.contains("android studio") {
+        if lower.contains("flutter") {
             for (other_name, other_id) in &id_by_lower_name {
                 if other_id != &app.id
-                    && (other_name.contains("java")
+                    && (other_name.contains("android studio")
+                        || other_name.contains("android sdk")
+                        || other_name.contains("java")
+                        || other_name.contains("jdk")
+                        || other_name.contains("temurin")
+                        || other_name == "git"
+                        || other_name.starts_with("git ")
+                        || other_name.contains("visual studio code"))
+                {
+                    linked.push(other_id.clone());
+                }
+            }
+        } else if lower.contains("android studio") {
+            for (other_name, other_id) in &id_by_lower_name {
+                if other_id != &app.id
+                    && (other_name.contains("flutter")
+                        || other_name.contains("android sdk")
+                        || other_name.contains("java")
                         || other_name.contains("jdk")
                         || other_name.contains("temurin")
                         || other_name.contains("git"))
@@ -1118,5 +1483,42 @@ mod tests {
         let (hive, sub) = split_hive_and_path(r"HKEY_CURRENT_USER/Software/CloneBox").unwrap();
         assert_eq!(hive, "HKCU");
         assert_eq!(sub, r"Software\CloneBox");
+    }
+
+    #[test]
+    fn classify_app_group_detects_games_system_dev_media_and_general() {
+        assert_eq!(
+            classify_app_group("Counter-Strike 2", "Valve", r"D:\SteamLibrary\steamapps\common\CS2", None),
+            "games"
+        );
+        assert_eq!(
+            classify_app_group("Microsoft Visual C++ 2015-2022 Redistributable", "Microsoft", "", None),
+            "system"
+        );
+        assert_eq!(
+            classify_app_group("Visual Studio Code", "Microsoft", r"C:\Programs\VSCode", Some("vscode")),
+            "dev"
+        );
+        assert_eq!(
+            classify_app_group("OBS Studio", "OBS Project", r"C:\Program Files\obs-studio", None),
+            "media_browsers"
+        );
+        assert_eq!(
+            classify_app_group("Acme Accounting", "Acme", r"C:\Program Files\Acme", None),
+            "apps"
+        );
+    }
+
+    #[test]
+    fn is_app_running_matches_install_dir_or_exe_and_ignores_broad_roots() {
+        let mut paths = HashSet::new();
+        paths.insert(r"c:\program files\mytool\mytool.exe".to_string());
+        let mut names = HashSet::new();
+        names.insert("mytool.exe".to_string());
+        names.insert("msiexec.exe".to_string());
+
+        assert!(is_app_running(r"C:\Program Files\MyTool", "", &paths, &names));
+        assert!(is_app_running("", r"C:\Custom\mytool.exe,0", &paths, &names));
+        assert!(!is_app_running(r"C:\Program Files", r"C:\Windows\System32\msiexec.exe", &paths, &names));
     }
 }

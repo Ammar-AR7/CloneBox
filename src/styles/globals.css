@@ -110,15 +110,24 @@ html {
   background-color: var(--background);
   color: var(--foreground);
   scroll-behavior: smooth;
+  height: 100%;
+  overflow: hidden;
 }
 
 body {
   background-color: var(--background);
   color: var(--foreground);
+  height: 100%;
+  overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
   -webkit-tap-highlight-color: transparent;
   font-family: inherit;
+}
+
+#root {
+  height: 100%;
+  overflow: hidden;
 }
 
 /* Allow text selection in inputs and code/path previews */

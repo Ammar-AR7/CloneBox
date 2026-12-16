@@ -350,7 +350,7 @@ export const PackPage: React.FC = () => {
       </div>
 
       {/* 4-Step Stepper */}
-      <Card className="p-3 sm:p-4">
+      <Card className="p-3 sm:p-4" data-tour="pack-stepper">
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {copy.steps.map((step) => {
             const stepNum = step.id as 1 | 2 | 3 | 4;

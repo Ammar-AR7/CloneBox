@@ -1,5 +1,87 @@
 import type { SupportedLanguage } from '@/core/store/useUIStore';
-import type { RelocationSafety } from '@/types/clonebox';
+import type { InstalledApp, RelocationSafety, SmartAppGroup } from '@/types/clonebox';
+
+export type SmartFilterKey =
+  | 'all'
+  | 'running'
+  | 'games'
+  | 'system'
+  | 'dev'
+  | 'media_browsers'
+  | 'apps'
+  | 'large';
+
+export function resolveSmartAppGroup(app: InstalledApp): SmartAppGroup {
+  if (app.appGroup) return app.appGroup;
+  const hay = `${app.name} ${app.publisher} ${app.installLocation}`.toLowerCase();
+  if (
+    hay.includes('steam') ||
+    hay.includes('epic games') ||
+    hay.includes('riot') ||
+    hay.includes('ubisoft') ||
+    hay.includes('minecraft') ||
+    hay.includes('roblox') ||
+    hay.includes('valorant') ||
+    hay.includes('counter-strike') ||
+    hay.includes('\\games\\')
+  ) {
+    return 'games';
+  }
+  if (
+    hay.includes('visual c++') ||
+    hay.includes('.net') ||
+    hay.includes('webview2') ||
+    hay.includes('directx') ||
+    hay.includes('driver') ||
+    hay.includes('nvidia') ||
+    hay.includes('realtek')
+  ) {
+    return 'system';
+  }
+  if (
+    app.category === 'dev_stack' ||
+    Boolean(app.recipeId) ||
+    hay.includes('flutter') ||
+    hay.includes('node') ||
+    hay.includes('python') ||
+    hay.includes('rust') ||
+    hay.includes('android studio') ||
+    hay.includes('visual studio') ||
+    hay.includes('git') ||
+    hay.includes('docker')
+  ) {
+    return 'dev';
+  }
+  if (
+    hay.includes('chrome') ||
+    hay.includes('edge') ||
+    hay.includes('firefox') ||
+    hay.includes('vlc') ||
+    hay.includes('obs') ||
+    hay.includes('discord') ||
+    hay.includes('telegram') ||
+    hay.includes('spotify')
+  ) {
+    return 'media_browsers';
+  }
+  return 'apps';
+}
+
+export function getSmartGroupLabel(group: SmartAppGroup, lang: SupportedLanguage): string {
+  const isAr = lang === 'ar';
+  switch (group) {
+    case 'games':
+      return isAr ? 'ألعاب' : 'Games';
+    case 'system':
+      return isAr ? 'النظام والتعريفات' : 'System';
+    case 'dev':
+      return isAr ? 'أدوات التطوير' : 'Dev Tools';
+    case 'media_browsers':
+      return isAr ? 'متصفحات ووسائط' : 'Media & Web';
+    default:
+      return isAr ? 'برامج عامة' : 'General';
+  }
+}
 
 export const PACK_HANDOFF_KEY = 'clonebox:pack-handoff';
 export const MOVER_HANDOFF_KEY = 'clonebox:mover-handoff';
@@ -64,20 +146,20 @@ export function getSafetyMeta(
 } {
   if (safety === 'relocatable') {
     return {
-      label: lang === 'ar' ? '🟢 آمن للنقل' : '🟢 Safe to Move',
+      label: lang === 'ar' ? '🟢 ينقل لأي قرص بحرية' : '🟢 Safe to Move Anywhere',
       variant: 'success',
       dot: 'bg-emerald-500',
     };
   }
   if (safety === 'relocatable_with_remap') {
     return {
-      label: lang === 'ar' ? '🟡 يحتاج تحديث ENV' : '🟡 Needs ENV Remap',
+      label: lang === 'ar' ? '🟡 ينقل مع تحديث العنوان تلقائياً' : '🟡 Auto-Updates Paths on Move',
       variant: 'warning',
       dot: 'bg-amber-500',
     };
   }
   return {
-    label: lang === 'ar' ? '🔴 ثابت' : '🔴 Pinned',
+    label: lang === 'ar' ? '🔴 يُفضل إبقاؤه في مكانه' : '🔴 Keep in Default Location',
     variant: 'danger',
     dot: 'bg-rose-500',
   };
@@ -101,6 +183,17 @@ export function getExplorerCopy(lang: SupportedLanguage) {
       installedApps: isAr ? 'البرامج المثبتة' : 'Installed Apps',
       devStacks: isAr ? 'بيئات التطوير' : 'Dev Stacks',
     },
+    smartFilters: {
+      all: isAr ? 'الكل' : 'All',
+      running: isAr ? 'الشغالة الآن' : 'Running Now',
+      games: isAr ? 'الألعاب' : 'Games',
+      system: isAr ? 'برامج النظام' : 'System',
+      dev: isAr ? 'التطوير والبرمجة' : 'Dev Tools',
+      media_browsers: isAr ? 'المتصفحات والوسائط' : 'Media & Web',
+      apps: isAr ? 'برامج عامة' : 'General Apps',
+      large: isAr ? 'حجم كبير (+500MB)' : 'Large (>500MB)',
+    },
+    tableRunningBadge: isAr ? 'شغال الآن' : 'Running',
     toolbar: {
       searchApps: isAr
         ? 'ابحث باسم البرنامج، الناشر، أو المسار...'

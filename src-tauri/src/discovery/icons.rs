@@ -113,7 +113,7 @@ pub fn parse_icon_location(display_icon: &str, install_location: &str) -> Option
     None
 }
 
-fn resize_rgba_nearest_or_bilinear(
+fn resize_rgba_premultiplied(
     src: &[u8],
     src_w: usize,
     src_h: usize,
@@ -123,7 +123,7 @@ fn resize_rgba_nearest_or_bilinear(
     if src_w == dst_w && src_h == dst_h {
         return src.to_vec();
     }
-    if src_w == 0 || src_h == 0 || src.len() < src_w * src_h * 4 {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() < src_w * src_h * 4 {
         return vec![0u8; dst_w * dst_h * 4];
     }
     let mut dst = vec![0u8; dst_w * dst_h * 4];
@@ -144,39 +144,81 @@ fn resize_rgba_nearest_or_bilinear(
             let idx01 = (y1 * src_w + x0) * 4;
             let idx11 = (y1 * src_w + x1) * 4;
 
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let a00 = src[idx00 + 3] as f32 / 255.0;
+            let a10 = src[idx10 + 3] as f32 / 255.0;
+            let a01 = src[idx01 + 3] as f32 / 255.0;
+            let a11 = src[idx11 + 3] as f32 / 255.0;
+
+            let out_a = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11).clamp(0.0, 1.0);
             let dst_idx = (y * dst_w + x) * 4;
-            for c in 0..4 {
-                let v00 = src[idx00 + c] as f32;
-                let v10 = src[idx10 + c] as f32;
-                let v01 = src[idx01 + c] as f32;
-                let v11 = src[idx11 + c] as f32;
-                let top = v00 * (1.0 - fx) + v10 * fx;
-                let bot = v01 * (1.0 - fx) + v11 * fx;
-                let val = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
-                dst[dst_idx + c] = val;
+            if out_a <= 0.001 {
+                dst[dst_idx] = 0;
+                dst[dst_idx + 1] = 0;
+                dst[dst_idx + 2] = 0;
+                dst[dst_idx + 3] = 0;
+            } else {
+                for c in 0..3 {
+                    let premul = (src[idx00 + c] as f32 * a00) * w00
+                        + (src[idx10 + c] as f32 * a10) * w10
+                        + (src[idx01 + c] as f32 * a01) * w01
+                        + (src[idx11 + c] as f32 * a11) * w11;
+                    dst[dst_idx + c] = (premul / out_a).round().clamp(0.0, 255.0) as u8;
+                }
+                dst[dst_idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
     dst
 }
 
-fn encode_rgba_32x32_png_data_uri(rgba: &[u8], width: usize, height: usize) -> Option<String> {
+const MAX_ICON_EDGE: usize = 96;
+
+/// Encode RGBA pixels into a crisp PNG data URI (preserving native resolution up to 96x96
+/// and using premultiplied-alpha downscaling only when larger).
+fn encode_rgba_crisp_png_data_uri(rgba: &[u8], width: usize, height: usize) -> Option<String> {
     if width == 0 || height == 0 || rgba.len() < width * height * 4 {
         return None;
     }
-    let resized = resize_rgba_nearest_or_bilinear(rgba, width, height, 32, 32);
+    let (out_rgba, out_w, out_h) = if width > MAX_ICON_EDGE || height > MAX_ICON_EDGE {
+        let scale = (MAX_ICON_EDGE as f32 / width.max(height) as f32).min(1.0);
+        let tw = ((width as f32 * scale).round() as usize).max(1);
+        let th = ((height as f32 * scale).round() as usize).max(1);
+        (resize_rgba_premultiplied(rgba, width, height, tw, th), tw, th)
+    } else {
+        (rgba.to_vec(), width, height)
+    };
     let mut png_bytes: Vec<u8> = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut png_bytes, 32, 32);
+        let mut encoder = png::Encoder::new(&mut png_bytes, out_w as u32, out_h as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().ok()?;
-        writer.write_image_data(&resized).ok()?;
+        writer.write_image_data(&out_rgba).ok()?;
     }
     Some(format!(
         "data:image/png;base64,{}",
         BASE64_STANDARD.encode(&png_bytes)
     ))
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+extern "system" {
+    fn PrivateExtractIconsW(
+        szFileName: *const u16,
+        nIconIndex: i32,
+        cxIcon: i32,
+        cyIcon: i32,
+        phicon: *mut *mut std::ffi::c_void,
+        piconid: *mut u32,
+        nIcons: u32,
+        flags: u32,
+    ) -> u32;
 }
 
 #[cfg(target_os = "windows")]
@@ -193,32 +235,60 @@ fn extract_via_win32_hicon(path: &Path, icon_index: i32) -> Option<String> {
     let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
 
     unsafe {
-        let mut large_icon = HICON::default();
-        let mut small_icon = HICON::default();
-        let extracted = ExtractIconExW(
-            PCWSTR(wide_path.as_ptr()),
-            icon_index,
-            Some(&mut large_icon),
-            Some(&mut small_icon),
-            1,
-        );
+        let mut chosen = HICON::default();
+        let mut extra_to_destroy: Vec<HICON> = Vec::new();
 
-        let chosen = if !large_icon.0.is_null() {
-            large_icon
-        } else if !small_icon.0.is_null() {
-            small_icon
-        } else {
-            return None;
-        };
+        // Try high-resolution icon extraction first (96px / 64px / 48px) for razor-sharp UI icons
+        for desired_px in [96i32, 64, 48] {
+            let mut raw_hicon: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut icon_id: u32 = 0;
+            let count = PrivateExtractIconsW(
+                wide_path.as_ptr(),
+                icon_index,
+                desired_px,
+                desired_px,
+                &mut raw_hicon,
+                &mut icon_id,
+                1,
+                0,
+            );
+            if count > 0 && count != u32::MAX && !raw_hicon.is_null() {
+                chosen = HICON(raw_hicon);
+                break;
+            }
+        }
 
-        if extracted == 0 || extracted == u32::MAX {
+        if chosen.0.is_null() {
+            let mut large_icon = HICON::default();
+            let mut small_icon = HICON::default();
+            let extracted = ExtractIconExW(
+                PCWSTR(wide_path.as_ptr()),
+                icon_index,
+                Some(&mut large_icon),
+                Some(&mut small_icon),
+                1,
+            );
+
+            if extracted == 0 || extracted == u32::MAX {
+                if !large_icon.0.is_null() {
+                    let _ = DestroyIcon(large_icon);
+                }
+                if !small_icon.0.is_null() {
+                    let _ = DestroyIcon(small_icon);
+                }
+                return None;
+            }
+
             if !large_icon.0.is_null() {
-                let _ = DestroyIcon(large_icon);
+                chosen = large_icon;
+                if !small_icon.0.is_null() {
+                    extra_to_destroy.push(small_icon);
+                }
+            } else if !small_icon.0.is_null() {
+                chosen = small_icon;
+            } else {
+                return None;
             }
-            if !small_icon.0.is_null() {
-                let _ = DestroyIcon(small_icon);
-            }
-            return None;
         }
 
         let mut icon_info = ICONINFO::default();
@@ -328,7 +398,7 @@ fn extract_via_win32_hicon(path: &Path, icon_index: i32) -> Option<String> {
                             }
                         }
 
-                        res = encode_rgba_32x32_png_data_uri(
+                        res = encode_rgba_crisp_png_data_uri(
                             &pixels,
                             width as usize,
                             height as usize,
@@ -350,11 +420,13 @@ fn extract_via_win32_hicon(path: &Path, icon_index: i32) -> Option<String> {
             None
         };
 
-        if !large_icon.0.is_null() {
-            let _ = DestroyIcon(large_icon);
+        if !chosen.0.is_null() {
+            let _ = DestroyIcon(chosen);
         }
-        if !small_icon.0.is_null() {
-            let _ = DestroyIcon(small_icon);
+        for extra in extra_to_destroy {
+            if !extra.0.is_null() {
+                let _ = DestroyIcon(extra);
+            }
         }
 
         result
@@ -371,19 +443,38 @@ fn extract_via_ico_crate(path: &Path) -> Option<String> {
     }
     let file = std::fs::File::open(path).ok()?;
     let icon_dir = ico::IconDir::read(file).ok()?;
+    // Prefer icons closest to 96-256px and 32-bit color depth
     let best = icon_dir
         .entries()
         .iter()
-        .max_by_key(|e| (e.width(), e.bits_per_pixel()))?;
+        .max_by_key(|e| (e.bits_per_pixel(), e.width()))?;
     let image = best.decode().ok()?;
-    encode_rgba_32x32_png_data_uri(
+    encode_rgba_crisp_png_data_uri(
         image.rgba_data(),
         image.width() as usize,
         image.height() as usize,
     )
 }
 
-/// Extract an application icon from `.exe`, `.dll`, or `.ico` into a cached 32x32 RGBA PNG data URI.
+fn extract_via_png_file(path: &Path) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    if ext != "png" {
+        return None;
+    }
+    let raw = std::fs::read(path).ok()?;
+    if raw.len() <= 256 * 1024 && raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(&raw)
+        ));
+    }
+    None
+}
+
+/// Extract an application icon from `.png`, `.ico`, `.exe`, or `.dll` into a cached crisp PNG data URI (up to 96x96).
 pub fn extract_icon_base64(display_icon: &str, install_location: &str) -> Option<String> {
     let cache_key = format!(
         "{}||{}",
@@ -405,6 +496,13 @@ pub fn extract_icon_base64(display_icon: &str, install_location: &str) -> Option
     }
 
     let computed = parse_icon_location(display_icon, install_location).and_then(|(path, idx)| {
+        if let Some(uri) = extract_via_png_file(&path) {
+            return Some(uri);
+        }
+        // For .ico files, decode largest frame via `ico` crate FIRST for full 256px->96px fidelity
+        if let Some(uri) = extract_via_ico_crate(&path) {
+            return Some(uri);
+        }
         #[cfg(target_os = "windows")]
         {
             if let Some(uri) = extract_via_win32_hicon(&path, idx) {
@@ -414,7 +512,7 @@ pub fn extract_icon_base64(display_icon: &str, install_location: &str) -> Option
         #[cfg(not(target_os = "windows"))]
         let _ = idx;
 
-        extract_via_ico_crate(&path)
+        None
     });
 
     {
@@ -433,19 +531,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encode_rgba_32x32_produces_valid_png_data_uri() {
-        let mut rgba = vec![0u8; 16 * 16 * 4];
-        for px in rgba.chunks_exact_mut(4) {
+    fn encode_rgba_crisp_preserves_resolution_up_to_96px_and_downscales_larger() {
+        let mut rgba_64 = vec![0u8; 64 * 64 * 4];
+        for px in rgba_64.chunks_exact_mut(4) {
             px[0] = 0x00;
             px[1] = 0xA0;
             px[2] = 0xFF;
             px[3] = 0xFF;
         }
-        let uri = encode_rgba_32x32_png_data_uri(&rgba, 16, 16).expect("png data uri");
-        assert!(uri.starts_with("data:image/png;base64,"));
-        let b64 = uri.strip_prefix("data:image/png;base64,").unwrap();
-        let raw = BASE64_STANDARD.decode(b64).expect("valid base64");
-        assert_eq!(&raw[..8], b"\x89PNG\r\n\x1a\n");
+        let uri64 = encode_rgba_crisp_png_data_uri(&rgba_64, 64, 64).expect("64x64 png data uri");
+        assert!(uri64.starts_with("data:image/png;base64,"));
+        let raw64 = BASE64_STANDARD
+            .decode(uri64.strip_prefix("data:image/png;base64,").unwrap())
+            .expect("valid base64");
+        assert_eq!(&raw64[..8], b"\x89PNG\r\n\x1a\n");
+        let dec64 = png::Decoder::new(std::io::Cursor::new(&raw64));
+        let info64 = dec64.read_info().expect("png info").info().clone();
+        assert_eq!((info64.width, info64.height), (64, 64));
+
+        let rgba_256 = vec![255u8; 256 * 256 * 4];
+        let uri256 = encode_rgba_crisp_png_data_uri(&rgba_256, 256, 256).expect("256->96 png");
+        let raw256 = BASE64_STANDARD
+            .decode(uri256.strip_prefix("data:image/png;base64,").unwrap())
+            .expect("valid base64");
+        let dec256 = png::Decoder::new(std::io::Cursor::new(&raw256));
+        let info256 = dec256.read_info().expect("png info").info().clone();
+        assert_eq!((info256.width, info256.height), (96, 96));
     }
 
     #[test]

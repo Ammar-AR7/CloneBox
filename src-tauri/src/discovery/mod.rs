@@ -3,7 +3,7 @@ pub mod icons;
 pub mod recipes;
 pub mod registry;
 
-use crate::models::{AppFootprint, DevStack, InstalledApp};
+use crate::models::{AppFootprint, CustomDevStack, DevStack, InstalledApp};
 use std::sync::{Mutex, OnceLock};
 
 static CACHED_APPS: OnceLock<Mutex<Option<Vec<InstalledApp>>>> = OnceLock::new();
@@ -100,4 +100,49 @@ pub async fn inspect_app_footprint(app_ids: Vec<String>) -> Result<Vec<AppFootpr
     tauri::async_runtime::spawn_blocking(move || inspect_app_footprint_sync(&app_ids))
         .await
         .map_err(|e| format!("Failed to inspect app footprint: {}", e))
+}
+
+#[tauri::command]
+pub async fn add_custom_dev_stack(mut stack: CustomDevStack) -> Result<Vec<DevStack>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let clean_name = stack.name.trim().to_string();
+        if clean_name.is_empty() {
+            return Err("Dev stack name cannot be empty".to_string());
+        }
+        stack.name = clean_name;
+        if stack.id.trim().is_empty() {
+            stack.id = format!("custom-{}", registry::make_app_id(&stack.name));
+        }
+        let mut settings = crate::vault::load_settings_default();
+        if let Some(existing) = settings
+            .custom_dev_stacks
+            .iter_mut()
+            .find(|s| s.id.eq_ignore_ascii_case(&stack.id))
+        {
+            *existing = stack;
+        } else {
+            settings.custom_dev_stacks.push(stack);
+        }
+        let settings_path = crate::vault::get_settings_path_in_dir(&crate::vault::get_clonebox_data_dir());
+        crate::vault::save_settings_to_path(&settings, &settings_path)?;
+        Ok(scan_dev_stacks_sync())
+    })
+    .await
+    .map_err(|e| format!("Failed to add custom dev stack: {}", e))?
+}
+
+#[tauri::command]
+pub async fn remove_custom_dev_stack(id: String) -> Result<Vec<DevStack>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target_id = id.trim().to_string();
+        let mut settings = crate::vault::load_settings_default();
+        settings
+            .custom_dev_stacks
+            .retain(|s| !s.id.eq_ignore_ascii_case(&target_id));
+        let settings_path = crate::vault::get_settings_path_in_dir(&crate::vault::get_clonebox_data_dir());
+        crate::vault::save_settings_to_path(&settings, &settings_path)?;
+        Ok(scan_dev_stacks_sync())
+    })
+    .await
+    .map_err(|e| format!("Failed to remove custom dev stack: {}", e))?
 }

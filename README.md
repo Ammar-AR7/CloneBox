@@ -7,10 +7,16 @@
   </p>
 
   <p>
+    <img src="https://img.shields.io/badge/Version-v1.0.0-00A0FF?style=flat-square" alt="Version 1.0.0" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-00A0FF?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Core-Tauri%20v2%20%2B%20Rust-0E284D?style=flat-square&logo=rust" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20TanStack-00A0FF?style=flat-square&logo=react" alt="React 19 + TanStack" />
-    <img src="https://img.shields.io/badge/Tests-56%20Passing%20(40%20Rust%20%2B%2016%20Vitest)-10B981?style=flat-square" alt="56 Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-64%20Passing%20(44%20Rust%20%2B%2020%20Vitest)-10B981?style=flat-square" alt="64 Tests Passing" />
+    <img src="https://img.shields.io/badge/Docs-DOCUMENTATION.md-10B981?style=flat-square" alt="Documentation" />
+  </p>
+
+  <p>
+    <a href="DOCUMENTATION.md">📘 الدليل والتوثيق الشامل (DOCUMENTATION.md)</a>
   </p>
 </div>
 
@@ -18,13 +24,14 @@
 
 ## 🎯 الرؤية والفوائد (Product Vision & Benefits)
 
-**CloneBox** يحل جذرياً معاناة إعادة تهيئة الأجهزة ونقل البرامج وبيئات العمل البرمجية في نظام Windows عبر صيغة حزم مفهرسة ذكية (`.clonebox`) تفصل بين ملفات التشغيل، الذاكرة والإعدادات، الكاش، والريجستري، بدلاً من الحلول التقليدية الجامدة أو باهظة التكلفة.
+**CloneBox** يحل جذرياً معاناة إعادة تهيئة الأجهزة ونقل البرامج وبيئات العمل البرمجية في نظام Windows عبر صيغة حزم مفهرسة ذكية (`.clonebox`) تفصل بين ملفات التشغيل، الذاكرة والإعدادات، الكاش، والريجستري، مع واجهة واضحة تجمع بين البساطة لأي مستخدم والدقة التقنية للمبرمجين.
 
 ### المشكلات التي يعالجها CloneBox
 | المشكلة التقليدية | كيف يعالجها CloneBox |
 | :--- | :--- |
 | **تبعثر ملفات البرامج** بين `Program Files` و`AppData` و`ProgramData` والريجستري والاختصارات | **محلل البصمة العميقة (Deep Footprint Analyzer):** يجمع تلقائياً مجلد التثبيت، بيانات الذاكرة، مفاتيح `HKCU`/`HKLM`، الاختصارات `.lnk`، ومتغيرات البيئة في لقطة واحدة مترابطة. |
-| **تشعب بيئات التطوير** (`Flutter`, `Android SDK`, `Node.js`, `Node-RED`, `Python`, `Rust`, `VS Code`) | **وصفات ذكية ومصفوفة ترابطات:** اكتشاف تلقائي عبر `PATH` و`ENV` مع اقتراح تغليف المكونات المرتبطة كحزمة متكاملة (**Bundle**) وإعادة تعيين `ENV` تلقائياً (`WM_SETTINGCHANGE`). |
+| **تشعب بيئات التطوير** (`Flutter`, `Android Studio`, `Android SDK`, `Gradle`, `Node.js`, `Python`, `Rust`, `VS Code`) | **تكامل مترابط ذكي + بيئات مخصصة:** يربط تلقائياً بين Flutter و`PUB_CACHE` و`~/.gradle` و`Android SDK` و`~/.android`، ويربط **Android Studio ديناميكياً عند وجوده** فقط، مع دعم إضافة **بيئات تطوير مخصصة (`Custom Dev Stacks`)** بالكامل. |
+| **صعوبة الفهم والمصطلحات المعقدة** مثل `NTFS Junction` و`ENV Remap` و`Cache Merge` | **جولة إرشادية تفاعلية + شرح ثنائي المستوى:** جولة Spotlight خطوة بخطوة، ودليل داخلي مبسط، وتلميحات `PlainTechHint` تشرح لكل مستخدم ما الذي سيحدث بلغة بسيطة مع قسم تقني اختياري قابل للطي للمطورين والذكاء الاصطناعي. |
 | **جمود الحزم التقليدية** (فك الكل أو ترك الكل) | **التغليف والفك الطبقي (Modular Layers):** كتل مضغوطة ومفهرسة بشكل مستقل تسمح بفك التشغيل فقط، حقن الذاكرة فقط، تجاهل الكاش، أو **دمج الكاش فقط (Smart Cache Merge)**. |
 | **مخاطر الفشل أو تلف الملفات أثناء النقل/الاستعادة** | **حماية شاملة قبل وأثناء وبعد التنفيذ:** `Preflight Guard`، `Dry-Run`، حارس العمليات المفتوحة، تراجع تلقائي (`Transactional Rollback`)، تحقق `SHA-256` لكل كتلة، وتشفير اختياري `AES-256-GCM`. |
 
@@ -32,69 +39,26 @@
 
 ## ✨ المميزات الأساسية (Core Features)
 
-### 1. الاكتشاف الذكي وبيئات التطوير (`Smart Discovery Engine`)
-- **مسح البرامج المثبتة:** قراءة مفاتيح `Uninstall` في `HKLM` و`WOW6432Node` و`HKCU` مع استخراج الأيقونات الحقيقية من `.exe`/`.ico`/`.dll` وتقدير الأحجام بدقة.
-- **7 وصفات مدمجة لبيئات التطوير (`Dev Stack Recipes`):**
-  - `Flutter` (SDK + `PUB_CACHE` + `.gradle` + الترابط مع Android SDK / JDK / Git)
-  - `Node.js + Node-RED` (`node`, `npm`, `%APPDATA%\npm`, `~/.node-red`)
-  - `Android SDK` (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, `~/.android/debug.keystore`)
-  - `Python` (`python`, `Scripts`, `pip` cache)
-  - `Rust / Cargo` (`.cargo`, `.rustup`, `CARGO_HOME`, `RUSTUP_HOME`)
-  - `VS Code` (`Code\User` settings/keybindings/snippets + `.vscode\extensions` + فصل الكاش)
-  - `Dev Dotfiles & Shell Profile` (`.gitconfig`, `.npmrc`, `Windows Terminal`, PowerShell `$PROFILE`, ولقطة مرجعية لـ `winget` / `npm -g` / `pip freeze`)
-- **تصنيف أمان نقل المسارات (`Relocation Safety Classifier`):**
-  - 🟢 **آمن للنقل (`Relocatable`):** يمكن نقله لأي قرص بحرية.
-  - 🟡 **آمن مع إعادة تعيين (`Relocatable with Remap`):** يحدث المحرك متغيرات البيئة والريجستري وملفات الإعدادات النصية تلقائياً.
-  - 🔴 **ثابت المسار (`Pinned`):** مسارات حساسة يُنصح بإبقائها في موضعها الافتراضي.
+### 1. المستكشف الذكي والفلاتر والأيقونات عالية الدقة (`Smart Discovery Engine`)
+- **فلاتر ذكية للبرامج (`Smart App Filters`):** تصفية فورية بأزرار بعدّادات حية لعرض **الشغالة الآن (`Running Now`)** مع نقطة خضراء حية، **الألعاب (`Games`)**، **برامج النظام والتعريفات (`System`)**، **أدوات التطوير (`Dev Tools`)**، **المتصفحات والوسائط (`Browsers & Media`)**، و**البرامج الضخمة (`>500MB`)**.
+- **أيقونات أوضح حتى `96×96` بكسل:** استخراج الأيقونات الحقيقية من `.png` / `.ico` (أعلى إطار دقة) وWin32 `PrivateExtractIconsW` (`96/64/48px`) مع تنعيم RGBA مسبق الضرب بألفا.
+- **8 وصفات مدمجة لبيئات التطوير + بيئات مخصصة (`Custom Dev Stacks`):**
+  - `Flutter Complete Ecosystem`: SDK + `PUB_CACHE` + `FVM` + `~/.gradle` (`GRADLE_USER_HOME`) + `Android SDK` (`ANDROID_HOME`) + `~/.android` (`AVDs` و`debug.keystore`) + الترابط الديناميكي مع **Android Studio** إن كان مثبتاً.
+  - `Android Studio & JDK / AVD` (يرصد مجلدات `AndroidStudio*` تلقائياً دون خلط ملفات Chrome).
+  - `Node.js & Node-RED` (`npm`, `%APPDATA%\npm`, `~/.node-red`, `pnpm`)، `Android SDK & Gradle`، `Python & Pip/uv`، `Rust & Cargo`، `Visual Studio Code`، و`Developer Dotfiles & Terminal`.
+  - **بيئات التطوير المخصصة:** أضف أي بيئة عمل خاصة بك، عدّلها أو احذفها، انقلها بين الأقراص، أو غلّفها في `.clonebox`.
+- **تصنيف أمان نقل المسارات (`Relocation Safety`):** 🟢 آمن للنقل | 🟡 آمن مع تحديث `ENV`/الريجستري | 🔴 مثبّت في مساره.
 
-### 2. التغليف الطبقي ومعالج "نكست نكست" (`Modular Packaging & Next-Next Wizard`)
-- **فصل الطبقات داخل الحزمة:** `runtime`، `memory.<subkey>` (اختيار جزئي لعناصر الذاكرة)، `cache`، `registry`، `env`، `shortcuts`.
-- **ضغط مرن ومتعدد المستويات:** مستويات `1–9` عبر `flate2` (سرعة عالية) ومستويات `10–19` عبر `brotli` (نسبة ضغط أعلى)، مع فلترة ذكية للملفات المؤقتة (`glob`) وحماية من حلقات `NTFS Junctions / Symlinks`.
-- **تشفير اختياري قوي:** حماية الحزم بكلمة مرور عبر `AES-256-GCM` واشتقاق مفاتيح `PBKDF2-HMAC-SHA256` (100,000 دورة) مع مسح المفاتيح من الذاكرة (`zeroize`).
-- **معالج التثبيت السهل (`Next-Next Wizard`):** تعديل مسارات المجلدات الثقيلة فقط مع معاينة فورية لتغييرات متغيرات البيئة (`ENV Preview`)، إعادة كتابة المسارات داخل `.json`/`.ini`/`.cfg`/`.xml`/`.npmrc`/`.toml`/`.env`، إعادة بناء اختصارات `.lnk`، وبث `WM_SETTINGCHANGE` لتفعيل `PATH` فوراً دون إعادة تشغيل.
-- **دمج الكاش الذكي (`Smart Cache Merge`):** الوصول العشوائي لكتلة `.cache` فقط عبر `index.json` لتعويض الملفات المحذوفة دون الكتابة فوق الملفات الأحدث.
-- **تصدير كمثبّت ذاتي (`Self-Extracting .exe`):** دمج الحزمة مع مشغل Rust مستقل (`clonebox-sfx-stub`) بلاحقة `CBXSFX01` لتعمل الحزمة على أي جهاز Windows حتى بدون تثبيت CloneBox.
+### 2. واجهة مريحة، قائمة جانبية ثابتة، وجولة تعريفية
+- **قائمة جانبية وشريط علوي ثابتان:** التمرير يحدث داخل محتوى الصفحة فقط (`#clonebox-main-scroll`) دون تحرك القائمة الجانبية.
+- **جولة إرشادية تفاعلية (`Guided Tour`) + الدليل المبسط:** جولة سريعة أو كاملة تسلط الضوء على كل شاشة مع إمكانية إعادة تشغيلها في أي وقت من الشريط العلوي أو الإعدادات، إضافةً إلى شروحات يومية مبسطة داخل المعالجات مع تفاصيل تقنية قابلة للفتح عند الحاجة.
 
-### 3. الصيانة، ناقل الأقراص، وتكامل Windows الأصلي
-- **ناقل الأقراص المحلي (`Local Drive Mover`):** نقل البرامج أو مجلدات الكاش الضخمة بين الأقراص (مثل `C:` ← `D:`) مع تحقق `SHA-256` لكل ملف عبر استراتيجيتين: إنشاء `NTFS Directory Junction` أو تحديث الريجستري و`ENV`.
-- **الحذف النظيف (`Clean Purge`):** إزالة شاملة للبرنامج وآثاره في `AppData` والريجستري مع خيار أخذ نسخة احتياطية قبل الحذف.
-- **تكامل Windows الاحترافي:**
-  - **منع تكرار الفتح (`Single Instance IPC`):** عبر منفذ `127.0.0.1:47839` لرفع النافذة المفتوحة وتمرير ملف `.clonebox` عند النقر المزدوج عليه.
-  - **ربط امتداد `.clonebox` في الريجستري (`File Association`)** لفتح الحزم مباشرة في معالج الاستعادة.
-  - **حارس العمليات المفتوحة (`Running Process Guard`):** كشف العمليات التي تقفل المجلدات المستهدفة عبر `Toolhelp32` و`Windows Restart Manager` مع إغلاق آمن بضغطة زر.
-  - **شريط التقدم على شريط المهام (`ITaskbarList3`)** + **صينية النظام (`System Tray`)** + **إشعارات WinRT Action Center الأصلية** + **الرفع الذكي لصلاحيات المسؤول (`UAC Elevation`)**.
-- **واجهة حديثة بوضع فاتح افتراضي (`Light Mode`):** مبنية بألوان شعار CloneBox (`#00A0FF`) مع استوديو ألوان كامل، موازنة تباين تلقائية بمعيار `WCAG AAA/AA`، ودعم ثنائي اللغة (`العربية RTL` / `English LTR`) وخطوط `Cairo` / `Tajawal` / `Almarai` / `Inter` / `Roboto` / `Plus Jakarta Sans`.
+### 3. التغليف الطبقي ومعالج "نكست نكست" وناقل الأقراص وتكامل Windows
+- **التغليف الطبقي:** فصل `runtime`، `memory.<subkey>`، `cache`، `registry`، `env`، `shortcuts` بضغط `flate2` (`1–9`) و`brotli` (`10–19`)، تشفير اختياري `AES-256-GCM` (`PBKDF2-HMAC-SHA256` + `zeroize`)، وتصدير كمثبّت ذاتي **`.exe` (`CBXSFX01`)**.
+- **ناقل الأقراص المحلي والحذف النظيف:** نقل البرامج ومجلدات الكاش الثقيلة بين الأقراص (`C:` ← `D:`) عبر `NTFS Directory Junction` أو تحديث الريجستري و`ENV` مع تحقق `SHA-256`، وحارس العمليات المقفولة (`Process Guard`).
+- **تكامل Windows الأصلي:** منع فتح التطبيق أكثر من مرة (`Single Instance IPC 127.0.0.1:47839`)، ربط امتداد `.clonebox`، شريط التقدم على شريط المهام (`ITaskbarList3`)، صينية النظام (`System Tray`)، إشعارات `WinRT`، والرفع الذكي لصلاحيات `UAC`.
 
----
-
-## 🗂️ خريطة الشاشات (Application Screens)
-
-1. **المستكشف (`/`):** تبويب البرامج المثبتة (`TanStack Table + Virtual`) وتبويب بيئات التطوير، تحديد متعدد، ومفتش البصمة العميق.
-2. **معالج التغليف (`/pack`):** معالج من 4 خطوات (المكونات والترابطات ← الطبقات والمسارات ← الأمان والتشفير/SFX ← التقدم الحي).
-3. **معالج الاستعادة و"نكست نكست" (`/restore`):** سحب وإفلات `.clonebox`، أوضاع الفك الأربعة، معاينة `ENV`، فحص `Preflight` و`Dry-Run`، التنفيذ مع `Rollback`، وفحص الجاهزية بعد الفك.
-4. **خزنة الحزم (`/vault`):** إدارة الحزم المحلية، معاينة الطبقات، التحقق من سلامة `SHA-256`، والتصدير كـ `.exe`.
-5. **ناقل الأقراص والسجلات (`/mover`):** مؤشر مساحة الأقراص، النقل المحلي، الحذف النظيف، وسجل العمليات الدائم مع التصدير (`JSON` / `CSV`).
-6. **الإعدادات والمظهر (`/settings`):** استوديو الألوان والتباين، اللغة والخطوط، مسارات الخزنة، ضغط الحزم، فلاتر الاستبعاد، وربط امتداد `.clonebox`.
-
----
-
-## 📦 مواصفات صيغة الحزمة `.clonebox`
-
-```text
-package.clonebox
-├── Header (32 bytes)         # "CLONEBX1" + format_version + flags + index_offset + index_length
-├── Crypto Header (optional)  # 16B PBKDF2 salt + 12B base AES-GCM nonce
-├── Layer Blocks              # كتل مستقلة مضغوطة (flate2 / brotli) ومؤمنة بـ SHA-256 واختيارياً AES-256-GCM
-│   ├── <app_id>.runtime
-│   ├── <app_id>.memory.<subkey>
-│   ├── <app_id>.cache
-│   ├── <app_id>.registry     # مفاتيح HKCU/HKLM بمسارات مرمّزة ({{USER_PROFILE}}, {{INSTALL_ROOT:...}})
-│   ├── <app_id>.env          # متغيرات البيئة (PATH, ANDROID_HOME, PUB_CACHE...)
-│   ├── <app_id>.shortcuts    # تعريفات الاختصارات لإعادة بنائها نظيفاً
-│   ├── icon.<app_id>
-│   └── manifest.json
-└── index.json                # فهرس الإزاحات (byte offsets) للوصول العشوائي لأي طبقة
-```
+> للتفاصيل المعمارية الكاملة ومواصفات الصيغة الثنائية وجدول الـ 33 أمر IPC راجع [**DOCUMENTATION.md**](DOCUMENTATION.md).
 
 ---
 
@@ -103,47 +67,34 @@ package.clonebox
 | الطبقة | التقنيات المستخدمة |
 | :--- | :--- |
 | **Desktop Core** | Tauri `2.x`, Rust (`edition 2021`), `windows 0.62`, `winreg 0.56`, `tokio` |
+| **Discovery & Graphics** | Win32 Registry + `Toolhelp32` + `PrivateExtractIconsW`, `png`, `ico` |
 | **Archive & Security** | `flate2`, `brotli`, `ring` (`AES-256-GCM` + `PBKDF2-HMAC-SHA256`), `sha2`, `zeroize`, `walkdir`, `glob` |
 | **Frontend Framework** | React `19`, TypeScript `5.7`, Vite `8`, Tailwind CSS `3.4`, Lucide Icons |
 | **State & Data** | `@tanstack/react-router`, `@tanstack/react-query`, `@tanstack/react-table`, `@tanstack/react-virtual`, `zustand`, `zod` |
-| **Testing** | `vitest` + `jsdom` (Frontend Unit & UI Flows), `cargo test` (Rust Unit + Isolated E2E Simulations) |
+| **Testing** | `vitest` + `jsdom` (Frontend Unit & Flow Simulations), `cargo test` (Rust Unit + Isolated E2E Simulations) |
 
 ---
 
 ## 🚀 التشغيل، الاختبار، والبناء (Getting Started)
 
-### المتطلبات
-- **Windows 10 / 11** مع **Microsoft Edge WebView2**
-- **Node.js 22+** و **Rust (`rustc` / `cargo`)**
-
-### التثبيت والتشغيل التطويري
 ```powershell
+# التثبيت والتشغيل التطويري
 npm install
 npm run tauri dev
-```
 
-### تشغيل الاختبارات الشاملة (`56` اختباراً)
-```powershell
-# فحص الأنواع وبناء الواجهة
-npm run type-check
+# التحقق من الأنواع، الاختبارات، والبناء
+npx tsc --noEmit
+npm run test
 npm run build
 
-# اختبارات الواجهة وتدفقات المستخدم (16 اختباراً عبر Vitest)
-npm run test
-
-# اختبارات محرك Rust للوحدات + 7 اختبارات محاكاة End-to-End معزولة (40 اختباراً)
+# اختبارات Rust + بناء مشغل SFX وبناء النسخة التنفيذية (Offline-safe)
 cd src-tauri
-cargo test
-```
-
-### بناء النسخة النهائية (`Release Build`)
-```powershell
-# بناء مشغل التثبيت الذاتي SFX ثم بناء التطبيق التنفيذي الرئيسي
-cd src-tauri
-cargo build --release --bin clonebox-sfx-stub
+cargo test --offline
+cargo build --offline --release --bin clonebox-sfx-stub
 cd ..
-npx tauri build --no-bundle
+npx tauri build --no-bundle -- --offline
 ```
+
 تُنتج الملفات التنفيذية النهائية في:
 - `src-tauri/target/release/clonebox.exe`
 - `src-tauri/target/release/clonebox-sfx-stub.exe`

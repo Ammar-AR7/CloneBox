@@ -15,7 +15,7 @@ import {
   Terminal,
   XCircle,
 } from 'lucide-react';
-import { Badge, Button, Card, ProgressBar, cn } from '@/shared/ui';
+import { Badge, Button, Card, PlainTechHint, ProgressBar, cn } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type { ConflictPolicy, PreflightReport } from '@/types/clonebox';
 import { formatBytes, restoreTexts } from '../restoreI18n';
@@ -115,6 +115,16 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
           {txt.rerunBtn}
         </Button>
       </Card>
+
+      <PlainTechHint
+        isRtl={language === 'ar'}
+        plain={
+          language === 'ar'
+            ? 'هذا الفحص التجريبي يتأكد قبل أن يلمس أي ملف أن القرص يكفي، وأن البرامج غير مفتوحة، وهل تحتاج صلاحية مسؤول أم لا — تماماً مثل فحص أمان قبل بدء العمل.'
+            : 'This dry-run safety check verifies free disk space, ensures no target app is currently running, and checks if Admin permission is needed — before a single file is touched.'
+        }
+        tech="Dry-run preflight audits CPU arch compatibility, per-drive required vs free bytes, open process file locks via CreateToolhelp32Snapshot + QueryFullProcessImageNameW, UAC token privilege elevation, and atomic rollback policy (Skip / OverwriteWithBackup / MergeNewer)."
+      />
 
       {/* UAC Admin Warning Banner */}
       {report.requiresAdmin && !report.isAdmin && (

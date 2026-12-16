@@ -588,7 +588,7 @@ export const RestorePage: React.FC = () => {
   return (
     <div className="space-y-5 min-w-0">
       {/* Page Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3" data-tour="restore-header">
         <div className="min-w-0">
           <h1 className="text-lg sm:text-xl font-extrabold text-[var(--color-title,#0E284D)]">
             {t.pages.restore.title}

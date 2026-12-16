@@ -4,7 +4,9 @@ import { open } from '@tauri-apps/plugin-dialog';
 import {
   Archive,
   Bell,
+  BookOpen,
   CheckCircle2,
+  Compass,
   Cpu,
   FileCheck2,
   FolderOpen,
@@ -26,6 +28,7 @@ import { Badge, Button, Card, Input, Switch } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
+import { useTourStore } from '@/features/tour';
 import type { AppSettings } from '@/types/clonebox';
 
 const DEFAULT_FALLBACK_SETTINGS: AppSettings = {
@@ -695,6 +698,54 @@ export const EngineIntegrationPanel: React.FC = () => {
         </div>
       </Card>
 
+      {/* Guided Tour & Simple Guide Card */}
+      <Card className="p-4 sm:p-5 space-y-3" data-tour="settings-tour-card">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-[#00A0FF]/12 border border-[#00A0FF]/25 flex items-center justify-center text-[var(--color-primary,#00A0FF)] shrink-0">
+              <Compass className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-extrabold text-[var(--color-title,#0E284D)]">
+                {isRtl ? 'الجولة الإرشادية والدليل المبسط' : 'Guided Tour & Simple Guide'}
+              </h3>
+              <p className="text-xs text-[var(--color-muted,#475E7A)] mt-0.5 leading-relaxed">
+                {isRtl
+                  ? 'شاهد شرحاً خطوة بخطوة لكل شاشات CloneBox بلغة سهلة بدون تعقيد تقني، مع إمكانية فتح الدليل المصوّر في أي وقت.'
+                  : 'Replay the interactive step-by-step spotlight tour or open the plain-language guide anytime.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => useTourStore.getState().openGuideModal()}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>{isRtl ? 'الدليل المبسط' : 'Simple Guide'}</span>
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => useTourStore.getState().replayTour('quick')}
+            >
+              <Compass className="w-3.5 h-3.5" />
+              <span>{isRtl ? 'جولة سريعة' : 'Quick Tour'}</span>
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => useTourStore.getState().replayTour('full')}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{isRtl ? 'الجولة الكاملة' : 'Full Tour'}</span>
+            </Button>
+          </div>
+        </div>
+      </Card>
+
       {/* About CloneBox Card */}
       <Card className="p-4 sm:p-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -712,7 +763,7 @@ export const EngineIntegrationPanel: React.FC = () => {
                 <h3 className="text-sm font-extrabold text-[var(--color-title,#0E284D)]">
                   CloneBox Desktop
                 </h3>
-                <Badge variant="primary">v0.1.0</Badge>
+                <Badge variant="primary">v1.0.0</Badge>
               </div>
               <p className="text-xs text-[var(--color-muted,#475E7A)] mt-0.5">
                 {isRtl

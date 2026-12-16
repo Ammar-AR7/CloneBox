@@ -77,6 +77,13 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
         .filter(|g| !g.is_empty())
         .collect();
 
+    let mut seen_custom_ids = HashSet::new();
+    settings.custom_dev_stacks.retain(|s| {
+        let id = s.id.trim();
+        let name = s.name.trim();
+        !id.is_empty() && !name.is_empty() && seen_custom_ids.insert(id.to_ascii_lowercase())
+    });
+
     settings
 }
 
@@ -535,6 +542,7 @@ mod tests {
             close_to_tray: true,
             enable_notifications: false,
             custom_exclusion_globs: vec!["*.tmp".to_string(), " ".to_string()],
+            custom_dev_stacks: Vec::new(),
         };
 
         let saved = save_settings_to_path(&updated, &settings_path).expect("save settings");

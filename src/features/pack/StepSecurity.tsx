@@ -13,7 +13,7 @@ import {
   Skull,
   TerminalSquare,
 } from 'lucide-react';
-import { Badge, Button, Card, Input, Switch } from '@/shared/ui';
+import { Badge, Button, Card, Input, PlainTechHint, Switch } from '@/shared/ui';
 import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
@@ -284,6 +284,16 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
             {copy.step3.securityTitle}
           </h3>
         </div>
+
+        <PlainTechHint
+          isRtl={language === 'ar'}
+          plain={
+            language === 'ar'
+              ? 'وضع كلمة مرور يحمي إعداداتك وحساباتك بحيث لا يستطيع أحد فتح الحزمة بدونها. أما خيار SFX فيحول الحزمة إلى ملف .exe يشتغل بنقرتين على أي ويندوز حتى لو لم يكن CloneBox مثبتاً.'
+              : 'Adding a password locks your settings & tokens so nobody else can inspect or unpack the bundle. Enabling SFX turns the archive into a standalone .exe installer that runs with a double-click.'
+          }
+          tech="Encryption uses PBKDF2-HMAC-SHA256 key derivation + authenticated AES-256-GCM (CBXE chunks). Self-Extracting .exe appends the .clonebox payload + magic trailer CBXSFX01 onto clonebox-sfx-stub.exe."
+        />
 
         <Switch
           checked={encryptWithPassword}

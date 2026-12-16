@@ -1,4 +1,5 @@
 export type AppCategory = 'app' | 'dev_stack' | 'portable';
+export type SmartAppGroup = 'games' | 'system' | 'dev' | 'media_browsers' | 'apps';
 export type RelocationSafety = 'relocatable' | 'relocatable_with_remap' | 'pinned';
 export type RestoreMode = 'full' | 'custom' | 'memory_only' | 'cache_merge';
 export type ConflictPolicy = 'skip' | 'overwrite_with_backup' | 'merge_newer';
@@ -19,6 +20,8 @@ export interface InstalledApp {
   registryKey?: string;
   linkedAppIds: string[];
   recipeId?: string;
+  appGroup?: SmartAppGroup;
+  isRunning?: boolean;
 }
 
 export interface HeavyDirInfo {
@@ -51,6 +54,19 @@ export interface DevStack {
   envVars: EnvVarEntry[];
   linkedStackIds: string[];
   iconKey: string;
+  isCustom?: boolean;
+}
+
+export interface CustomDevStack {
+  id: string;
+  name: string;
+  description: string;
+  rootPath: string;
+  heavyDirs: HeavyDirInfo[];
+  envVarNames: string[];
+  registryKeys: string[];
+  linkedStackIds: string[];
+  iconKey?: string;
 }
 
 export interface MemorySubItem {
@@ -369,6 +385,7 @@ export interface AppSettings {
   closeToTray: boolean;
   enableNotifications: boolean;
   customExclusionGlobs: string[];
+  customDevStacks?: CustomDevStack[];
 }
 
 export interface JobProgressEvent {

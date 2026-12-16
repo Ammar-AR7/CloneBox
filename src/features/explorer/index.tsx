@@ -1,10 +1,17 @@
 import React, { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import {
+  Activity,
+  AppWindow,
   Boxes,
   CheckSquare,
+  Code2,
+  Cpu,
   Database,
+  Gamepad2,
+  Globe,
+  HardDrive,
   Layers,
   PackagePlus,
   RefreshCw,
@@ -14,12 +21,20 @@ import {
 import { Badge, Button, Card, Input } from '@/shared/ui';
 import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
+import { useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
-import type { AppCategory, DevStack, InstalledApp } from '@/types/clonebox';
+import type { AppCategory, CustomDevStack, DevStack, InstalledApp } from '@/types/clonebox';
 import { InstalledAppsTable } from './InstalledAppsTable';
 import { DevStacksGrid } from './DevStacksGrid';
 import { FootprintInspectorModal, type InspectTarget } from './FootprintInspectorModal';
-import { getExplorerCopy, writeMoverHandoff, writePackHandoff } from './utils';
+import { CustomDevStackModal } from './CustomDevStackModal';
+import {
+  getExplorerCopy,
+  resolveSmartAppGroup,
+  writeMoverHandoff,
+  writePackHandoff,
+  type SmartFilterKey,
+} from './utils';
 
 type ExplorerTab = 'apps' | 'stacks';
 type SortOption = 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc';
@@ -31,15 +46,48 @@ export const ExplorerPage: React.FC = () => {
   const t = getTranslations(language);
   const copy = getExplorerCopy(language);
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const addToast = useJobStore((s) => s.addToast);
   const isDesktopRuntime = isTauriRuntime();
 
   const [activeTab, setActiveTab] = useState<ExplorerTab>('apps');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+  const [smartFilter, setSmartFilter] = useState<SmartFilterKey>('all');
   const [stackFilter, setStackFilter] = useState<StackFilter>('all');
   const [sortOption, setSortOption] = useState<SortOption>('size_desc');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
+  const [customModalOpen, setCustomModalOpen] = useState(false);
+
+  const addCustomStackMutation = useMutation({
+    mutationFn: (stack: CustomDevStack) => cloneboxApi.addCustomDevStack({ stack }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['explorer', 'dev-stacks'], updated);
+      addToast({
+        title: language === 'ar' ? 'تمت إضافة البيئة المخصصة' : 'Custom stack added',
+        variant: 'success',
+      });
+    },
+    onError: (err) => {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    },
+  });
+
+  const removeCustomStackMutation = useMutation({
+    mutationFn: (id: string) => cloneboxApi.removeCustomDevStack({ id }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['explorer', 'dev-stacks'], updated);
+      addToast({
+        title: language === 'ar' ? 'تم حذف البيئة المخصصة' : 'Custom stack removed',
+        variant: 'info',
+      });
+    },
+  });
 
   const appsQuery = useQuery({
     queryKey: ['explorer', 'installed-apps'],
@@ -67,10 +115,42 @@ export const ExplorerPage: React.FC = () => {
     return map;
   }, [apps, stacks]);
 
+  const smartFilterCounts = useMemo(() => {
+    const counts: Record<SmartFilterKey, number> = {
+      all: apps.length,
+      running: 0,
+      games: 0,
+      system: 0,
+      dev: 0,
+      media_browsers: 0,
+      apps: 0,
+      large: 0,
+    };
+    const largeBytes = 500 * 1024 * 1024;
+    for (const app of apps) {
+      if (app.isRunning) counts.running += 1;
+      if ((app.estimatedSizeBytes || 0) >= largeBytes) counts.large += 1;
+      const g = resolveSmartAppGroup(app);
+      counts[g] += 1;
+    }
+    return counts;
+  }, [apps]);
+
   const filteredApps = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const largeBytes = 500 * 1024 * 1024;
     const filtered = apps.filter((app) => {
       if (categoryFilter !== 'all' && app.category !== categoryFilter) {
+        return false;
+      }
+      if (smartFilter === 'running' && !app.isRunning) return false;
+      if (smartFilter === 'large' && (app.estimatedSizeBytes || 0) < largeBytes) return false;
+      if (
+        smartFilter !== 'all' &&
+        smartFilter !== 'running' &&
+        smartFilter !== 'large' &&
+        resolveSmartAppGroup(app) !== smartFilter
+      ) {
         return false;
       }
       if (!q) return true;
@@ -95,7 +175,7 @@ export const ExplorerPage: React.FC = () => {
           return (b.estimatedSizeBytes || 0) - (a.estimatedSizeBytes || 0);
       }
     });
-  }, [apps, searchQuery, categoryFilter, sortOption]);
+  }, [apps, searchQuery, categoryFilter, smartFilter, sortOption]);
 
   const filteredStacks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -163,6 +243,16 @@ export const ExplorerPage: React.FC = () => {
     void navigate({ to: '/pack' });
   };
 
+  const handleMoveStack = (stack: DevStack) => {
+    writeMoverHandoff({
+      appId: stack.id,
+      sourcePath: stack.rootPath || stack.heavyDirs[0]?.path || '',
+      registryKeys: [],
+      envVarNames: stack.envVars.map((e) => e.name),
+    });
+    void navigate({ to: '/mover' });
+  };
+
   const handleRefresh = () => {
     if (activeTab === 'apps') {
       void appsQuery.refetch();
@@ -194,7 +284,10 @@ export const ExplorerPage: React.FC = () => {
         </div>
 
         {/* Tab Switcher */}
-        <div className="inline-flex items-center p-1 rounded-2xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] self-start sm:self-auto shrink-0">
+        <div
+          data-tour="explorer-tabs"
+          className="inline-flex items-center p-1 rounded-2xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] self-start sm:self-auto shrink-0"
+        >
           <button
             type="button"
             onClick={() => setActiveTab('apps')}
@@ -320,6 +413,60 @@ export const ExplorerPage: React.FC = () => {
             </Badge>
           </div>
         </div>
+
+        {activeTab === 'apps' && (
+          <div
+            data-tour="explorer-filters"
+            className="flex flex-wrap items-center gap-1.5 pt-2.5 mt-2.5 border-t border-[var(--surface-border,#DDE7F3)]"
+          >
+            {(
+              [
+                { key: 'all', label: copy.smartFilters.all, icon: Layers },
+                { key: 'running', label: copy.smartFilters.running, icon: Activity },
+                { key: 'games', label: copy.smartFilters.games, icon: Gamepad2 },
+                { key: 'system', label: copy.smartFilters.system, icon: Cpu },
+                { key: 'dev', label: copy.smartFilters.dev, icon: Code2 },
+                { key: 'media_browsers', label: copy.smartFilters.media_browsers, icon: Globe },
+                { key: 'apps', label: copy.smartFilters.apps, icon: AppWindow },
+                { key: 'large', label: copy.smartFilters.large, icon: HardDrive },
+              ] as const
+            ).map((pill) => {
+              const Icon = pill.icon;
+              const active = smartFilter === pill.key;
+              const count = smartFilterCounts[pill.key];
+              return (
+                <button
+                  key={pill.key}
+                  type="button"
+                  onClick={() => setSmartFilter(pill.key)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border transition-all ${
+                    active
+                      ? 'bg-[var(--color-primary,#00A0FF)] text-[var(--color-primary-foreground,#FFFFFF)] border-[var(--color-primary,#00A0FF)] shadow-xs'
+                      : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:text-[var(--color-title,#0E284D)] hover:border-[var(--color-primary,#00A0FF)]/50'
+                  }`}
+                >
+                  {pill.key === 'running' ? (
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        active ? 'bg-white animate-pulse' : 'bg-emerald-500 animate-pulse'
+                      }`}
+                    />
+                  ) : (
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{pill.label}</span>
+                  <span
+                    className={`px-1.5 py-0 rounded-full text-[10px] tabular-nums ${
+                      active ? 'bg-white/20 text-white' : 'bg-slate-500/10'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </Card>
 
       {/* Main Content Tab */}
@@ -350,6 +497,9 @@ export const ExplorerPage: React.FC = () => {
           onRetry={() => void stacksQuery.refetch()}
           onPackStack={handlePackStack}
           onInspectStack={(target) => setInspectTarget(target)}
+          onMoveStack={handleMoveStack}
+          onOpenAddCustom={() => setCustomModalOpen(true)}
+          onRemoveCustomStack={(id) => removeCustomStackMutation.mutate(id)}
         />
       )}
 
@@ -397,6 +547,16 @@ export const ExplorerPage: React.FC = () => {
         target={inspectTarget}
         onClose={() => setInspectTarget(null)}
         appNameById={appNameById}
+      />
+
+      {/* Custom Dev Stack Modal */}
+      <CustomDevStackModal
+        openModal={customModalOpen}
+        onClose={() => setCustomModalOpen(false)}
+        onSave={async (stack) => {
+          await addCustomStackMutation.mutateAsync(stack);
+        }}
+        isSaving={addCustomStackMutation.isPending}
       />
     </div>
   );

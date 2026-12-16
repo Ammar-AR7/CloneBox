@@ -2,6 +2,7 @@ import React from 'react';
 import { Link, useRouterState } from '@tanstack/react-router';
 import {
   Archive,
+  BookOpen,
   Compass,
   FolderSync,
   HardDrive,
@@ -21,6 +22,7 @@ import { useUIStore, isDarkTheme } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
+import { TourContainer, useTourStore } from '@/features/tour';
 
 interface NavItem {
   to: '/' | '/pack' | '/restore' | '/vault' | '/mover' | '/settings';
@@ -40,6 +42,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   } = useUIStore();
 
   const { activeJob, isAdmin, addToast } = useJobStore();
+  const openGuideModal = useTourStore((s) => s.openGuideModal);
   const isRtl = language === 'ar';
   const isDark = isDarkTheme(theme, customColors?.canvasBg);
   const t = getTranslations(language);
@@ -94,15 +97,15 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   return (
     <div
       dir={isRtl ? 'rtl' : 'ltr'}
-      className="min-h-screen w-full max-w-full flex flex-col overflow-x-hidden transition-colors duration-150"
+      className="h-screen w-full max-w-full flex flex-col overflow-hidden transition-colors duration-150"
       style={{
         backgroundColor: customColors?.canvasBg || (isDark ? '#07111F' : '#F3F7FC'),
         color: customColors?.titleColor || (isDark ? '#F0F7FF' : '#0E284D'),
       }}
     >
-      {/* Topbar */}
+      {/* Fixed Topbar */}
       <header
-        className="sticky top-0 z-40 h-14 sm:h-16 w-full shrink-0 border-b backdrop-blur-md px-3 sm:px-5 flex items-center justify-between gap-2 transition-colors duration-150"
+        className="z-40 h-14 sm:h-16 w-full shrink-0 border-b backdrop-blur-md px-3 sm:px-5 flex items-center justify-between gap-2 transition-colors duration-150"
         style={{
           borderColor: customColors?.cardBorder || (isDark ? '#1C3252' : '#DDE7F3'),
           backgroundColor: customColors?.cardBg
@@ -198,6 +201,22 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
           <button
             type="button"
+            data-tour="topbar-guide"
+            onClick={openGuideModal}
+            title={t.topbar.guide}
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-xl border text-xs font-bold transition-colors shrink-0 hover:opacity-90"
+            style={{
+              backgroundColor: `${accent}14`,
+              borderColor: `${accent}35`,
+              color: accent,
+            }}
+          >
+            <BookOpen className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">{t.topbar.guide}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={toggleTheme}
             title={isDark ? t.topbar.lightMode : t.topbar.darkMode}
             aria-label={isDark ? t.topbar.lightMode : t.topbar.darkMode}
@@ -218,12 +237,13 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         </div>
       </header>
 
-      {/* Body: Sticky Sidebar + Fluid Content */}
-      <div className="flex flex-1 min-w-0 w-full">
-        {/* Desktop / Tablet Sidebar (>= 768px, works cleanly at 800x600) */}
+      {/* Body: Fixed Non-Scrolling Sidebar + Independent Scrollable Content Pane */}
+      <div className="flex flex-1 min-h-0 min-w-0 w-full overflow-hidden">
+        {/* Desktop / Tablet Fixed Sidebar (>= 768px) */}
         <aside
           aria-label="Primary Sidebar"
-          className={`hidden md:flex shrink-0 sticky top-14 sm:top-16 h-[calc(100vh-3.5rem)] sm:h-[calc(100vh-4rem)] flex-col justify-between p-2.5 border-e transition-all duration-200 ${
+          data-tour="sidebar-nav"
+          className={`hidden md:flex shrink-0 h-full overflow-hidden flex-col justify-between p-2.5 border-e transition-all duration-200 ${
             sidebarCollapsed ? 'w-16 items-center' : 'w-52 lg:w-60'
           }`}
           style={{
@@ -235,7 +255,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 : '#FFFFFF',
           }}
         >
-          <div className="flex flex-col gap-2 w-full">
+          <div className="flex flex-col gap-2 w-full min-h-0 flex-1 overflow-hidden">
             <div
               className={`flex items-center ${
                 sidebarCollapsed ? 'justify-center' : 'justify-between'
@@ -261,7 +281,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </button>
             </div>
 
-            <nav aria-label="Main Navigation" className="flex flex-col gap-1 w-full">
+            <nav aria-label="Main Navigation" className="flex flex-col gap-1 w-full overflow-y-auto pr-0.5">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = isRouteActive(item.to);
@@ -299,18 +319,23 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           {!sidebarCollapsed && (
             <div className="px-2 pt-2 border-t border-[var(--surface-border,#DDE7F3)] text-[11px] text-[var(--color-muted,#475E7A)]">
               <p className="font-bold text-[var(--color-title,#0E284D)] truncate">
-                CloneBox v0.1.0
+                CloneBox v1.0.0
               </p>
               <p className="truncate opacity-80">.clonebox • Windows</p>
             </div>
           )}
         </aside>
 
-        {/* Main Content Area */}
-        <main className="flex-1 min-w-0 p-3 sm:p-5 lg:p-6 pb-20 md:pb-6 overflow-x-hidden">
+        {/* Independent Scrollable Main Content Area */}
+        <main
+          id="clonebox-main-scroll"
+          className="flex-1 min-w-0 min-h-0 h-full overflow-y-auto overflow-x-hidden p-3 sm:p-5 lg:p-6 pb-20 md:pb-6"
+        >
           <div className="w-full max-w-7xl mx-auto min-w-0">{children}</div>
         </main>
       </div>
+
+      <TourContainer />
 
       {/* Compact Bottom Nav for narrow windows (< 768px) */}
       <nav

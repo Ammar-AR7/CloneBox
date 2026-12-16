@@ -7,7 +7,7 @@ import {
   RotateCcw,
   Terminal,
 } from 'lucide-react';
-import { Badge, Button, Card, Input, Switch, cn } from '@/shared/ui';
+import { Badge, Button, Card, Input, PlainTechHint, Switch, cn } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type {
   DriveInfo,
@@ -121,6 +121,16 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
           <h2 className="text-sm font-extrabold text-[var(--color-title,#0E284D)]">{txt.title}</h2>
           <p className="text-xs text-[var(--color-muted,#475E7A)] mt-1">{txt.subtitle}</p>
         </div>
+
+        <PlainTechHint
+          isRtl={language === 'ar'}
+          plain={
+            language === 'ar'
+              ? 'إذا كان قرص C ممتلئاً، اختر هنا أي قرص أكبر (مثل D أو E) لحفظ المجلدات الثقيلة فيه؛ الإشارة الخضراء تعني حرية نقل كاملة، والصفراء تعني أن CloneBox سيُحدث العناوين تلقائياً، والحمراء يُفضّل إبقاؤها كما هي.'
+              : 'If drive C: is short on space, pick a roomier drive (e.g. D: or E:) for bulky folders. Green means zero risk, Yellow auto-updates system addresses, and Red should usually stay in place.'
+          }
+          tech="RelocationSafety taxonomy: Relocatable (green, free override), RelocatableWithRemap (yellow, updates HKCU/User ENV variables such as PUB_CACHE / GRADLE_USER_HOME / ANDROID_HOME), Pinned (red, system/hardcoded paths kept unless overridden)."
+        />
 
         {drives.length > 0 && (
           <div className="space-y-2 pt-2 border-t border-[var(--surface-border,#DDE7F3)]">

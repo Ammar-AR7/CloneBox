@@ -27,7 +27,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { Badge, Button, Card, Input, ProgressBar } from '@/shared/ui';
+import { Badge, Button, Card, Input, PlainTechHint, ProgressBar } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
@@ -797,10 +797,20 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
           </h3>
           <p className="text-xs text-[var(--color-muted,#475E7A)]">
             {isRtl
-              ? 'اختر بين الربط الشفاف عبر NTFS Junction أو تحديث الريجستري ومتغيرات البيئة.'
-              : 'Choose transparent NTFS Directory Junction or full Registry & ENV remapping.'}
+              ? 'كيف تريد أن ينقل CloneBox المجلد دون أن يتعطل البرنامج؟'
+              : 'How should CloneBox relocate the folder without breaking your app?'}
           </p>
         </div>
+
+        <PlainTechHint
+          isRtl={isRtl}
+          plain={
+            isRtl
+              ? 'الخيار الأول (الاختصار الذكي Junction) هو الأسهل لمعظم البرامج: ينقل الملفات الثقيلة إلى القرص الجديد ويترك «باباً سرياً» في المكان القديم، فيظن البرنامج والويندوز أن الملفات ما زالت في مكانها. الخيار الثاني ينقل المجلد ويحدّث عناوين البرنامج والنظام الرسمية مباشرة (ممتاز لبيئات التطوير مثل Android SDK وGradle).'
+              : 'Smart Link (Junction) is easiest for normal apps: files physically move to your larger drive while leaving a transparent doorway at the old path so nothing breaks. Remap moves the folder and updates official Windows/SDK addresses directly.'
+          }
+          tech="NTFS Junction uses CreateFileW + FSCTL_SET_REPARSE_POINT (IO_REPARSE_TAG_MOUNT_POINT) transparently at filesystem level. Clean Remap rewrites Windows Registry string values (HKCU/HKLM) and User/System ENV paths pointing to the moved folder."
+        />
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <button
@@ -816,17 +826,17 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
               <div className="flex items-center gap-2">
                 <Link2 className="w-4 h-4 text-[var(--color-primary,#00A0FF)] shrink-0" />
                 <span className="text-xs sm:text-sm font-bold text-[var(--color-title,#0E284D)]">
-                  {isRtl ? 'NTFS Junction تلقائي' : 'Auto NTFS Junction'}
+                  {isRtl ? 'نقل مع اختصار ذكي (NTFS Junction)' : 'Smart Link (Auto NTFS Junction)'}
                 </span>
               </div>
               <Badge variant="success" className="text-[10px]">
-                {isRtl ? 'آمن للمسارات الثابتة' : 'Safe for Hardcoded Paths'}
+                {isRtl ? 'آمن لمعظم البرامج' : 'Safe for Hardcoded Paths'}
               </Badge>
             </div>
             <p className="text-[11px] text-[var(--color-muted,#475E7A)] leading-relaxed">
               {isRtl
-                ? 'ينقل الملفات إلى القرص الجديد ويترك وصلة NTFS Junction شفافة في المسار القديم حتى تستمر الاختصارات والبرامج بالعمل دون كسر.'
-                : 'Moves files to the target drive and creates a transparent NTFS Junction at the old path so shortcuts & hardcoded references keep working.'}
+                ? 'يوفر مساحة القرص فوراً: ينقل الملفات للقرص الجديد ويترك رابطاً خفياً في المسار القديم حتى تشتغل الاختصارات والبرنامج كأن شيئاً لم يتغير.'
+                : 'Frees drive space immediately: moves files to the new drive and leaves a transparent NTFS Junction at the old path so shortcuts & apps keep working.'}
             </p>
           </button>
 
@@ -843,7 +853,7 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
               <div className="flex items-center gap-2">
                 <ArrowRightLeft className="w-4 h-4 text-[var(--color-primary,#00A0FF)] shrink-0" />
                 <span className="text-xs sm:text-sm font-bold text-[var(--color-title,#0E284D)]">
-                  {isRtl ? 'نقل + تحديث الريجستري وENV' : 'Move + Remap Registry & ENV'}
+                  {isRtl ? 'نقل مباشر وتحديث العناوين (Registry وENV)' : 'Direct Move + Remap Registry & ENV'}
                 </span>
               </div>
               <Badge variant="primary" className="text-[10px]">
@@ -852,8 +862,8 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
             </div>
             <p className="text-[11px] text-[var(--color-muted,#475E7A)] leading-relaxed">
               {isRtl
-                ? 'ينقل المجلد بالكامل مع تحديث مفاتيح Windows Registry ومتغيرات البيئة المحددة أدناه للإشارة إلى المسار الجديد مباشرة.'
-                : 'Moves the directory completely and updates the listed Windows Registry keys & Environment Variables to point directly to the new path.'}
+                ? 'ينقل المجلد بدون ترك رابط قديم، ويقوم بتحديث مسارات الإعدادات ومتغيرات البيئة الرسمية ليشير النظام للقرص الجديد مباشرة.'
+                : 'Moves the directory cleanly without a junction and updates the listed Windows Registry keys & Environment Variables to point straight to the new path.'}
             </p>
           </button>
         </div>

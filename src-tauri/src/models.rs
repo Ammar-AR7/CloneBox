@@ -44,6 +44,10 @@ pub enum MoveStrategy {
     Remap,
 }
 
+fn default_app_group() -> String {
+    "apps".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstalledApp {
@@ -61,6 +65,10 @@ pub struct InstalledApp {
     pub registry_key: Option<String>,
     pub linked_app_ids: Vec<String>,
     pub recipe_id: Option<String>,
+    #[serde(default = "default_app_group")]
+    pub app_group: String,
+    #[serde(default)]
+    pub is_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +107,27 @@ pub struct DevStack {
     pub env_vars: Vec<EnvVarEntry>,
     pub linked_stack_ids: Vec<String>,
     pub icon_key: String,
+    #[serde(default)]
+    pub is_custom: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomDevStack {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub root_path: String,
+    #[serde(default)]
+    pub heavy_dirs: Vec<HeavyDirInfo>,
+    #[serde(default)]
+    pub env_var_names: Vec<String>,
+    #[serde(default)]
+    pub registry_keys: Vec<String>,
+    #[serde(default)]
+    pub linked_stack_ids: Vec<String>,
+    #[serde(default)]
+    pub icon_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,6 +487,8 @@ pub struct AppSettings {
     pub close_to_tray: bool,
     pub enable_notifications: bool,
     pub custom_exclusion_globs: Vec<String>,
+    #[serde(default)]
+    pub custom_dev_stacks: Vec<CustomDevStack>,
 }
 
 impl Default for AppSettings {
@@ -482,6 +513,7 @@ impl Default for AppSettings {
                 "*.log".to_string(),
                 "CrashDumps/**".to_string(),
             ],
+            custom_dev_stacks: Vec::new(),
         }
     }
 }

@@ -14,7 +14,11 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  Code2,
+  Cpu,
   Database,
+  Gamepad2,
+  Globe,
   HardDrive,
   Link2,
   Package,
@@ -24,9 +28,16 @@ import {
 } from 'lucide-react';
 import { Badge, Button, Card, EmptyState } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
-import type { InstalledApp } from '@/types/clonebox';
+import type { InstalledApp, SmartAppGroup } from '@/types/clonebox';
 import type { InspectTarget } from './FootprintInspectorModal';
-import { formatBytes, getCategoryLabel, getExplorerCopy, normalizeIconSrc } from './utils';
+import {
+  formatBytes,
+  getCategoryLabel,
+  getExplorerCopy,
+  getSmartGroupLabel,
+  normalizeIconSrc,
+  resolveSmartAppGroup,
+} from './utils';
 
 interface InstalledAppsTableProps {
   apps: InstalledApp[];
@@ -47,26 +58,62 @@ interface InstalledAppsTableProps {
 
 const columnHelper = createColumnHelper<InstalledApp>();
 
-const AppIconThumb: React.FC<{ iconBase64?: string; name: string }> = ({ iconBase64, name }) => {
+const GROUP_FALLBACK_META: Record<
+  SmartAppGroup,
+  { icon: React.ComponentType<{ className?: string }>; bg: string; color: string }
+> = {
+  games: { icon: Gamepad2, bg: 'bg-purple-500/12 border-purple-500/25', color: 'text-purple-500' },
+  system: { icon: Cpu, bg: 'bg-amber-500/12 border-amber-500/25', color: 'text-amber-500' },
+  dev: { icon: Code2, bg: 'bg-[#00A0FF]/12 border-[#00A0FF]/25', color: 'text-[#00A0FF]' },
+  media_browsers: {
+    icon: Globe,
+    bg: 'bg-emerald-500/12 border-emerald-500/25',
+    color: 'text-emerald-500',
+  },
+  apps: { icon: AppWindow, bg: 'bg-[#00A0FF]/10 border-[#00A0FF]/20', color: 'text-[#00A0FF]' },
+};
+
+const AppIconThumb: React.FC<{
+  iconBase64?: string;
+  name: string;
+  group: SmartAppGroup;
+  isRunning?: boolean;
+}> = ({ iconBase64, name, group, isRunning }) => {
   const [failed, setFailed] = useState(false);
   const src = normalizeIconSrc(iconBase64);
-
-  if (!src || failed) {
-    return (
-      <div className="w-9 h-9 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[#00A0FF]/10 text-[var(--color-primary,#00A0FF)] flex items-center justify-center shrink-0">
-        <AppWindow className="w-4 h-4" />
-      </div>
-    );
-  }
+  const fallbackMeta = GROUP_FALLBACK_META[group] ?? GROUP_FALLBACK_META.apps;
+  const FallbackIcon = fallbackMeta.icon;
 
   return (
-    <div className="w-9 h-9 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center shrink-0 overflow-hidden p-1">
-      <img
-        src={src}
-        alt={name}
-        className="w-full h-full object-contain"
-        onError={() => setFailed(true)}
-      />
+    <div className="relative shrink-0">
+      {!src || failed ? (
+        <div
+          className={`w-11 h-11 rounded-xl border flex items-center justify-center shadow-xs ${fallbackMeta.bg} ${fallbackMeta.color}`}
+        >
+          <FallbackIcon className="w-5 h-5" />
+        </div>
+      ) : (
+        <div className="w-11 h-11 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center overflow-hidden p-1 shadow-xs">
+          <img
+            src={src}
+            alt={name}
+            decoding="async"
+            className="w-full h-full object-contain drop-shadow-[0_1px_1px_rgba(0,0,0,0.08)]"
+            style={{ imageRendering: 'auto' }}
+            onError={() => setFailed(true)}
+          />
+        </div>
+      )}
+
+      {isRunning && (
+        <span
+          className="absolute -top-1 -end-1 flex h-3 w-3"
+          title={name}
+        >
+          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+          <span className="relative inline-flex rounded-full h-3 w-3 bg-emerald-500 border-2 border-[var(--surface-card,#FFFFFF)]" />
+        </span>
+      )}
     </div>
   );
 };
@@ -131,9 +178,15 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
         header: () => <span>{copy.table.app}</span>,
         cell: ({ row }) => {
           const app = row.original;
+          const group = resolveSmartAppGroup(app);
           return (
-            <div className="flex items-start gap-2.5 min-w-0">
-              <AppIconThumb iconBase64={app.iconBase64} name={app.name} />
+            <div className="flex items-start gap-3 min-w-0">
+              <AppIconThumb
+                iconBase64={app.iconBase64}
+                name={app.name}
+                group={group}
+                isRunning={app.isRunning}
+              />
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                   <span
@@ -142,12 +195,21 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
                   >
                     {app.name}
                   </span>
+                  {app.isRunning && (
+                    <Badge variant="success" className="text-[10px] px-2 py-0 gap-1">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                      <span>{copy.tableRunningBadge}</span>
+                    </Badge>
+                  )}
                   {app.version && (
                     <Badge variant="neutral" className="text-[10px] px-2 py-0">
                       v{app.version}
                     </Badge>
                   )}
                   <Badge variant="primary" className="text-[10px] px-2 py-0">
+                    {getSmartGroupLabel(group, language)}
+                  </Badge>
+                  <Badge variant="neutral" className="text-[10px] px-2 py-0">
                     {getCategoryLabel(app.category, language)}
                   </Badge>
                 </div>

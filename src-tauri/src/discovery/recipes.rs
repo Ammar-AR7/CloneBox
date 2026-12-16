@@ -1,5 +1,5 @@
 use crate::models::{
-    DevStack, EnvVarEntry, HeavyDirInfo, RelocationSafety, RuntimeSnapshot,
+    CustomDevStack, DevStack, EnvVarEntry, HeavyDirInfo, RelocationSafety, RuntimeSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -48,8 +48,8 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
     vec![
         DevStackRecipe {
             id: "flutter".to_string(),
-            name: "Flutter SDK & Pub Cache".to_string(),
-            description: "Flutter/Dart SDK, Pub package cache, and mobile build toolchains"
+            name: "Flutter Complete Ecosystem (SDK + Android + Gradle)".to_string(),
+            description: "Flutter/Dart SDK, Pub Cache, Gradle caches, Android SDK/AVDs, and Android Studio linkage"
                 .to_string(),
             icon_key: "flutter".to_string(),
             executable_probes: vec!["flutter".to_string(), "dart".to_string()],
@@ -82,6 +82,35 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                     is_cache: false,
                 },
                 HeavyDirRecipe {
+                    id: "flutter_gradle_cache".to_string(),
+                    label: "Gradle Wrapper & Cache (~/.gradle)".to_string(),
+                    path_template: r"%USERPROFILE%\.gradle".to_string(),
+                    env_var_name: Some("GRADLE_USER_HOME".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Gradle build wrappers and Android/Flutter dependency cache"
+                        .to_string(),
+                    is_cache: true,
+                },
+                HeavyDirRecipe {
+                    id: "flutter_android_sdk".to_string(),
+                    label: "Android SDK (Linked with Flutter)".to_string(),
+                    path_template: r"%LOCALAPPDATA%\Android\Sdk".to_string(),
+                    env_var_name: Some("ANDROID_HOME".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Android platforms, build-tools, NDK, and platform-tools used by Flutter"
+                        .to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "flutter_android_avd".to_string(),
+                    label: "Android AVDs & Keystore (~/.android)".to_string(),
+                    path_template: r"%USERPROFILE%\.android".to_string(),
+                    env_var_name: Some("ANDROID_USER_HOME".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Android emulators (AVDs) and debug signing keystore".to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
                     id: "flutter_devtools".to_string(),
                     label: "Dart / Flutter Config".to_string(),
                     path_template: r"%USERPROFILE%\.flutter-devtools".to_string(),
@@ -90,15 +119,113 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                     description: "Flutter DevTools preferences and state".to_string(),
                     is_cache: false,
                 },
+                HeavyDirRecipe {
+                    id: "flutter_dart_tool".to_string(),
+                    label: "Dart Tool Config".to_string(),
+                    path_template: r"%USERPROFILE%\.dart-tool".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "Dart analytics and package config state".to_string(),
+                    is_cache: false,
+                },
             ],
             env_var_names: vec![
                 "FLUTTER_ROOT".to_string(),
                 "FLUTTER_HOME".to_string(),
                 "PUB_CACHE".to_string(),
                 "FVM_CACHE_PATH".to_string(),
+                "ANDROID_HOME".to_string(),
+                "ANDROID_SDK_ROOT".to_string(),
+                "ANDROID_USER_HOME".to_string(),
+                "GRADLE_USER_HOME".to_string(),
+                "JAVA_HOME".to_string(),
+                "CHROME_EXECUTABLE".to_string(),
             ],
-            linked_stack_ids: vec!["android_sdk".to_string(), "vscode".to_string()],
-            app_match_keywords: vec!["flutter".to_string(), "dart".to_string()],
+            linked_stack_ids: vec![
+                "android_sdk".to_string(),
+                "android_studio".to_string(),
+                "vscode".to_string(),
+                "dev_dotfiles".to_string(),
+            ],
+            app_match_keywords: vec![
+                "flutter".to_string(),
+                "dart".to_string(),
+                "android studio".to_string(),
+                "gradle".to_string(),
+            ],
+        },
+        DevStackRecipe {
+            id: "android_studio".to_string(),
+            name: "Android Studio & JDK / AVD".to_string(),
+            description: "Android Studio IDE, plugins, JBR/JDK, AVD emulators, and Gradle linkage"
+                .to_string(),
+            icon_key: "android_studio".to_string(),
+            executable_probes: vec!["studio64".to_string(), "studio".to_string()],
+            version_command: None,
+            root_env_vars: vec!["ANDROID_STUDIO_HOME".to_string(), "JAVA_HOME".to_string()],
+            candidate_root_paths: vec![
+                r"%ProgramFiles%\Android\Android Studio".to_string(),
+                r"%LOCALAPPDATA%\Programs\Android Studio".to_string(),
+                r"C:\Android\Android Studio".to_string(),
+            ],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "android_studio_config".to_string(),
+                    label: "Android Studio Settings & Plugins".to_string(),
+                    path_template: r"%APPDATA%\Google".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "Android Studio IDE settings, keymaps, and installed plugins"
+                        .to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "android_studio_cache".to_string(),
+                    label: "Android Studio System Cache".to_string(),
+                    path_template: r"%LOCALAPPDATA%\Google".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "Android Studio indexes, logs, and build system caches"
+                        .to_string(),
+                    is_cache: true,
+                },
+                HeavyDirRecipe {
+                    id: "android_studio_avd".to_string(),
+                    label: "Android AVDs & Keystore (~/.android)".to_string(),
+                    path_template: r"%USERPROFILE%\.android".to_string(),
+                    env_var_name: Some("ANDROID_USER_HOME".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Emulator images and debug.keystore".to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "android_studio_gradle".to_string(),
+                    label: "Gradle Cache (~/.gradle)".to_string(),
+                    path_template: r"%USERPROFILE%\.gradle".to_string(),
+                    env_var_name: Some("GRADLE_USER_HOME".to_string()),
+                    safety: RelocationSafety::RelocatableWithRemap,
+                    description: "Gradle dependencies and wrapper cache".to_string(),
+                    is_cache: true,
+                },
+            ],
+            env_var_names: vec![
+                "JAVA_HOME".to_string(),
+                "ANDROID_HOME".to_string(),
+                "ANDROID_SDK_ROOT".to_string(),
+                "ANDROID_USER_HOME".to_string(),
+                "GRADLE_USER_HOME".to_string(),
+            ],
+            linked_stack_ids: vec![
+                "android_sdk".to_string(),
+                "flutter".to_string(),
+                "dev_dotfiles".to_string(),
+            ],
+            app_match_keywords: vec![
+                "android studio".to_string(),
+                "android sdk".to_string(),
+                "jdk".to_string(),
+                "java".to_string(),
+            ],
         },
         DevStackRecipe {
             id: "node_nodered".to_string(),
@@ -225,7 +352,11 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                 "GRADLE_USER_HOME".to_string(),
                 "JAVA_HOME".to_string(),
             ],
-            linked_stack_ids: vec!["flutter".to_string(), "dev_dotfiles".to_string()],
+            linked_stack_ids: vec![
+                "flutter".to_string(),
+                "android_studio".to_string(),
+                "dev_dotfiles".to_string(),
+            ],
             app_match_keywords: vec![
                 "android studio".to_string(),
                 "android sdk".to_string(),
@@ -834,20 +965,174 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
         env_vars: matched_env_vars,
         linked_stack_ids: recipe.linked_stack_ids.clone(),
         icon_key: recipe.icon_key.clone(),
+        is_custom: false,
     }
 }
 
-/// Probe all 7 built-in Dev Stack recipes in parallel.
+/// Narrow `%APPDATA%\Google` / `%LOCALAPPDATA%\Google` specifically to `AndroidStudio*` folders when present
+/// so we don't accidentally include Chrome user data inside the Android Studio stack.
+fn resolve_android_studio_dirs(stack: &mut DevStack) {
+    if stack.recipe_id != "android_studio" {
+        return;
+    }
+    let mut refined: Vec<HeavyDirInfo> = Vec::new();
+    for hd in &stack.heavy_dirs {
+        if hd.id == "android_studio_config" || hd.id == "android_studio_cache" {
+            let parent = Path::new(&hd.path);
+            if parent.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        if p.is_dir() && fname.to_ascii_lowercase().starts_with("androidstudio") {
+                            refined.push(HeavyDirInfo {
+                                id: format!("{}_{}", hd.id, fname.to_ascii_lowercase()),
+                                label: format!("{} ({})", hd.label, fname),
+                                path: p.to_string_lossy().to_string(),
+                                size_bytes: super::footprint::dir_size_safe(&p),
+                                safety: hd.safety,
+                                env_var_name: hd.env_var_name.clone(),
+                                description: hd.description.clone(),
+                            });
+                            stack.detected = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            refined.push(hd.clone());
+        }
+    }
+    if !refined.is_empty() {
+        stack.heavy_dirs = refined;
+    }
+}
+
+pub fn probe_custom_stack(custom: &CustomDevStack, all_env_vars: &[EnvVarEntry]) -> DevStack {
+    let expanded_root = expand_path_template(custom.root_path.trim());
+    let root_exists = !expanded_root.is_empty() && Path::new(&expanded_root).exists();
+    let root_path = if expanded_root.is_empty() {
+        None
+    } else {
+        Some(expanded_root.clone())
+    };
+
+    let mut any_heavy_exists = false;
+    let heavy_dirs: Vec<HeavyDirInfo> = custom
+        .heavy_dirs
+        .iter()
+        .map(|hd| {
+            let resolved = expand_path_template(hd.path.trim());
+            let p = Path::new(&resolved);
+            let exists = !resolved.is_empty() && p.exists();
+            if exists {
+                any_heavy_exists = true;
+            }
+            let size_bytes = if exists {
+                super::footprint::dir_size_safe(p)
+            } else {
+                0
+            };
+            HeavyDirInfo {
+                id: hd.id.clone(),
+                label: hd.label.clone(),
+                path: resolved,
+                size_bytes,
+                safety: hd.safety,
+                env_var_name: hd.env_var_name.clone(),
+                description: hd.description.clone(),
+            }
+        })
+        .collect();
+
+    let matched_env_vars: Vec<EnvVarEntry> = all_env_vars
+        .iter()
+        .filter(|ev| {
+            custom
+                .env_var_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(&ev.name))
+                || (!expanded_root.is_empty()
+                    && ev.name.eq_ignore_ascii_case("PATH")
+                    && ev
+                        .value
+                        .to_ascii_lowercase()
+                        .contains(&expanded_root.to_ascii_lowercase()))
+        })
+        .cloned()
+        .collect();
+
+    DevStack {
+        id: custom.id.clone(),
+        recipe_id: custom.id.clone(),
+        name: custom.name.clone(),
+        description: custom.description.clone(),
+        detected: root_exists || any_heavy_exists,
+        version: None,
+        root_path,
+        heavy_dirs,
+        env_vars: matched_env_vars,
+        linked_stack_ids: custom.linked_stack_ids.clone(),
+        icon_key: custom
+            .icon_key
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "custom".to_string()),
+        is_custom: true,
+    }
+}
+
+/// Dynamically links Android Studio with Flutter & Android SDK only when Android Studio is detected
+/// on the machine; removes the link otherwise so users aren't prompted for an absent IDE.
+pub fn apply_dynamic_android_studio_links(stacks: &mut [DevStack]) {
+    let android_studio_detected = stacks
+        .iter()
+        .any(|s| s.recipe_id == "android_studio" && s.detected);
+
+    if android_studio_detected {
+        let flutter_detected = stacks.iter().any(|s| s.recipe_id == "flutter" && s.detected);
+        for stack in stacks.iter_mut() {
+            if stack.recipe_id == "flutter" || stack.recipe_id == "android_sdk" {
+                if !stack
+                    .linked_stack_ids
+                    .iter()
+                    .any(|id| id == "android_studio")
+                {
+                    stack.linked_stack_ids.push("android_studio".to_string());
+                }
+            } else if stack.recipe_id == "android_studio" && flutter_detected {
+                if !stack.linked_stack_ids.iter().any(|id| id == "flutter") {
+                    stack.linked_stack_ids.push("flutter".to_string());
+                }
+            }
+        }
+    } else {
+        for stack in stacks.iter_mut() {
+            if stack.recipe_id == "flutter" || stack.recipe_id == "android_sdk" {
+                stack
+                    .linked_stack_ids
+                    .retain(|id| id != "android_studio");
+            }
+        }
+    }
+}
+
+/// Probe all built-in Dev Stack recipes plus user-defined custom Dev Stacks in parallel.
 pub fn scan_dev_stacks_with_recipes() -> Vec<DevStack> {
     let recipes = builtin_recipes();
     let all_env = super::registry::read_env_vars();
+    let custom_stacks = crate::vault::load_settings_default().custom_dev_stacks;
 
-    std::thread::scope(|s| {
+    let mut stacks: Vec<DevStack> = std::thread::scope(|s| {
         let handles: Vec<_> = recipes
             .iter()
             .map(|recipe| {
                 let env_ref = &all_env;
-                s.spawn(move || probe_single_recipe(recipe, env_ref))
+                s.spawn(move || {
+                    let mut st = probe_single_recipe(recipe, env_ref);
+                    resolve_android_studio_dirs(&mut st);
+                    st
+                })
             })
             .collect();
 
@@ -855,7 +1140,15 @@ pub fn scan_dev_stacks_with_recipes() -> Vec<DevStack> {
             .into_iter()
             .filter_map(|h| h.join().ok())
             .collect()
-    })
+    });
+
+    apply_dynamic_android_studio_links(&mut stacks);
+
+    for custom in &custom_stacks {
+        stacks.push(probe_custom_stack(custom, &all_env));
+    }
+
+    stacks
 }
 
 /// Best-effort runtime snapshot capturing global npm, pip freeze, and winget summaries
@@ -969,6 +1262,7 @@ mod tests {
         let ids: Vec<&str> = recipes.iter().map(|r| r.id.as_str()).collect();
         for expected in [
             "flutter",
+            "android_studio",
             "node_nodered",
             "android_sdk",
             "python",
@@ -978,7 +1272,16 @@ mod tests {
         ] {
             assert!(ids.contains(&expected), "Missing recipe: {}", expected);
         }
-        assert_eq!(recipes.len(), 7);
+        assert_eq!(recipes.len(), 8);
+
+        let flutter = recipes.iter().find(|r| r.id == "flutter").unwrap();
+        let flutter_dir_ids: Vec<&str> = flutter.heavy_dirs.iter().map(|h| h.id.as_str()).collect();
+        assert!(flutter_dir_ids.contains(&"flutter_pub_cache"));
+        assert!(flutter_dir_ids.contains(&"flutter_gradle_cache"));
+        assert!(flutter_dir_ids.contains(&"flutter_android_sdk"));
+        assert!(flutter_dir_ids.contains(&"flutter_android_avd"));
+        assert!(flutter.linked_stack_ids.contains(&"android_sdk".to_string()));
+        assert!(flutter.linked_stack_ids.contains(&"android_studio".to_string()));
 
         let dotfiles = recipes.iter().find(|r| r.id == "dev_dotfiles").unwrap();
         let templates: Vec<&str> = dotfiles
@@ -994,7 +1297,42 @@ mod tests {
 
         let json = serde_json::to_string(&recipes).expect("serialize recipes");
         let parsed: Vec<DevStackRecipe> = serde_json::from_str(&json).expect("deserialize recipes");
-        assert_eq!(parsed.len(), 7);
+        assert_eq!(parsed.len(), 8);
+    }
+
+    #[test]
+    fn probe_custom_stack_detects_existing_dirs_and_sizes() {
+        let dir = std::env::temp_dir().join(format!("clonebox_custom_stack_{}", std::process::id()));
+        let cache = dir.join("pkg_cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("mod.dat"), vec![7u8; 400]).unwrap();
+
+        let custom = CustomDevStack {
+            id: "custom-go-env".to_string(),
+            name: "Go Workspace".to_string(),
+            description: "Custom Go SDK & module cache".to_string(),
+            root_path: dir.to_string_lossy().to_string(),
+            heavy_dirs: vec![HeavyDirInfo {
+                id: "go-mod-cache".to_string(),
+                label: "Go Module Cache".to_string(),
+                path: cache.to_string_lossy().to_string(),
+                size_bytes: 0,
+                safety: RelocationSafety::RelocatableWithRemap,
+                env_var_name: Some("GOMODCACHE".to_string()),
+                description: None,
+            }],
+            env_var_names: vec!["GOPATH".to_string()],
+            registry_keys: vec![],
+            linked_stack_ids: vec!["vscode".to_string()],
+            icon_key: Some("custom".to_string()),
+        };
+
+        let probed = probe_custom_stack(&custom, &[]);
+        assert!(probed.detected);
+        assert!(probed.is_custom);
+        assert_eq!(probed.heavy_dirs[0].size_bytes, 400);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1063,5 +1401,45 @@ mod tests {
             classify_relocation_safety(r"D:\Apps\PortableTool\Data", None, false),
             RelocationSafety::Relocatable
         );
+    }
+
+    fn make_stub_stack(id: &str, detected: bool, linked: &[&str]) -> DevStack {
+        DevStack {
+            id: id.to_string(),
+            recipe_id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            detected,
+            version: None,
+            root_path: None,
+            heavy_dirs: vec![],
+            env_vars: vec![],
+            linked_stack_ids: linked.iter().map(|s| s.to_string()).collect(),
+            icon_key: id.to_string(),
+            is_custom: false,
+        }
+    }
+
+    #[test]
+    fn dynamic_android_studio_links_detach_when_absent_and_attach_when_present() {
+        let mut absent = vec![
+            make_stub_stack("flutter", true, &["android_sdk", "android_studio", "java"]),
+            make_stub_stack("android_sdk", true, &["flutter", "android_studio", "java"]),
+            make_stub_stack("android_studio", false, &["android_sdk", "flutter"]),
+        ];
+        apply_dynamic_android_studio_links(&mut absent);
+        assert!(!absent[0].linked_stack_ids.contains(&"android_studio".to_string()));
+        assert!(absent[0].linked_stack_ids.contains(&"android_sdk".to_string()));
+        assert!(!absent[1].linked_stack_ids.contains(&"android_studio".to_string()));
+
+        let mut present = vec![
+            make_stub_stack("flutter", true, &["android_sdk", "java"]),
+            make_stub_stack("android_sdk", true, &["flutter", "java"]),
+            make_stub_stack("android_studio", true, &["android_sdk"]),
+        ];
+        apply_dynamic_android_studio_links(&mut present);
+        assert!(present[0].linked_stack_ids.contains(&"android_studio".to_string()));
+        assert!(present[1].linked_stack_ids.contains(&"android_studio".to_string()));
+        assert!(present[2].linked_stack_ids.contains(&"flutter".to_string()));
     }
 }

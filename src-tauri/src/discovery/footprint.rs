@@ -1,6 +1,6 @@
 use crate::models::{
     AppFootprint, DevStack, EnvVarEntry, HeavyDirInfo, InstalledApp, MemorySubItem,
-    RelocationSafety, ShortcutEntry,
+    RegistryEntry, RelocationSafety, ShortcutEntry,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -731,18 +731,55 @@ pub fn collect_app_footprint(
         &mut seen_paths,
     );
 
-    // Registry keys
+    // Registry keys (plus custom stack explicit registry keys if present)
     let primary_reg = matched_app.and_then(|a| a.registry_key.as_deref());
-    let registry_keys =
+    let mut registry_keys =
         super::registry::find_matching_registry_keys(&app_name, &publisher, primary_reg);
+    let custom_match = matched_stack.and_then(|s| {
+        if s.is_custom {
+            crate::vault::load_settings_default()
+                .custom_dev_stacks
+                .into_iter()
+                .find(|c| c.id == s.id || c.id == s.recipe_id)
+        } else {
+            None
+        }
+    });
+    if let Some(ref custom) = custom_match {
+        for raw_key in &custom.registry_keys {
+            if let Ok((hive, sub)) = super::registry::split_hive_and_path(raw_key) {
+                if !registry_keys
+                    .iter()
+                    .any(|r| r.hive.eq_ignore_ascii_case(hive) && r.key_path.eq_ignore_ascii_case(&sub))
+                {
+                    registry_keys.push(RegistryEntry {
+                        hive: hive.to_string(),
+                        key_path: sub.clone(),
+                        value_count: 0,
+                        tokenized_path: Some(format!("{}\\{}", hive, sub)),
+                    });
+                }
+            }
+        }
+    }
 
     // Shortcuts
     let shortcuts = find_matching_shortcuts(&app_name, install_location.as_deref());
 
     // ENV vars
-    let recipe_env_names: Vec<String> = matched_recipe
+    let mut recipe_env_names: Vec<String> = matched_recipe
         .map(|r| r.env_var_names.clone())
         .unwrap_or_default();
+    if let Some(ref custom) = custom_match {
+        for ev_name in &custom.env_var_names {
+            if !recipe_env_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(ev_name))
+            {
+                recipe_env_names.push(ev_name.clone());
+            }
+        }
+    }
     let all_env = super::registry::read_env_vars();
     let env_vars = match_env_vars_for_target(
         &all_env,
@@ -751,14 +788,29 @@ pub fn collect_app_footprint(
         &recipe_env_names,
     );
 
-    // Linked apps/stacks
+    // Linked apps/stacks (include both detected stacks and matching installed apps like Android Studio/VS Code)
     let mut linked_app_ids: Vec<String> = matched_app
         .map(|a| a.linked_app_ids.clone())
         .unwrap_or_default();
     if let Some(stack) = matched_stack {
         for sid in &stack.linked_stack_ids {
-            if !linked_app_ids.contains(sid) {
+            let sid_detected = stacks
+                .iter()
+                .any(|other| (other.id == *sid || other.recipe_id == *sid) && other.detected);
+            if sid_detected && !linked_app_ids.contains(sid) {
                 linked_app_ids.push(sid.clone());
+            }
+        }
+        // Also link installed apps matching the stack recipe keywords (e.g. Android Studio app when Flutter is inspected)
+        if let Some(recipe) = matched_recipe {
+            for other_app in apps {
+                let lower = other_app.name.to_ascii_lowercase();
+                if other_app.id != app_id
+                    && recipe.app_match_keywords.iter().any(|kw| lower.contains(kw))
+                    && !linked_app_ids.contains(&other_app.id)
+                {
+                    linked_app_ids.push(other_app.id.clone());
+                }
             }
         }
     }
@@ -889,6 +941,8 @@ mod tests {
             registry_key: None,
             linked_app_ids: vec![],
             recipe_id: None,
+            app_group: "apps".to_string(),
+            is_running: false,
         };
 
         let fp = collect_app_footprint("demo-tool", &[app], &[]).expect("footprint");

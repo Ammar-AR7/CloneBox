@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { Badge, Button, Card, Input, Switch } from '@/shared/ui';
+import { Badge, Button, Card, Input, PlainTechHint, Switch } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
 import type { AppFootprint } from '@/types/clonebox';
 import { formatBytes, getPackCopy, getSafetyMeta } from './utils';
@@ -123,6 +123,16 @@ export const StepLayers: React.FC<StepLayersProps> = ({
             {copy.step2.estTotal}: {formatBytes(estimatedBytes)}
           </Badge>
         </div>
+
+        <PlainTechHint
+          isRtl={language === 'ar'}
+          plain={
+            language === 'ar'
+              ? 'فكّر بالبرنامج كثلاثة أجزاء: (1) البرنامج نفسه لكي يعمل، (2) إعداداتك وحساباتك المسجلة لكي يفتح وكأنه جهازك القديم، (3) الملفات المؤقتة الثقيلة التي توفر عليك إعادة التحميل.'
+              : 'Think of any app in 3 parts: (1) the program itself so it launches, (2) your saved settings & logins so it remembers everything, and (3) downloaded caches to avoid re-downloading gigabytes.'
+          }
+          tech="Layers split capture into RUNTIME (installDir), MEMORY (AppData/HKCU subkeys & ENV tokens), CACHE (pub-cache/Gradle/npm heavy dirs), and LINKED sibling SDKs with glob exclusions applied pre-compression."
+        />
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="rounded-xl border border-[var(--surface-border,#DDE7F3)] p-3.5">

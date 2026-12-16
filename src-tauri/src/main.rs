@@ -117,6 +117,8 @@ fn main() {
             discovery::scan_installed_apps,
             discovery::scan_dev_stacks,
             discovery::inspect_app_footprint,
+            discovery::add_custom_dev_stack,
+            discovery::remove_custom_dev_stack,
             archive::pack_bundle,
             archive::inspect_package,
             archive::verify_package_integrity,

@@ -39,7 +39,7 @@ export const MoverPage: React.FC = () => {
   return (
     <div className="space-y-4 min-w-0">
       {/* Header */}
-      <div className="min-w-0">
+      <div className="min-w-0" data-tour="mover-header">
         <h1 className="text-lg sm:text-xl font-extrabold text-[var(--color-title,#0E284D)] truncate">
           {t.pages.mover.title}
         </h1>

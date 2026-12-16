@@ -6,12 +6,15 @@ import {
   Cpu,
   FileCode2,
   FolderOpen,
+  HardDrive,
   Link2,
   PackagePlus,
+  Plus,
   RefreshCw,
   ScanSearch,
   Smartphone,
   Terminal,
+  Trash2,
 } from 'lucide-react';
 import { Badge, Button, Card, EmptyState } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
@@ -28,6 +31,9 @@ interface DevStacksGridProps {
   onRetry: () => void;
   onPackStack: (stack: DevStack) => void;
   onInspectStack: (target: InspectTarget) => void;
+  onMoveStack: (stack: DevStack) => void;
+  onOpenAddCustom: () => void;
+  onRemoveCustomStack: (id: string) => void;
 }
 
 function getStackIcon(iconKey: string): React.ComponentType<{ className?: string }> {
@@ -48,8 +54,12 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
   onRetry,
   onPackStack,
   onInspectStack,
+  onMoveStack,
+  onOpenAddCustom,
+  onRemoveCustomStack,
 }) => {
   const language = useUIStore((s) => s.language);
+  const isRtl = language === 'ar';
   const copy = getExplorerCopy(language);
 
   if (isLoading) {
@@ -90,22 +100,43 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
 
   if (stacks.length === 0) {
     return (
-      <EmptyState
-        icon={Boxes}
-        title={copy.states.emptyStacksTitle}
-        description={copy.states.emptyStacksDesc}
-        action={
-          <Button variant="outline" size="sm" onClick={onRetry}>
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>{copy.toolbar.refresh}</span>
+      <div className="space-y-3">
+        <div className="flex justify-end">
+          <Button variant="primary" size="sm" onClick={onOpenAddCustom}>
+            <Plus className="w-3.5 h-3.5" />
+            <span>{isRtl ? 'إضافة بيئة تطوير مخصصة' : 'Add Custom Dev Stack'}</span>
           </Button>
-        }
-      />
+        </div>
+        <EmptyState
+          icon={Boxes}
+          title={copy.states.emptyStacksTitle}
+          description={copy.states.emptyStacksDesc}
+          action={
+            <Button variant="outline" size="sm" onClick={onRetry}>
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>{copy.toolbar.refresh}</span>
+            </Button>
+          }
+        />
+      </div>
     );
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] px-4 py-3">
+        <p className="text-xs text-[var(--color-muted,#475E7A)]">
+          {isRtl
+            ? 'البيئات المترابطة (مثل Flutter + Android Studio + Gradle + Android SDK) تُجمع وتُنقل تلقائياً كمنظومة واحدة، ويمكنك أيضاً إضافة بيئتك الخاصة.'
+            : 'Interlinked toolchains (Flutter + Android Studio + Gradle + Android SDK) bundle together automatically, or add your own custom stack.'}
+        </p>
+        <Button variant="primary" size="sm" onClick={onOpenAddCustom} className="shrink-0">
+          <Plus className="w-3.5 h-3.5" />
+          <span>{isRtl ? 'إضافة بيئة تطوير مخصصة' : 'Add Custom Dev Stack'}</span>
+        </Button>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
       {stacks.map((stack) => {
         const Icon = getStackIcon(stack.iconKey || stack.recipeId);
         const totalHeavyBytes = stack.heavyDirs.reduce((acc, d) => acc + (d.sizeBytes || 0), 0);
@@ -137,6 +168,11 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
                       <Badge variant={stack.detected ? 'success' : 'neutral'}>
                         {stack.detected ? copy.stacks.detected : copy.stacks.notDetected}
                       </Badge>
+                      {stack.isCustom && (
+                        <Badge variant="warning">
+                          {isRtl ? 'مخصصة' : 'Custom'}
+                        </Badge>
+                      )}
                       {stack.version && <Badge variant="primary">v{stack.version}</Badge>}
                     </div>
                     <p className="text-xs text-[var(--color-muted,#475E7A)] mt-1 leading-relaxed">
@@ -276,35 +312,61 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
             </div>
 
             {/* Footer Actions */}
-            <div className="pt-2 border-t border-[var(--surface-border,#DDE7F3)] flex flex-wrap items-center justify-end gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  onInspectStack({
-                    id: stack.id,
-                    name: stack.name,
-                    version: stack.version,
-                    installLocation: stack.rootPath,
-                  })
-                }
-              >
-                <ScanSearch className="w-3.5 h-3.5" />
-                <span>{copy.actions.inspectFootprint}</span>
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={!stack.detected}
-                onClick={() => onPackStack(stack)}
-              >
-                <PackagePlus className="w-3.5 h-3.5" />
-                <span>{copy.actions.packStack}</span>
-              </Button>
+            <div className="pt-2 border-t border-[var(--surface-border,#DDE7F3)] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                {stack.isCustom && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => onRemoveCustomStack(stack.id)}
+                    className="text-rose-500 hover:text-rose-600"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{isRtl ? 'حذف' : 'Remove'}</span>
+                  </Button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {stack.rootPath && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => onMoveStack(stack)}
+                  >
+                    <HardDrive className="w-3.5 h-3.5" />
+                    <span>{copy.actions.moveDrive}</span>
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    onInspectStack({
+                      id: stack.id,
+                      name: stack.name,
+                      version: stack.version,
+                      installLocation: stack.rootPath,
+                    })
+                  }
+                >
+                  <ScanSearch className="w-3.5 h-3.5" />
+                  <span>{copy.actions.inspectFootprint}</span>
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={!stack.detected}
+                  onClick={() => onPackStack(stack)}
+                >
+                  <PackagePlus className="w-3.5 h-3.5" />
+                  <span>{copy.actions.packStack}</span>
+                </Button>
+              </div>
             </div>
           </Card>
         );
       })}
+      </div>
     </div>
   );
 };

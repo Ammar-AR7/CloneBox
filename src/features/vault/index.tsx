@@ -21,7 +21,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { Badge, Button, Card, EmptyState, Input, cn } from '@/shared/ui';
+import { Badge, Button, Card, EmptyState, Input, PlainTechHint, cn } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
@@ -296,7 +296,7 @@ export const VaultPage: React.FC = () => {
   return (
     <div className="space-y-5 min-w-0">
       {/* Page Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3" data-tour="vault-header">
         <div className="min-w-0">
           <h1 className="text-lg sm:text-xl font-extrabold text-[var(--color-title,#0E284D)]">
             {t.pages.vault.title}
@@ -328,6 +328,15 @@ export const VaultPage: React.FC = () => {
       </div>
 
       {/* Vault Directory & Stats Header Card */}
+      <PlainTechHint
+        isRtl={language === 'ar'}
+        plain={
+          language === 'ar'
+            ? 'خزنتك هي مكتبة النسخ المحفوظة: يمكنك هنا فحص أي حزمة للتأكد أنها لم تتلف، أو تصديرها كملف تثبيت مستقل (.exe) ترسله لأي جهاز ويندوز فيفتح مباشرة بنقرتين.'
+            : 'Your Vault is your library of saved app & stack bundles: verify any bundle is intact before formatting, or export a standalone .exe installer that opens on any Windows PC with a double-click.'
+        }
+        tech="Verify reads every block in the CLONEBX1 footer index and checks its SHA-256 digest (and AES-GCM auth tag when encrypted). SFX Export appends the .clonebox payload + 16-byte CBXSFX01 magic trailer onto clonebox-sfx-stub.exe."
+      />
       <Card className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0 flex-1">

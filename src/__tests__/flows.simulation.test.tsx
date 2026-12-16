@@ -52,6 +52,8 @@ vi.mock('@/core/ipc/cloneboxApi', () => ({
     scanInstalledApps: vi.fn(),
     scanDevStacks: vi.fn(),
     inspectAppFootprint: vi.fn(),
+    addCustomDevStack: vi.fn(),
+    removeCustomDevStack: vi.fn(),
     packBundle: vi.fn(),
     inspectPackage: vi.fn(),
     verifyPackageIntegrity: vi.fn(),
@@ -1075,5 +1077,139 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
       expect(api.setFileAssociation).toHaveBeenCalledWith({ enabled: true });
       expect(settings.container.textContent).toContain('Unregister .clonebox');
     });
+  });
+
+  it('simulates Explorer Smart App Filters (Running Now, Games, System) and Custom Dev Stack creation', async () => {
+    const api = vi.mocked(cloneboxApi);
+    const smartApps: InstalledApp[] = [
+      {
+        id: 'app-game-1',
+        name: 'Steam Client',
+        version: '2.10',
+        publisher: 'Valve',
+        installLocation: 'D:\\Games\\Steam',
+        displayIcon: '',
+        estimatedSizeBytes: 850_000_000,
+        category: 'app',
+        linkedAppIds: [],
+        appGroup: 'games',
+        isRunning: true,
+      },
+      {
+        id: 'app-sys-1',
+        name: 'Microsoft Visual C++ 2022 Redistributable',
+        version: '14.40',
+        publisher: 'Microsoft Corporation',
+        installLocation: 'C:\\Windows\\System32',
+        displayIcon: '',
+        estimatedSizeBytes: 65_000_000,
+        category: 'app',
+        linkedAppIds: [],
+        appGroup: 'system',
+        isRunning: false,
+      },
+      {
+        id: 'app-dev-1',
+        name: 'Android Studio',
+        version: '2024.2',
+        publisher: 'Google LLC',
+        installLocation: 'C:\\Program Files\\Android\\Android Studio',
+        displayIcon: '',
+        estimatedSizeBytes: 2_100_000_000,
+        category: 'dev_stack',
+        linkedAppIds: ['flutter-app'],
+        recipeId: 'android_studio',
+        appGroup: 'dev',
+        isRunning: false,
+      },
+    ];
+
+    const createdCustomStack: DevStack = {
+      id: 'custom-go-workspace',
+      recipeId: 'custom-go-workspace',
+      name: 'Go Workspace',
+      description: 'Go toolchain, GOPATH, and module cache',
+      detected: true,
+      rootPath: 'C:\\Program Files\\Go',
+      heavyDirs: [],
+      envVars: [
+        {
+          scope: 'user',
+          name: 'GOPATH',
+          value: 'C:\\Users\\Dev\\go',
+          isPathList: false,
+          matchedTokens: [],
+        },
+      ],
+      linkedStackIds: ['vscode', 'dev_dotfiles'],
+      iconKey: 'custom',
+      isCustom: true,
+    };
+
+    api.scanInstalledApps.mockResolvedValue(smartApps);
+    api.addCustomDevStack.mockResolvedValue([...MOCK_STACKS, createdCustomStack]);
+    api.removeCustomDevStack.mockResolvedValue(MOCK_STACKS);
+
+    const explorer = renderWithQuery(<ExplorerPage />);
+
+    await waitForCondition(() => {
+      expect(explorer.container.textContent).toContain('Steam Client');
+      expect(explorer.container.textContent).toContain('Microsoft Visual C++');
+      expect(explorer.container.textContent).toContain('Android Studio');
+    });
+
+    const filtersBar = explorer.container.querySelector('[data-tour="explorer-filters"]')!;
+
+    // Smart Filter: Running Now -> isolates Steam Client only
+    clickEl(findButtonByText(filtersBar, 'Running Now'));
+    await waitForCondition(() => {
+      expect(explorer.container.textContent).toContain('Steam Client');
+      expect(explorer.container.textContent).not.toContain('Microsoft Visual C++');
+      expect(explorer.container.textContent).not.toContain('Android Studio');
+    });
+
+    // Smart Filter: Games -> isolates Steam Client
+    clickEl(findButtonByText(filtersBar, 'Games'));
+    await waitForCondition(() => {
+      expect(explorer.container.textContent).toContain('Steam Client');
+      expect(explorer.container.textContent).not.toContain('Microsoft Visual C++');
+    });
+
+    // Smart Filter: System -> isolates Microsoft Visual C++
+    clickEl(findButtonByText(filtersBar, 'System'));
+    await waitForCondition(() => {
+      expect(explorer.container.textContent).toContain('Microsoft Visual C++');
+      expect(explorer.container.textContent).not.toContain('Steam Client');
+    });
+
+    // Reset filter via All pill & switch to Dev Stacks tab to add a Custom Dev Stack
+    clickEl(findButtonByText(filtersBar, 'All'));
+    await waitForCondition(() => {
+      expect(explorer.container.textContent).toContain('Steam Client');
+      expect(explorer.container.textContent).toContain('Android Studio');
+    });
+    clickEl(findButtonByText(explorer.container, 'Dev Stacks'));
+    await waitForCondition(() => {
+      expect(explorer.container.textContent).toContain('Add Custom Dev Stack');
+    });
+
+    clickEl(findButtonByText(explorer.container, 'Add Custom Dev Stack'));
+    await waitForCondition(() => {
+      const dialog = explorer.container.querySelector('[role="dialog"]');
+      expect(dialog?.textContent).toContain('Add Custom Dev Stack');
+    });
+
+    const dialog = explorer.container.querySelector('[role="dialog"]')!;
+    clickEl(findButtonByText(dialog, '+ Go SDK'));
+    clickEl(findButtonByText(dialog, 'Save Custom Stack'));
+
+    await waitForCondition(() => {
+      expect(api.addCustomDevStack).toHaveBeenCalledTimes(1);
+      expect(explorer.container.textContent).toContain('Go Workspace');
+    });
+
+    const submitted = api.addCustomDevStack.mock.calls[0][0].stack;
+    expect(submitted.name).toBe('Go Workspace');
+    expect(submitted.envVarNames).toEqual(['GOPATH', 'GOROOT', 'GOMODCACHE']);
   });
 });

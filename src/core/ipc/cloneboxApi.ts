@@ -4,6 +4,7 @@ import type {
   ActivityLogEntry,
   AppFootprint,
   AppSettings,
+  CustomDevStack,
   DevStack,
   DriveInfo,
   FileAssociationStatus,
@@ -76,6 +77,12 @@ export const cloneboxApi = {
 
   inspectAppFootprint: (params: { appIds: string[] }): Promise<AppFootprint[]> =>
     safeInvoke<AppFootprint[]>('inspect_app_footprint', params),
+
+  addCustomDevStack: (params: { stack: CustomDevStack }): Promise<DevStack[]> =>
+    safeInvoke<DevStack[]>('add_custom_dev_stack', params),
+
+  removeCustomDevStack: (params: { id: string }): Promise<DevStack[]> =>
+    safeInvoke<DevStack[]>('remove_custom_dev_stack', params),
 
   // Packaging & Verification
   packBundle: (params: { config: PackConfig }): Promise<PackResult> =>

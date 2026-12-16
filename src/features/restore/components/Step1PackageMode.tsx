@@ -16,7 +16,7 @@ import {
   Sliders,
   Sparkles,
 } from 'lucide-react';
-import { Badge, Button, Card, Switch, cn } from '@/shared/ui';
+import { Badge, Button, Card, PlainTechHint, Switch, cn } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type {
   PackageBlockInfo,
@@ -333,6 +333,16 @@ export const Step1PackageMode: React.FC<Step1PackageModeProps> = ({
           <FolderCog className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
           {txt.modeTitle}
         </h2>
+
+        <PlainTechHint
+          isRtl={language === 'ar'}
+          plain={
+            language === 'ar'
+              ? 'اختر «تثبيت كامل» لجهاز جديد بالكامل، «استعادة الذاكرة فقط» إذا كان البرنامج مثبتاً مسبقاً وتريد نقل إعداداتك وحساباتك فقط، أو «دمج الكاش» لتسريع التطوير بدون إعادة تنزيل الحزم.'
+              : 'Pick Full Install on a fresh PC, Memory Only when apps are already installed and you only want your settings back, or Smart Cache Merge to copy heavy package caches without overwriting binaries.'
+          }
+          tech="Modes filter extracted .clonebox archive blocks by layer: FULL (all 8 layers), CUSTOM (per-app + layer toggle), MEMORY_ONLY (memory/registry/env layers), CACHE_MERGE (non-destructive merge into existing PUB_CACHE / GRADLE_USER_HOME / npm dirs)."
+        />
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {modeCards.map(({ id, icon: Icon, badge }) => {

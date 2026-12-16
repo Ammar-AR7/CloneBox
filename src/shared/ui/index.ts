@@ -8,3 +8,4 @@ export { ProgressBar, type ProgressBarProps } from './ProgressBar';
 export { Switch, type SwitchProps } from './Switch';
 export { EmptyState, type EmptyStateProps } from './EmptyState';
 export { ToastContainer } from './ToastContainer';
+export { PlainTechHint, type PlainTechHintProps } from './PlainTechHint';

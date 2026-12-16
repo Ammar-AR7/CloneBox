@@ -24,6 +24,7 @@ export const translations = {
       cancelJob: 'إلغاء',
       collapseSidebar: 'طي القائمة',
       expandSidebar: 'توسيع القائمة',
+      guide: 'الدليل والجولة',
     },
     common: {
       loading: 'جاري التحميل...',
@@ -91,6 +92,7 @@ export const translations = {
       cancelJob: 'Cancel',
       collapseSidebar: 'Collapse Sidebar',
       expandSidebar: 'Expand Sidebar',
+      guide: 'Guide & Tour',
     },
     common: {
       loading: 'Loading...',
