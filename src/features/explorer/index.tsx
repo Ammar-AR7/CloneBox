@@ -14,6 +14,7 @@ import {
   HardDrive,
   Layers,
   PackagePlus,
+  Plus,
   RefreshCw,
   Search,
   X,
@@ -23,11 +24,18 @@ import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
-import type { AppCategory, CustomDevStack, DevStack, InstalledApp } from '@/types/clonebox';
+import type {
+  AppCategory,
+  CustomAppEntry,
+  CustomDevStack,
+  DevStack,
+  InstalledApp,
+} from '@/types/clonebox';
 import { InstalledAppsTable } from './InstalledAppsTable';
 import { DevStacksGrid } from './DevStacksGrid';
 import { FootprintInspectorModal, type InspectTarget } from './FootprintInspectorModal';
 import { CustomDevStackModal } from './CustomDevStackModal';
+import { CustomAppModal } from './CustomAppModal';
 import {
   getExplorerCopy,
   resolveSmartAppGroup,
@@ -59,6 +67,36 @@ export const ExplorerPage: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
   const [customModalOpen, setCustomModalOpen] = useState(false);
+  const [customAppModalOpen, setCustomAppModalOpen] = useState(false);
+
+  const addCustomAppMutation = useMutation({
+    mutationFn: (app: CustomAppEntry) => cloneboxApi.addCustomApp({ app }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['explorer', 'installed-apps'], updated);
+      addToast({
+        title: language === 'ar' ? 'تمت إضافة البرنامج/اللعبة بنجاح' : 'App/Game added to catalog',
+        variant: 'success',
+      });
+    },
+    onError: (err) => {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    },
+  });
+
+  const removeCustomAppMutation = useMutation({
+    mutationFn: (id: string) => cloneboxApi.removeCustomApp({ id }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['explorer', 'installed-apps'], updated);
+      addToast({
+        title: language === 'ar' ? 'تمت إزالة البرنامج المضاف' : 'Custom app removed',
+        variant: 'info',
+      });
+    },
+  });
 
   const addCustomStackMutation = useMutation({
     mutationFn: (stack: CustomDevStack) => cloneboxApi.addCustomDevStack({ stack }),
@@ -383,6 +421,15 @@ export const ExplorerPage: React.FC = () => {
                   <CheckSquare className="w-3.5 h-3.5" />
                   <span>{copy.toolbar.selectAllFiltered}</span>
                 </Button>
+
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => setCustomAppModalOpen(true)}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{copy.addCustomAppBtn}</span>
+                </Button>
               </>
             ) : (
               <select
@@ -486,6 +533,7 @@ export const ExplorerPage: React.FC = () => {
           onPackMemory={(app) => handlePackApps([app.id], 'memory_only')}
           onMoveDrive={handleMoveDrive}
           onInspect={(target) => setInspectTarget(target)}
+          onRemoveCustomApp={(id) => removeCustomAppMutation.mutate(id)}
         />
       ) : (
         <DevStacksGrid
@@ -557,6 +605,16 @@ export const ExplorerPage: React.FC = () => {
           await addCustomStackMutation.mutateAsync(stack);
         }}
         isSaving={addCustomStackMutation.isPending}
+      />
+
+      {/* Custom App / Game Dual EXE/Folder Modal */}
+      <CustomAppModal
+        openModal={customAppModalOpen}
+        onClose={() => setCustomAppModalOpen(false)}
+        onSave={async (app) => {
+          await addCustomAppMutation.mutateAsync(app);
+        }}
+        isSaving={addCustomAppMutation.isPending}
       />
     </div>
   );

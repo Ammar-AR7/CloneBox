@@ -503,6 +503,135 @@ pub struct PreparedBlock {
     pub encrypted: bool,
 }
 
+pub struct StreamingArchiveWriter<W: Write + Seek> {
+    writer: W,
+    base_offset: u64,
+    encrypted: bool,
+    header: ArchiveHeader,
+    cursor: u64,
+    index_blocks: Vec<PackageBlockInfo>,
+    next_block_index: u64,
+}
+
+impl<W: Write + Seek> StreamingArchiveWriter<W> {
+    pub fn begin(
+        mut writer: W,
+        base_offset: u64,
+        encrypted: bool,
+        salt_nonce: Option<([u8; SALT_LEN], [u8; NONCE_LEN])>,
+    ) -> Result<Self, String> {
+        let flags = if encrypted { FLAG_ENCRYPTED } else { 0 };
+        let (salt, base_nonce) = match (encrypted, salt_nonce) {
+            (true, Some((s, n))) => (Some(s), Some(n)),
+            (true, None) => {
+                return Err("Encrypted archive writer requires salt and base nonce".to_string());
+            }
+            (false, _) => (None, None),
+        };
+
+        let header = ArchiveHeader {
+            version: FORMAT_VERSION,
+            flags,
+            index_offset: 0,
+            index_length: 0,
+            salt,
+            base_nonce,
+        };
+
+        writer
+            .seek(SeekFrom::Start(base_offset))
+            .map_err(|e| format!("Failed to seek archive start: {}", e))?;
+        writer
+            .write_all(&header.to_bytes())
+            .map_err(|e| format!("Failed to write placeholder header: {}", e))?;
+
+        if let (Some(ref s), Some(ref n)) = (header.salt, header.base_nonce) {
+            writer
+                .write_all(s)
+                .map_err(|e| format!("Failed to write archive salt: {}", e))?;
+            writer
+                .write_all(n)
+                .map_err(|e| format!("Failed to write archive nonce: {}", e))?;
+        }
+
+        let cursor = header.data_start_offset();
+        Ok(Self {
+            writer,
+            base_offset,
+            encrypted,
+            header,
+            cursor,
+            index_blocks: Vec::new(),
+            next_block_index: 0,
+        })
+    }
+
+    pub fn next_block_index(&self) -> u64 {
+        self.next_block_index
+    }
+
+    pub fn write_prepared_block(&mut self, blk: &PreparedBlock) -> Result<u64, String> {
+        let compressed_size = blk.payload_on_disk.len() as u64;
+        self.writer
+            .write_all(&blk.payload_on_disk)
+            .map_err(|e| format!("Failed to write block '{}': {}", blk.key, e))?;
+
+        self.index_blocks.push(PackageBlockInfo {
+            key: blk.key.clone(),
+            app_id: blk.app_id.clone(),
+            layer: blk.layer.clone(),
+            subkey: blk.subkey.clone(),
+            offset: self.cursor,
+            compressed_size,
+            uncompressed_size: blk.uncompressed_size,
+            blake3: blk.sha256_hex.clone(),
+            encrypted: blk.encrypted,
+        });
+        self.cursor = self
+            .cursor
+            .checked_add(compressed_size)
+            .ok_or_else(|| "Archive size overflow".to_string())?;
+        self.next_block_index += 1;
+        Ok(compressed_size)
+    }
+
+    pub fn finish(mut self) -> Result<(W, ArchiveIndex), String> {
+        let index = ArchiveIndex {
+            version: FORMAT_VERSION,
+            encrypted: self.encrypted,
+            blocks: self.index_blocks,
+        };
+        let idx_bytes = serde_json::to_vec(&index)
+            .map_err(|e| format!("Failed to serialize archive index: {}", e))?;
+
+        self.header.index_offset = self.cursor;
+        self.header.index_length = idx_bytes.len() as u64;
+        let archive_end = self
+            .base_offset
+            .checked_add(self.header.index_offset)
+            .and_then(|v| v.checked_add(self.header.index_length))
+            .ok_or_else(|| "Archive end offset overflow".to_string())?;
+
+        self.writer
+            .write_all(&idx_bytes)
+            .map_err(|e| format!("Failed to write archive index: {}", e))?;
+        self.writer
+            .seek(SeekFrom::Start(self.base_offset))
+            .map_err(|e| format!("Failed to seek header for finalization: {}", e))?;
+        self.writer
+            .write_all(&self.header.to_bytes())
+            .map_err(|e| format!("Failed to write finalized archive header: {}", e))?;
+        self.writer
+            .seek(SeekFrom::Start(archive_end))
+            .map_err(|e| format!("Failed to seek archive end: {}", e))?;
+        self.writer
+            .flush()
+            .map_err(|e| format!("Failed to flush archive writer: {}", e))?;
+
+        Ok((self.writer, index))
+    }
+}
+
 pub fn write_archive<W: Write + Seek>(
     writer: &mut W,
     encrypted: bool,

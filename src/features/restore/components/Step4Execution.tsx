@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Archive,
@@ -16,6 +16,8 @@ import {
 } from 'lucide-react';
 import { Badge, Button, Card, Input, ProgressBar, cn } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
+import { useJobStore } from '@/core/store/useJobStore';
+import { formatDigitalClock } from '@/features/pack/utils';
 import type {
   HealthCheckItem,
   HealthCheckResult,
@@ -83,8 +85,33 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
   onCloseInstaller,
 }) => {
   const txt = restoreTexts[language].step4;
+  const restoreSession = useJobStore((s) => s.restoreSession ?? null);
+  const jobStartedAtMs = useJobStore((s) => s.jobStartedAtMs ?? {});
   const [customCmd, setCustomCmd] = useState('');
   const [checksList, setChecksList] = useState<HealthCheckResult[]>(healthCheckResults);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const fallbackStartRef = useRef<number | null>(null);
+
+  const storeStartedAtMs =
+    restoreSession?.startedAtMs ??
+    (activeJob?.jobId ? jobStartedAtMs[activeJob.jobId] : undefined);
+
+  useEffect(() => {
+    if (!running) {
+      fallbackStartRef.current = null;
+      setElapsedSeconds(0);
+      return;
+    }
+    const originMs = storeStartedAtMs ?? fallbackStartRef.current ?? Date.now();
+    if (storeStartedAtMs === undefined && fallbackStartRef.current === null) {
+      fallbackStartRef.current = originMs;
+    }
+    setElapsedSeconds(Math.max(0, Math.floor((Date.now() - originMs) / 1000)));
+    const id = window.setInterval(() => {
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - originMs) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [running, storeStartedAtMs]);
 
   useEffect(() => {
     setChecksList(healthCheckResults);
@@ -196,10 +223,28 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
               </div>
               <div className="p-2.5 rounded-xl bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/50 border border-[var(--surface-border,#DDE7F3)]">
                 <span className="text-[11px] text-[var(--color-muted,#475E7A)] block">
-                  {txt.etaLabel}
+                  {`${txt.etaLabel} • ${txt.elapsedLabel}`}
                 </span>
-                <span className="font-bold tabular-nums">
-                  <BidiDuration seconds={activeJob.etaSeconds} lang={language} />
+                <span
+                  dir={language === 'ar' ? 'rtl' : 'ltr'}
+                  style={{ direction: language === 'ar' ? 'rtl' : 'ltr', unicodeBidi: 'isolate' }}
+                  className="font-bold inline-flex items-center gap-1.5 [unicode-bidi:isolate] tabular-nums whitespace-nowrap"
+                >
+                  <span
+                    dir="ltr"
+                    style={{ direction: 'ltr', unicodeBidi: 'isolate' }}
+                    className="inline-block [unicode-bidi:isolate] tabular-nums"
+                  >
+                    {formatDigitalClock(activeJob.etaSeconds)}
+                  </span>
+                  <span aria-hidden="true">•</span>
+                  <span
+                    dir="ltr"
+                    style={{ direction: 'ltr', unicodeBidi: 'isolate' }}
+                    className="inline-block [unicode-bidi:isolate] tabular-nums"
+                  >
+                    {formatDigitalClock(elapsedSeconds)}
+                  </span>
                 </span>
               </div>
             </div>

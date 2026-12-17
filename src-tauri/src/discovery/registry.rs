@@ -1005,7 +1005,7 @@ pub fn is_app_running(
 }
 
 #[cfg(target_os = "windows")]
-fn collect_running_process_snapshot() -> (HashSet<String>, HashSet<String>) {
+pub fn collect_running_process_snapshot() -> (HashSet<String>, HashSet<String>) {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -1080,7 +1080,7 @@ fn collect_running_process_snapshot() -> (HashSet<String>, HashSet<String>) {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn collect_running_process_snapshot() -> (HashSet<String>, HashSet<String>) {
+pub fn collect_running_process_snapshot() -> (HashSet<String>, HashSet<String>) {
     (HashSet::new(), HashSet::new())
 }
 
@@ -1277,6 +1277,8 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
                     recipe_id,
                     app_group,
                     is_running,
+                    is_custom: false,
+                    executable_path: None,
                 });
             }
         }
@@ -1357,6 +1359,110 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
     apps
 }
 
+fn is_broad_registry_candidate(sub: &str) -> bool {
+    let norm = sub
+        .trim()
+        .replace('/', "\\")
+        .trim_matches('\\')
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    let last_seg = norm.rsplit('\\').next().unwrap_or(&norm);
+    if matches!(
+        last_seg,
+        "software"
+            | "microsoft"
+            | "windows"
+            | "classes"
+            | "valve"
+            | "steam"
+            | "policies"
+            | "registeredapplications"
+            | "appdatalow"
+            | "odbc"
+            | "clients"
+            | "wow6432node"
+            | "google"
+            | "mozilla"
+            | "adobe"
+            | "epic games"
+            | "epicgames"
+            | "unity"
+            | "unity technologies"
+    ) {
+        return true;
+    }
+    false
+}
+
+/// Build deduplicated `(hive, subkey)` registry candidates for an app outside Uninstall hives.
+pub fn build_software_registry_candidates(
+    app_name: &str,
+    publisher: &str,
+    primary_reg_key: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<(&'static str, String)> = Vec::new();
+
+    let mut push_candidate = |hive: &'static str, sub: String, allow_broad: bool| {
+        let clean_sub = sub.trim().replace('/', "\\").trim_matches('\\').to_string();
+        if clean_sub.is_empty() {
+            return;
+        }
+        if !allow_broad && is_broad_registry_candidate(&clean_sub) {
+            return;
+        }
+        let dedup = format!("{}\\{}", hive, clean_sub).to_ascii_lowercase();
+        if seen.insert(dedup) {
+            candidates.push((hive, clean_sub));
+        }
+    };
+
+    if let Some(primary) = primary_reg_key {
+        if let Ok((hive, sub)) = split_hive_and_path(primary) {
+            push_candidate(hive, sub, true);
+        }
+    }
+
+    let clean_name = app_name.trim();
+    let short_name = clean_name
+        .split(&['(', '['][..])
+        .next()
+        .unwrap_or(clean_name)
+        .trim();
+    let no_spaces: String = short_name.chars().filter(|c| !c.is_whitespace()).collect();
+    let clean_pub = publisher.trim();
+    let short_pub = clean_pub
+        .split(&[',', '('][..])
+        .next()
+        .unwrap_or(clean_pub)
+        .trim();
+    let pub_no_spaces: String = short_pub.chars().filter(|c| !c.is_whitespace()).collect();
+
+    for name_variant in [clean_name, short_name, no_spaces.as_str()] {
+        if name_variant.len() < 3 {
+            continue;
+        }
+        for pub_variant in [clean_pub, short_pub, pub_no_spaces.as_str()] {
+            if pub_variant.len() >= 2 && !pub_variant.eq_ignore_ascii_case(name_variant) {
+                push_candidate("HKCU", format!("Software\\{}\\{}", pub_variant, name_variant), false);
+                push_candidate("HKLM", format!("SOFTWARE\\{}\\{}", pub_variant, name_variant), false);
+                push_candidate(
+                    "HKLM",
+                    format!("SOFTWARE\\WOW6432Node\\{}\\{}", pub_variant, name_variant),
+                    false,
+                );
+            }
+        }
+        push_candidate("HKCU", format!("Software\\{}", name_variant), false);
+        push_candidate("HKLM", format!("SOFTWARE\\{}", name_variant), false);
+        push_candidate("HKLM", format!("SOFTWARE\\WOW6432Node\\{}", name_variant), false);
+    }
+
+    candidates
+}
+
 /// Find registry entries likely belonging to an application for footprint inspection & packing.
 pub fn find_matching_registry_keys(
     app_name: &str,
@@ -1369,49 +1475,8 @@ pub fn find_matching_registry_keys(
     {
         use winreg::enums::*;
 
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut candidates: Vec<(&str, String)> = Vec::new();
-
-        if let Some(primary) = primary_reg_key {
-            if let Ok((hive, sub)) = split_hive_and_path(primary) {
-                candidates.push((hive, sub));
-            }
-        }
-
-        let clean_name = app_name.trim();
-        let short_name = clean_name
-            .split(&['(', '['][..])
-            .next()
-            .unwrap_or(clean_name)
-            .trim();
-        let no_spaces: String = short_name.chars().filter(|c| !c.is_whitespace()).collect();
-        let clean_pub = publisher.trim();
-        let short_pub = clean_pub
-            .split(&[',', '('][..])
-            .next()
-            .unwrap_or(clean_pub)
-            .trim();
-
-        for name_variant in [clean_name, short_name, no_spaces.as_str()] {
-            if name_variant.len() < 2 {
-                continue;
-            }
-            for pub_variant in [clean_pub, short_pub] {
-                if !pub_variant.is_empty() {
-                    candidates.push(("HKCU", format!("Software\\{}\\{}", pub_variant, name_variant)));
-                    candidates.push(("HKLM", format!("SOFTWARE\\{}\\{}", pub_variant, name_variant)));
-                }
-            }
-            candidates.push(("HKCU", format!("Software\\{}", name_variant)));
-            candidates.push(("HKLM", format!("SOFTWARE\\{}", name_variant)));
-            candidates.push(("HKLM", format!("SOFTWARE\\WOW6432Node\\{}", name_variant)));
-        }
-
+        let candidates = build_software_registry_candidates(app_name, publisher, primary_reg_key);
         for (hive, sub) in candidates {
-            let dedup = format!("{}\\{}", hive, sub).to_ascii_lowercase();
-            if !seen.insert(dedup) {
-                continue;
-            }
             let Ok(root) = open_predef_hive(hive) else {
                 continue;
             };
@@ -1419,6 +1484,10 @@ pub fn find_matching_registry_keys(
                 continue;
             };
             let value_count = key.enum_values().count() as u32;
+            let has_subkeys = key.enum_keys().next().is_some();
+            if value_count == 0 && !has_subkeys && primary_reg_key.is_none() {
+                continue;
+            }
             results.push(RegistryEntry {
                 hive: hive.to_string(),
                 key_path: sub.clone(),
@@ -1584,5 +1653,24 @@ mod tests {
         assert!(is_app_running(r"C:\Program Files\MyTool", "", &paths, &names));
         assert!(is_app_running("", r"C:\Custom\mytool.exe,0", &paths, &names));
         assert!(!is_app_running(r"C:\Program Files", r"C:\Windows\System32\msiexec.exe", &paths, &names));
+    }
+
+    #[test]
+    fn build_software_registry_candidates_includes_vendor_fallbacks_and_skips_broad_keys() {
+        let candidates = build_software_registry_candidates("Hollow Knight", "Team Cherry", None);
+        assert!(candidates
+            .iter()
+            .any(|(h, s)| *h == "HKCU" && s == r"Software\Team Cherry\Hollow Knight"));
+        assert!(candidates
+            .iter()
+            .any(|(h, s)| *h == "HKCU" && s == r"Software\Hollow Knight"));
+        assert!(candidates
+            .iter()
+            .any(|(h, s)| *h == "HKLM" && s == r"SOFTWARE\WOW6432Node\Hollow Knight"));
+
+        let broad = build_software_registry_candidates("Steam", "Valve", None);
+        assert!(!broad
+            .iter()
+            .any(|(_, s)| s.eq_ignore_ascii_case(r"Software\Steam") || s.eq_ignore_ascii_case(r"Software\Valve")));
     }
 }

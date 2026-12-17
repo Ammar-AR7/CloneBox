@@ -605,6 +605,8 @@ mod tests {
             enable_notifications: false,
             custom_exclusion_globs: vec!["*.tmp".to_string(), " ".to_string()],
             custom_dev_stacks: Vec::new(),
+            custom_apps: Vec::new(),
+            app_path_overrides: std::collections::HashMap::new(),
         };
 
         let saved = save_settings_to_path(&updated, &settings_path).expect("save settings");
@@ -708,6 +710,8 @@ mod tests {
             output_mode: None,
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
         };
 
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
@@ -782,6 +786,8 @@ mod tests {
             output_mode: None,
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
         };
 
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)

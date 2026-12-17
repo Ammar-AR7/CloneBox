@@ -665,6 +665,83 @@ pub fn open_in_explorer(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolves the target drive/mount label and free bytes available for any file or directory path
+/// (including non-existent files/subfolders by walking up to the nearest existing ancestor).
+pub fn get_free_space_for_path(path: &Path) -> Option<(String, u64)> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let trimmed = path.to_string_lossy().trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let abs = if Path::new(&trimmed).is_absolute() {
+            PathBuf::from(&trimmed)
+        } else {
+            std::env::current_dir().ok()?.join(&trimmed)
+        };
+        let norm_str = abs.to_string_lossy().replace('/', "\\");
+        let label = if norm_str.len() >= 2 && norm_str.as_bytes()[1] == b':' {
+            format!("{}:", norm_str.chars().next()?.to_ascii_uppercase())
+        } else if norm_str.starts_with(r"\\") {
+            let trimmed_unc = norm_str.trim_start_matches('\\');
+            let mut parts = trimmed_unc.split('\\');
+            match (parts.next(), parts.next()) {
+                (Some(srv), Some(share)) if !srv.is_empty() && !share.is_empty() => {
+                    format!(r"\\{}\{}", srv, share)
+                }
+                _ => norm_str.clone(),
+            }
+        } else {
+            norm_str.clone()
+        };
+
+        let mut probe: Option<&Path> = Some(abs.as_path());
+        while let Some(cur) = probe {
+            if cur.exists() {
+                let mut query_str = cur.to_string_lossy().replace('/', "\\");
+                if !query_str.ends_with('\\') {
+                    query_str.push('\\');
+                }
+                let wide: Vec<u16> = query_str.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut free_avail: u64 = 0;
+                if unsafe {
+                    GetDiskFreeSpaceExW(
+                        PCWSTR(wide.as_ptr()),
+                        Some(&mut free_avail),
+                        None,
+                        None,
+                    )
+                    .is_ok()
+                } {
+                    return Some((label, free_avail));
+                }
+            }
+            probe = cur.parent();
+        }
+
+        if label.len() == 2 && label.ends_with(':') {
+            let root = format!("{}\\", label);
+            let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut free_avail: u64 = 0;
+            if unsafe {
+                GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_avail), None, None).is_ok()
+            } {
+                return Some((label, free_avail));
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[tauri::command]
 pub fn get_system_drives() -> Result<Vec<DriveInfo>, String> {
     #[cfg(target_os = "windows")]
@@ -818,5 +895,17 @@ mod tests {
         assert_eq!(taken["restoreWizard"]["packagePath"], "D:\\Apps\\Zajil.exe");
         // Second call returns None (one-shot)
         assert!(take_pending_uac_resume().is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn get_free_space_for_path_resolves_nonexistent_nested_target() {
+        let probe = std::env::temp_dir()
+            .join("cbx_nonexistent_subdir_level1")
+            .join("level2")
+            .join("bundle.clonebox");
+        let (label, free) = get_free_space_for_path(&probe).expect("resolve Windows drive free space");
+        assert!(label.ends_with(':') || label.starts_with(r"\\"));
+        assert!(free > 0);
     }
 }

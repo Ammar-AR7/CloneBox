@@ -1,11 +1,13 @@
 use crate::archive::format::{
-    self, ArchiveEntry, BlockRootMeta, PreparedBlock, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE,
-    ENTRY_TYPE_META, ROOTS_META_PATH,
+    self, ArchiveEntry, BlockRootMeta, PreparedBlock, StreamingArchiveWriter, ENTRY_TYPE_DIR,
+    ENTRY_TYPE_FILE, ENTRY_TYPE_META, ROOTS_META_PATH,
 };
 use crate::archive::sfx;
 use crate::archive::tokens::{
-    tokenize_config_bytes, tokenize_registry_dump, tokenize_string, TokenContext,
+    tokenize_config_bytes, tokenize_path, tokenize_registry_dump, tokenize_string, TokenContext,
 };
+use crate::desktop::get_free_space_for_path;
+use crate::discovery::footprint::apply_footprint_override;
 use crate::discovery::recipes::{collect_runtime_snapshot, resolve_dependency_order};
 use crate::discovery::registry::{export_registry_subtree, read_env_vars, RegistryKeyDump};
 use crate::models::{
@@ -15,19 +17,36 @@ use crate::models::{
 use glob::Pattern;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
-struct RawBlockInput {
-    key: String,
-    app_id: String,
-    layer: String,
-    subkey: Option<String>,
-    payload: Vec<u8>,
+pub const DEFAULT_STREAMING_PART_RAW_LIMIT: u64 = 192 * 1024 * 1024;
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 struct CompiledGlob {
@@ -161,17 +180,19 @@ fn record_skipped_locked(skipped_locked: &Mutex<Vec<String>>, path: &Path) {
     }
 }
 
-struct CollectionProgressCtx<'a> {
+struct StreamingProgressCtx<'a> {
     app: Option<&'a tauri::AppHandle>,
     job_id: &'a str,
     start: Instant,
     estimated_total_bytes: u64,
     collected_bytes: AtomicU64,
+    compressed_raw_bytes: AtomicU64,
+    compressed_out_bytes: AtomicU64,
     collected_files: AtomicU64,
     last_emit_ms: AtomicU64,
 }
 
-impl<'a> CollectionProgressCtx<'a> {
+impl<'a> StreamingProgressCtx<'a> {
     fn new(
         app: Option<&'a tauri::AppHandle>,
         job_id: &'a str,
@@ -184,61 +205,234 @@ impl<'a> CollectionProgressCtx<'a> {
             start,
             estimated_total_bytes,
             collected_bytes: AtomicU64::new(0),
+            compressed_raw_bytes: AtomicU64::new(0),
+            compressed_out_bytes: AtomicU64::new(0),
             collected_files: AtomicU64::new(0),
             last_emit_ms: AtomicU64::new(0),
         }
     }
 
-    fn on_file_read(&self, bytes: u64, current_item: &str) {
-        let done_bytes = self.collected_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        let done_files = self.collected_files.fetch_add(1, Ordering::Relaxed) + 1;
-
+    fn emit_throttled(
+        &self,
+        stage: String,
+        current_block: Option<String>,
+        current_item: Option<String>,
+        force: bool,
+    ) {
         let Some(handle) = self.app else {
             return;
         };
-
         let now_ms = self.start.elapsed().as_millis() as u64;
-        let last_ms = self.last_emit_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(last_ms) < 150 {
-            return;
-        }
-        if self
-            .last_emit_ms
-            .compare_exchange(last_ms, now_ms, Ordering::SeqCst, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
+        if !force {
+            let last_ms = self.last_emit_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) < 120 {
+                return;
+            }
+            if self
+                .last_emit_ms
+                .compare_exchange(last_ms, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+                .is_err()
+            {
+                return;
+            }
+        } else {
+            self.last_emit_ms.store(now_ms, Ordering::Relaxed);
         }
 
-        let frac = if self.estimated_total_bytes > 0 {
-            (done_bytes as f64 / self.estimated_total_bytes as f64).clamp(0.0, 1.0)
+        let collected = self.collected_bytes.load(Ordering::Relaxed);
+        let comp_raw = self.compressed_raw_bytes.load(Ordering::Relaxed);
+        let comp_out = self.compressed_out_bytes.load(Ordering::Relaxed);
+        let done_files = self.collected_files.load(Ordering::Relaxed);
+
+        let total = self.estimated_total_bytes.max(collected).max(comp_raw);
+        let weighted_done = (collected.saturating_mul(35) + comp_raw.saturating_mul(65)) / 100;
+        let frac = if total > 0 {
+            (weighted_done as f64 / total as f64).clamp(0.0, 1.0)
         } else {
-            1.0 - (1.0 / (1.0 + done_files as f64 / 200.0))
+            1.0 - (1.0 / (1.0 + (done_files as f64) / 200.0))
         };
-        let pct = (5.0 + frac * 20.0).min(25.0);
+        let pct = (5.0 + frac * 89.0).min(94.0);
         let elapsed = self.start.elapsed().as_secs_f64().max(0.001);
-        let speed_mbps = (done_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+        let speed_bps = weighted_done as f64 / elapsed;
+        let speed_mbps = speed_bps / (1024.0 * 1024.0);
+        let compression_ratio = if comp_raw > 0 && comp_out > 0 {
+            Some((1.0 - (comp_out as f64 / comp_raw as f64)).clamp(0.0, 0.99))
+        } else {
+            None
+        };
+        let remaining_bytes = total.saturating_sub(weighted_done);
+        let eta_seconds = if total > 0 && remaining_bytes == 0 {
+            Some(0)
+        } else if total > 0 && speed_bps > 1.0 {
+            Some(((remaining_bytes as f64) / speed_bps).ceil().max(1.0) as u64)
+        } else {
+            None
+        };
 
         emit_job_progress(
             handle,
             JobProgressEvent {
                 job_id: self.job_id.to_string(),
                 job_type: "pack".to_string(),
-                stage: format!("Collecting files ({} read)", done_files),
-                current_block: None,
-                current_item: Some(current_item.to_string()),
+                stage,
+                current_block,
+                current_item,
                 percent: pct,
-                processed_bytes: done_bytes,
-                compressed_bytes: None,
-                total_bytes: self.estimated_total_bytes.max(done_bytes),
+                processed_bytes: weighted_done,
+                compressed_bytes: if comp_out > 0 { Some(comp_out) } else { None },
+                total_bytes: total,
                 speed_mbps,
-                compression_ratio: None,
-                eta_seconds: None,
+                compression_ratio,
+                eta_seconds,
                 done: false,
                 cancelled: false,
                 error: None,
             },
         );
+    }
+
+    fn on_file_read(&self, bytes: u64, current_item: &str) {
+        self.collected_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let done_files = self.collected_files.fetch_add(1, Ordering::Relaxed) + 1;
+        self.emit_throttled(
+            format!("Streaming & packing ({} files)", done_files),
+            None,
+            Some(current_item.to_string()),
+            false,
+        );
+    }
+
+    fn on_non_file_payload(&self, bytes: u64) {
+        self.collected_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn on_compress_chunk(&self, block_key: &str, chunk_raw: u64, comp_delta: u64) {
+        self.compressed_raw_bytes
+            .fetch_add(chunk_raw, Ordering::Relaxed);
+        if comp_delta > 0 {
+            self.compressed_out_bytes
+                .fetch_add(comp_delta, Ordering::Relaxed);
+        }
+        self.emit_throttled(
+            format!("Compressing {}", block_key),
+            Some(block_key.to_string()),
+            None,
+            false,
+        );
+    }
+
+    fn adjust_compressed_out(&self, add: u64, sub: u64) {
+        if add > 0 {
+            self.compressed_out_bytes.fetch_add(add, Ordering::Relaxed);
+        }
+        if sub > 0 {
+            self.compressed_out_bytes.fetch_sub(sub, Ordering::Relaxed);
+        }
+    }
+}
+
+struct StreamingPackSink<'a, W: Write + Seek> {
+    writer: StreamingArchiveWriter<W>,
+    compression_level: i32,
+    encrypted: bool,
+    derived_key: Option<&'a [u8; 32]>,
+    base_nonce: Option<&'a [u8; format::NONCE_LEN]>,
+    cancel_flag: Option<&'a Arc<AtomicBool>>,
+    progress: &'a StreamingProgressCtx<'a>,
+    total_uncompressed_bytes: u64,
+    total_compressed_bytes: u64,
+    block_count: usize,
+}
+
+impl<'a, W: Write + Seek> StreamingPackSink<'a, W> {
+    fn write_block(
+        &mut self,
+        key: String,
+        app_id: String,
+        layer: String,
+        subkey: Option<String>,
+        raw_payload: Vec<u8>,
+        count_as_non_file: bool,
+    ) -> Result<(), String> {
+        if self
+            .cancel_flag
+            .map(|f| f.load(Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            return Err("Pack operation cancelled by user".to_string());
+        }
+
+        let raw_len = raw_payload.len() as u64;
+        if count_as_non_file {
+            self.progress.on_non_file_payload(raw_len);
+        }
+        let sha_hex = format::sha256_hex(&raw_payload);
+        let mut reported_comp: usize = 0;
+        let compressed = format::compress_payload_with_progress(
+            &raw_payload,
+            self.compression_level,
+            &|| {
+                self.cancel_flag
+                    .map(|f| f.load(Ordering::SeqCst))
+                    .unwrap_or(false)
+            },
+            |chunk_raw_len, comp_so_far| {
+                let delta = comp_so_far.saturating_sub(reported_comp);
+                reported_comp = comp_so_far;
+                self.progress
+                    .on_compress_chunk(&key, chunk_raw_len as u64, delta as u64);
+            },
+        )?;
+        drop(raw_payload);
+
+        let block_idx = self.writer.next_block_index();
+        let payload_on_disk = if let (Some(k), Some(bn)) = (self.derived_key, self.base_nonce) {
+            let ct = format::encrypt_block(k, bn, block_idx, &key, &compressed)?;
+            drop(compressed);
+            ct
+        } else {
+            compressed
+        };
+
+        let comp_len = payload_on_disk.len() as u64;
+        let reported_u64 = reported_comp as u64;
+        if comp_len >= reported_u64 {
+            self.progress.adjust_compressed_out(comp_len - reported_u64, 0);
+        } else {
+            self.progress.adjust_compressed_out(0, reported_u64 - comp_len);
+        }
+
+        let prepared = PreparedBlock {
+            key: key.clone(),
+            app_id,
+            layer,
+            subkey,
+            uncompressed_size: raw_len,
+            sha256_hex: sha_hex,
+            payload_on_disk,
+            encrypted: self.encrypted,
+        };
+        self.writer.write_prepared_block(&prepared)?;
+        drop(prepared);
+
+        self.total_uncompressed_bytes = self.total_uncompressed_bytes.saturating_add(raw_len);
+        self.total_compressed_bytes = self.total_compressed_bytes.saturating_add(comp_len);
+        self.block_count += 1;
+        self.progress.emit_throttled(
+            format!("Packed {}", key),
+            Some(key),
+            None,
+            false,
+        );
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(W, format::ArchiveIndex, u64, u64, usize), String> {
+        let total_uncomp = self.total_uncompressed_bytes;
+        let total_comp = self.total_compressed_bytes;
+        let count = self.block_count;
+        let (writer, index) = self.writer.finish()?;
+        Ok((writer, index, total_uncomp, total_comp, count))
     }
 }
 
@@ -252,10 +446,12 @@ struct RootSource<'a> {
 }
 
 fn norm_win_path_lower(p: &Path) -> String {
-    p.to_string_lossy()
+    let s = p
+        .to_string_lossy()
         .replace('/', "\\")
         .trim_end_matches('\\')
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
 fn path_matches_or_inside(candidate_lower: &str, prefix_lower: &str) -> bool {
@@ -267,18 +463,172 @@ fn path_matches_or_inside(candidate_lower: &str, prefix_lower: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('\\'))
 }
 
-fn collect_roots_block_entries(
+fn resolve_pack_app_layers<'a>(
+    config: &'a PackConfig,
+    app_id: &str,
+) -> (bool, bool, bool, bool, Option<&'a [String]>) {
+    if let Some(sel) = config.app_layer_selections.get(app_id) {
+        let mem_subkeys = sel
+            .selected_memory_subkeys
+            .as_deref()
+            .or_else(|| config.selected_memory_subkeys.get(app_id).map(|v| v.as_slice()));
+        (
+            sel.include_runtime,
+            sel.include_cache,
+            sel.include_registry,
+            sel.include_shortcuts,
+            mem_subkeys,
+        )
+    } else {
+        (
+            config.include_runtime,
+            config.include_cache,
+            true,
+            true,
+            config.selected_memory_subkeys.get(app_id).map(|v| v.as_slice()),
+        )
+    }
+}
+
+fn resolve_excluded_subpath_for_root(
+    base_path: &Path,
+    base_norm: &str,
+    candidate_path: &Path,
+) -> Option<String> {
+    let cand_norm = norm_win_path_lower(candidate_path);
+    if cand_norm != base_norm && path_matches_or_inside(&cand_norm, base_norm) {
+        return Some(cand_norm);
+    }
+    if let (Ok(base_canon), Ok(cand_canon)) =
+        (fs::canonicalize(base_path), fs::canonicalize(candidate_path))
+    {
+        if let Ok(rel) = cand_canon.strip_prefix(&base_canon) {
+            if !rel.as_os_str().is_empty() {
+                return Some(norm_win_path_lower(&base_path.join(rel)));
+            }
+        }
+    }
+    None
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn estimate_extra_paths_raw_bytes(extra_paths: &[String]) -> u64 {
+    let mut sum = 0u64;
+    for raw in extra_paths {
+        let p = Path::new(raw.trim());
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            sum = sum.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            for entry in WalkDir::new(p).follow_links(false).into_iter().flatten() {
+                if entry.file_type().is_file() {
+                    if let Ok(md) = entry.metadata() {
+                        sum = sum.saturating_add(md.len());
+                    }
+                }
+            }
+        }
+    }
+    sum
+}
+
+pub fn estimate_required_pack_output_bytes(
+    output_mode: PackOutputMode,
+    compression_level: i32,
+    estimated_raw_bytes: u64,
+    stub_bytes_hint: u64,
+) -> u64 {
+    let lvl = compression_level.clamp(1, 19);
+    let ratio = if lvl <= 5 {
+        0.72
+    } else if lvl <= 12 {
+        0.62
+    } else {
+        0.52
+    };
+    let est_payload = if estimated_raw_bytes == 0 {
+        64 * 1024
+    } else {
+        ((estimated_raw_bytes as f64) * ratio)
+            .ceil()
+            .max(1024.0) as u64
+    };
+    let overhead = (est_payload / 100).clamp(64 * 1024, 4 * 1024 * 1024);
+    let archive_est = est_payload.saturating_add(overhead);
+    match output_mode {
+        PackOutputMode::CloneboxOnly => archive_est,
+        PackOutputMode::ExeOnly => archive_est.saturating_add(stub_bytes_hint),
+        PackOutputMode::Both => archive_est
+            .saturating_mul(2)
+            .saturating_add(stub_bytes_hint),
+    }
+}
+
+fn check_target_drive_free_space(
+    output_path: &Path,
+    required_bytes: u64,
+    free_space_override: Option<(&str, u64)>,
+) -> Result<(), String> {
+    let resolved = match free_space_override {
+        Some((lbl, free)) => Some((lbl.to_string(), free)),
+        None => get_free_space_for_path(output_path),
+    };
+    let Some((drive_label, free_bytes)) = resolved else {
+        return Ok(());
+    };
+    if free_bytes < required_bytes {
+        return Err(format!(
+            "[INSUFFICIENT_DISK_SPACE] Insufficient free disk space on drive {} (required ~{}, available {}). Free up space or select another output drive. | مساحة القرص غير كافية على المحرك {} (المطلوب تقريباً {}، المتاح {}).",
+            drive_label,
+            format_bytes_human(required_bytes),
+            format_bytes_human(free_bytes),
+            drive_label,
+            format_bytes_human(required_bytes),
+            format_bytes_human(free_bytes),
+        ));
+    }
+    Ok(())
+}
+
+fn stream_roots_into_parts<F>(
     roots: &[RootSource<'_>],
     globs: &[CompiledGlob],
     ctx: &TokenContext,
     cancel_flag: Option<&Arc<AtomicBool>>,
     skipped_locked: &Mutex<Vec<String>>,
-    progress: Option<&CollectionProgressCtx<'_>>,
-) -> Result<Option<Vec<u8>>, String> {
-    let mut root_metas: Vec<BlockRootMeta> = Vec::new();
-    let mut entries: Vec<ArchiveEntry> = Vec::new();
+    progress: Option<&StreamingProgressCtx<'_>>,
+    part_raw_limit: u64,
+    mut on_part: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, bool, Vec<u8>) -> Result<(), String>,
+{
+    let effective_limit = part_raw_limit.max(1024);
     let multi_root = roots.len() > 1;
 
+    // Collect metadata for all existing roots upfront (just root descriptions, tiny)
+    let mut active_roots: Vec<(&RootSource<'_>, BlockRootMeta, bool /*is_file*/, u64 /*mtime*/)> =
+        Vec::new();
     for root in roots {
         if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
             return Err("Pack operation cancelled by user".to_string());
@@ -295,8 +645,79 @@ fn collect_roots_block_entries(
         if meta.file_type().is_symlink() {
             continue;
         }
-
         if meta.is_file() {
+            active_roots.push((
+                root,
+                BlockRootMeta {
+                    id: root.id.clone(),
+                    tokenized_root: root.tokenized_root.clone(),
+                    dir_id: root.dir_id.clone(),
+                    app_id: root.app_id.clone(),
+                    is_single_file: true,
+                },
+                true,
+                file_mtime_secs(&meta),
+            ));
+        } else if meta.is_dir() {
+            active_roots.push((
+                root,
+                BlockRootMeta {
+                    id: root.id.clone(),
+                    tokenized_root: root.tokenized_root.clone(),
+                    dir_id: root.dir_id.clone(),
+                    app_id: root.app_id.clone(),
+                    is_single_file: false,
+                },
+                false,
+                0,
+            ));
+        }
+    }
+
+    if active_roots.is_empty() {
+        return Ok(());
+    }
+
+    let root_metas: Vec<BlockRootMeta> = active_roots.iter().map(|(_, rm, _, _)| rm.clone()).collect();
+    let meta_bytes = serde_json::to_vec(&root_metas)
+        .map_err(|e| format!("Failed to serialize block root metadata: {}", e))?;
+
+    let mut part_idx: usize = 0;
+    let mut part_raw_bytes: u64 = 0;
+    let mut entries: Vec<ArchiveEntry> = Vec::new();
+    let mut any_part_emitted = false;
+
+    let flush_part = |part_idx: &mut usize,
+                      part_raw_bytes: &mut u64,
+                      entries: &mut Vec<ArchiveEntry>,
+                      any_part_emitted: &mut bool,
+                      has_more_parts: bool,
+                      on_part: &mut F|
+     -> Result<(), String> {
+        let taken = std::mem::take(entries);
+        *part_raw_bytes = 0;
+        let mut final_entries = Vec::with_capacity(taken.len() + 1);
+        final_entries.push(ArchiveEntry {
+            entry_type: ENTRY_TYPE_META,
+            mtime_secs: 0,
+            rel_path: ROOTS_META_PATH.to_string(),
+            data: meta_bytes.clone(),
+        });
+        final_entries.extend(taken);
+        let encoded = format::encode_entries(&final_entries)?;
+        drop(final_entries);
+        on_part(*part_idx, has_more_parts, encoded)?;
+        *part_idx += 1;
+        *any_part_emitted = true;
+        Ok(())
+    };
+
+    for (root, _, is_file, single_mtime) in active_roots {
+        if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            return Err("Pack operation cancelled by user".to_string());
+        }
+
+        if is_file {
             let file_name = root
                 .source_path
                 .file_name()
@@ -305,6 +726,20 @@ fn collect_roots_block_entries(
                 .to_string();
             if should_exclude(&file_name, &file_name, false, globs) {
                 continue;
+            }
+            let file_len = fs::metadata(root.source_path).map(|m| m.len()).unwrap_or(0);
+            if !entries.is_empty()
+                && (part_raw_bytes >= effective_limit
+                    || part_raw_bytes.saturating_add(file_len) > effective_limit)
+            {
+                flush_part(
+                    &mut part_idx,
+                    &mut part_raw_bytes,
+                    &mut entries,
+                    &mut any_part_emitted,
+                    true,
+                    &mut on_part,
+                )?;
             }
             let bytes = match read_file_shared_live(root.source_path) {
                 Ok(b) => b,
@@ -320,42 +755,26 @@ fn collect_roots_block_entries(
                     ));
                 }
             };
+            let raw_len = bytes.len() as u64;
             let processed = tokenize_config_bytes(&file_name, &bytes, ctx);
+            drop(bytes);
             if let Some(p) = progress {
-                p.on_file_read(bytes.len() as u64, &file_name);
+                p.on_file_read(raw_len, &file_name);
             }
             let rel_path = if multi_root {
                 format!("{}/{}", root.id, file_name)
             } else {
                 file_name
             };
-            root_metas.push(BlockRootMeta {
-                id: root.id.clone(),
-                tokenized_root: root.tokenized_root.clone(),
-                dir_id: root.dir_id.clone(),
-                app_id: root.app_id.clone(),
-                is_single_file: true,
-            });
+            part_raw_bytes = part_raw_bytes.saturating_add(25 + rel_path.len() as u64 + processed.len() as u64);
             entries.push(ArchiveEntry {
                 entry_type: ENTRY_TYPE_FILE,
-                mtime_secs: file_mtime_secs(&meta),
+                mtime_secs: single_mtime,
                 rel_path,
                 data: processed,
             });
             continue;
         }
-
-        if !meta.is_dir() {
-            continue;
-        }
-
-        root_metas.push(BlockRootMeta {
-            id: root.id.clone(),
-            tokenized_root: root.tokenized_root.clone(),
-            dir_id: root.dir_id.clone(),
-            app_id: root.app_id.clone(),
-            is_single_file: false,
-        });
 
         let base = root.source_path;
         let excluded_subpaths = &root.excluded_subpaths;
@@ -419,7 +838,19 @@ fn collect_roots_block_entries(
             let Ok(md) = entry.metadata() else {
                 continue;
             };
+
             if entry.file_type().is_dir() {
+                if !entries.is_empty() && part_raw_bytes >= effective_limit {
+                    flush_part(
+                        &mut part_idx,
+                        &mut part_raw_bytes,
+                        &mut entries,
+                        &mut any_part_emitted,
+                        true,
+                        &mut on_part,
+                    )?;
+                }
+                part_raw_bytes = part_raw_bytes.saturating_add(25 + full_rel.len() as u64);
                 entries.push(ArchiveEntry {
                     entry_type: ENTRY_TYPE_DIR,
                     mtime_secs: file_mtime_secs(&md),
@@ -427,6 +858,20 @@ fn collect_roots_block_entries(
                     data: Vec::new(),
                 });
             } else if entry.file_type().is_file() {
+                let file_len = md.len();
+                if !entries.is_empty()
+                    && (part_raw_bytes >= effective_limit
+                        || part_raw_bytes.saturating_add(file_len) > effective_limit)
+                {
+                    flush_part(
+                        &mut part_idx,
+                        &mut part_raw_bytes,
+                        &mut entries,
+                        &mut any_part_emitted,
+                        true,
+                        &mut on_part,
+                    )?;
+                }
                 let raw_bytes = match read_file_shared_live(entry.path()) {
                     Ok(b) => b,
                     Err(e) if is_locked_or_denied_error(&e) => {
@@ -435,10 +880,14 @@ fn collect_roots_block_entries(
                     }
                     Err(_) => continue,
                 };
+                let raw_len = raw_bytes.len() as u64;
                 let processed = tokenize_config_bytes(&rel_slash, &raw_bytes, ctx);
+                drop(raw_bytes);
                 if let Some(p) = progress {
-                    p.on_file_read(raw_bytes.len() as u64, &rel_slash);
+                    p.on_file_read(raw_len, &rel_slash);
                 }
+                part_raw_bytes =
+                    part_raw_bytes.saturating_add(25 + full_rel.len() as u64 + processed.len() as u64);
                 entries.push(ArchiveEntry {
                     entry_type: ENTRY_TYPE_FILE,
                     mtime_secs: file_mtime_secs(&md),
@@ -449,23 +898,45 @@ fn collect_roots_block_entries(
         }
     }
 
-    if root_metas.is_empty() {
-        return Ok(None);
+    if !entries.is_empty() || !any_part_emitted {
+        let has_more_parts = part_idx > 0;
+        flush_part(
+            &mut part_idx,
+            &mut part_raw_bytes,
+            &mut entries,
+            &mut any_part_emitted,
+            has_more_parts,
+            &mut on_part,
+        )?;
     }
 
-    let meta_bytes = serde_json::to_vec(&root_metas)
-        .map_err(|e| format!("Failed to serialize block root metadata: {}", e))?;
-    let mut final_entries = Vec::with_capacity(entries.len() + 1);
-    final_entries.push(ArchiveEntry {
-        entry_type: ENTRY_TYPE_META,
-        mtime_secs: 0,
-        rel_path: ROOTS_META_PATH.to_string(),
-        data: meta_bytes,
-    });
-    final_entries.extend(entries);
+    Ok(())
+}
 
-    let encoded = format::encode_entries(&final_entries)?;
-    Ok(Some(encoded))
+#[cfg(test)]
+fn collect_roots_block_entries(
+    roots: &[RootSource<'_>],
+    globs: &[CompiledGlob],
+    ctx: &TokenContext,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    skipped_locked: &Mutex<Vec<String>>,
+    progress: Option<&StreamingProgressCtx<'_>>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut out = None;
+    stream_roots_into_parts(
+        roots,
+        globs,
+        ctx,
+        cancel_flag,
+        skipped_locked,
+        progress,
+        u64::MAX,
+        |_, _, payload| {
+            out = Some(payload);
+            Ok(())
+        },
+    )?;
+    Ok(out)
 }
 
 fn parse_registry_spec(raw: &str) -> Option<(String, String)> {
@@ -495,6 +966,26 @@ pub fn pack_bundle_with_job(
     cancel_flag: Option<&Arc<AtomicBool>>,
     job_id: &str,
 ) -> Result<PackResult, String> {
+    pack_bundle_with_options(
+        config,
+        footprints,
+        app,
+        cancel_flag,
+        job_id,
+        DEFAULT_STREAMING_PART_RAW_LIMIT,
+        None,
+    )
+}
+
+pub fn pack_bundle_with_options(
+    config: &PackConfig,
+    footprints: &[AppFootprint],
+    app: Option<&tauri::AppHandle>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    job_id: &str,
+    part_raw_limit: u64,
+    free_space_override: Option<(&str, u64)>,
+) -> Result<PackResult, String> {
     let start = Instant::now();
 
     if footprints.is_empty()
@@ -505,17 +996,51 @@ pub fn pack_bundle_with_job(
         return Err("Nothing selected to pack: no footprints or extra items provided".to_string());
     }
 
-    let globs = compile_globs(&config.exclusion_globs);
-    let ctx = TokenContext::from_current_env(footprints, &HashMap::new(), &HashMap::new());
-
-    let estimated_collect_bytes: u64 = footprints
+    let effective_footprints: Vec<AppFootprint> = footprints
         .iter()
         .map(|fp| {
+            let mut cloned = fp.clone();
+            if let Some(ov) = config.footprint_overrides.get(&fp.app_id) {
+                apply_footprint_override(&mut cloned, None, Some(ov));
+            }
+            cloned
+        })
+        .collect();
+
+    let output_mode = config.effective_output_mode();
+    let requested_out = PathBuf::from(&config.output_path);
+    let requested_is_exe = requested_out
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+
+    let primary_out = match output_mode {
+        PackOutputMode::ExeOnly => {
+            if requested_is_exe {
+                requested_out.clone()
+            } else {
+                requested_out.with_extension("exe")
+            }
+        }
+        PackOutputMode::CloneboxOnly | PackOutputMode::Both => {
+            if requested_is_exe {
+                requested_out.with_extension("clonebox")
+            } else {
+                requested_out.clone()
+            }
+        }
+    };
+
+    let estimated_footprints_bytes: u64 = effective_footprints
+        .iter()
+        .map(|fp| {
+            let (app_include_runtime, app_include_cache, _, _, selected_subkeys) =
+                resolve_pack_app_layers(config, &fp.app_id);
             let mut sum = 0u64;
-            if config.include_runtime {
+            if app_include_runtime {
                 sum = sum.saturating_add(fp.runtime_size_bytes);
             }
-            let selected_subkeys = config.selected_memory_subkeys.get(&fp.app_id);
             for mem in &fp.memory_items {
                 let is_selected = match selected_subkeys {
                     Some(list) => list.iter().any(|s| s == &mem.subkey),
@@ -525,7 +1050,7 @@ pub fn pack_bundle_with_job(
                     sum = sum.saturating_add(mem.size_bytes);
                 }
             }
-            if config.include_cache {
+            if app_include_cache {
                 for hd in &fp.cache_paths {
                     sum = sum.saturating_add(hd.size_bytes);
                 }
@@ -533,7 +1058,55 @@ pub fn pack_bundle_with_job(
             sum
         })
         .sum();
-    let collect_progress = CollectionProgressCtx::new(app, job_id, start, estimated_collect_bytes);
+    let estimated_extra_bytes = estimate_extra_paths_raw_bytes(&config.extra_paths);
+    let estimated_collect_bytes = estimated_footprints_bytes.saturating_add(estimated_extra_bytes);
+
+    let stub_bytes_hint = if output_mode == PackOutputMode::CloneboxOnly {
+        0
+    } else {
+        sfx::find_sfx_stub_exe()
+            .ok()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(8 * 1024 * 1024)
+    };
+    let required_disk_bytes = estimate_required_pack_output_bytes(
+        output_mode,
+        config.compression_level,
+        estimated_collect_bytes,
+        stub_bytes_hint,
+    );
+    if let Err(err) =
+        check_target_drive_free_space(&primary_out, required_disk_bytes, free_space_override)
+    {
+        if let Some(handle) = app {
+            emit_job_progress(
+                handle,
+                JobProgressEvent {
+                    job_id: job_id.to_string(),
+                    job_type: "pack".to_string(),
+                    stage: "Insufficient disk space".to_string(),
+                    current_block: None,
+                    current_item: Some(primary_out.to_string_lossy().to_string()),
+                    percent: 0.0,
+                    processed_bytes: 0,
+                    compressed_bytes: None,
+                    total_bytes: estimated_collect_bytes,
+                    speed_mbps: 0.0,
+                    compression_ratio: None,
+                    eta_seconds: None,
+                    done: true,
+                    cancelled: false,
+                    error: Some(err.clone()),
+                },
+            );
+        }
+        return Err(err);
+    }
+
+    let globs = compile_globs(&config.exclusion_globs);
+    let ctx = TokenContext::from_current_env(&effective_footprints, &HashMap::new(), &HashMap::new());
+    let progress = StreamingProgressCtx::new(app, job_id, start, estimated_collect_bytes);
 
     if let Some(handle) = app {
         emit_job_progress(
@@ -541,7 +1114,7 @@ pub fn pack_bundle_with_job(
             JobProgressEvent {
                 job_id: job_id.to_string(),
                 job_type: "pack".to_string(),
-                stage: "Collecting files and metadata".to_string(),
+                stage: "Streaming files directly to archive".to_string(),
                 current_block: None,
                 current_item: None,
                 percent: 5.0,
@@ -558,425 +1131,6 @@ pub fn pack_bundle_with_job(
         );
     }
 
-    let mut raw_blocks: Vec<RawBlockInput> = Vec::new();
-    let skipped_locked: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut app_summaries: Vec<PackageAppSummary> = Vec::new();
-    let mut all_heavy_dirs: Vec<HeavyDirInfo> = Vec::new();
-    let mut seen_heavy_ids: HashSet<String> = HashSet::new();
-    let mut all_env_vars: Vec<EnvVarEntry> = Vec::new();
-    let mut seen_env_keys: HashSet<(String, String)> = HashSet::new();
-    let mut dep_graph: HashMap<String, Vec<String>> = HashMap::new();
-    let mut app_ids: Vec<String> = Vec::new();
-
-    let standard_ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
-    let sfx_icon_uri = sfx::select_sfx_icon_from_footprints(&footprints);
-
-    for fp in footprints {
-        if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
-            return Err("Pack operation cancelled by user".to_string());
-        }
-        app_ids.push(fp.app_id.clone());
-        dep_graph.insert(fp.app_id.clone(), fp.linked_app_ids.clone());
-        let selected_subkeys_for_summary = config.selected_memory_subkeys.get(&fp.app_id);
-        let memory_paths: Vec<MemorySubItem> = fp
-            .memory_items
-            .iter()
-            .filter(|mem| match selected_subkeys_for_summary {
-                Some(list) => list.iter().any(|s| s == &mem.subkey),
-                None => mem.selected_by_default,
-            })
-            .map(|mem| {
-                let mut cloned = mem.clone();
-                cloned.path = tokenize_string(&cloned.path, &standard_ctx);
-                cloned
-            })
-            .collect();
-        app_summaries.push(PackageAppSummary {
-            id: fp.app_id.clone(),
-            name: fp.app_name.clone(),
-            version: fp.version.clone(),
-            icon_base64: fp.icon_base64.clone(),
-            recipe_id: None,
-            linked_app_ids: fp.linked_app_ids.clone(),
-            original_install_location: fp
-                .install_location
-                .as_ref()
-                .map(|p| tokenize_string(p, &standard_ctx)),
-            memory_paths,
-        });
-
-        for hd in fp.cache_paths.iter().chain(fp.relocation_items.iter()) {
-            if seen_heavy_ids.insert(hd.id.clone()) {
-                let mut tokenized_hd = hd.clone();
-                tokenized_hd.path = tokenize_string(&hd.path, &standard_ctx);
-                all_heavy_dirs.push(tokenized_hd);
-            }
-        }
-
-        // Icon block
-        if let Some(ref icon_b64) = fp.icon_base64 {
-            if !icon_b64.is_empty() {
-                raw_blocks.push(RawBlockInput {
-                    key: format!("icon.{}", fp.app_id),
-                    app_id: fp.app_id.clone(),
-                    layer: "icon".to_string(),
-                    subkey: None,
-                    payload: icon_b64.as_bytes().to_vec(),
-                });
-            }
-        }
-
-        // Runtime block
-        if config.include_runtime {
-            if let Some(ref install_loc) = fp.install_location {
-                let install_path = Path::new(install_loc);
-                if install_path.exists() {
-                    let root = RootSource {
-                        id: "0".to_string(),
-                        tokenized_root: format!("{{{{INSTALL_ROOT:{}}}}}", fp.app_id),
-                        dir_id: None,
-                        app_id: Some(fp.app_id.clone()),
-                        source_path: install_path,
-                        excluded_subpaths: Vec::new(),
-                    };
-                    if let Some(payload) = collect_roots_block_entries(
-                        &[root],
-                        &globs,
-                        &ctx,
-                        cancel_flag,
-                        &skipped_locked,
-                        Some(&collect_progress),
-                    )? {
-                        raw_blocks.push(RawBlockInput {
-                            key: format!("{}.runtime", fp.app_id),
-                            app_id: fp.app_id.clone(),
-                            layer: "runtime".to_string(),
-                            subkey: None,
-                            payload,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Memory subkey blocks (excluding any descendant cache/relocation/more-specific memory dirs)
-        let selected_subkeys = config.selected_memory_subkeys.get(&fp.app_id);
-        for (mem_idx, mem) in fp.memory_items.iter().enumerate() {
-            let is_selected = match selected_subkeys {
-                Some(list) => list.iter().any(|s| s == &mem.subkey),
-                None => mem.selected_by_default,
-            };
-            if !is_selected {
-                continue;
-            }
-            let mem_path = Path::new(&mem.path);
-            if !mem_path.exists() {
-                continue;
-            }
-            let mem_norm = norm_win_path_lower(mem_path);
-            let mut excluded_subpaths: Vec<String> = Vec::new();
-            for hd in fp.cache_paths.iter().chain(fp.relocation_items.iter()) {
-                let hd_norm = norm_win_path_lower(Path::new(&hd.path));
-                if hd_norm != mem_norm && path_matches_or_inside(&hd_norm, &mem_norm) {
-                    excluded_subpaths.push(hd_norm);
-                }
-            }
-            for (other_idx, other_mem) in fp.memory_items.iter().enumerate() {
-                if other_idx == mem_idx {
-                    continue;
-                }
-                let other_norm = norm_win_path_lower(Path::new(&other_mem.path));
-                if other_norm != mem_norm && path_matches_or_inside(&other_norm, &mem_norm) {
-                    excluded_subpaths.push(other_norm);
-                }
-            }
-            let tokenized_root = tokenize_string(&mem.path, &ctx);
-            let root = RootSource {
-                id: "0".to_string(),
-                tokenized_root,
-                dir_id: None,
-                app_id: Some(fp.app_id.clone()),
-                source_path: mem_path,
-                excluded_subpaths,
-            };
-            if let Some(payload) = collect_roots_block_entries(
-                &[root],
-                &globs,
-                &ctx,
-                cancel_flag,
-                &skipped_locked,
-                Some(&collect_progress),
-            )? {
-                raw_blocks.push(RawBlockInput {
-                    key: format!("{}.memory.{}", fp.app_id, mem.subkey),
-                    app_id: fp.app_id.clone(),
-                    layer: "memory".to_string(),
-                    subkey: Some(mem.subkey.clone()),
-                    payload,
-                });
-            }
-        }
-
-        // Cache block
-        if config.include_cache && !fp.cache_paths.is_empty() {
-            let roots: Vec<RootSource<'_>> = fp
-                .cache_paths
-                .iter()
-                .enumerate()
-                .filter(|(_, hd)| Path::new(&hd.path).exists())
-                .map(|(idx, hd)| RootSource {
-                    id: idx.to_string(),
-                    tokenized_root: format!("{{{{HEAVY_DIR:{}}}}}", hd.id),
-                    dir_id: Some(hd.id.clone()),
-                    app_id: Some(fp.app_id.clone()),
-                    source_path: Path::new(&hd.path),
-                    excluded_subpaths: Vec::new(),
-                })
-                .collect();
-            if !roots.is_empty() {
-                if let Some(payload) = collect_roots_block_entries(
-                    &roots,
-                    &globs,
-                    &ctx,
-                    cancel_flag,
-                    &skipped_locked,
-                    Some(&collect_progress),
-                )? {
-                    raw_blocks.push(RawBlockInput {
-                        key: format!("{}.cache", fp.app_id),
-                        app_id: fp.app_id.clone(),
-                        layer: "cache".to_string(),
-                        subkey: None,
-                        payload,
-                    });
-                }
-            }
-        }
-
-        // Registry block
-        if !fp.registry_keys.is_empty() {
-            let mut dumps: Vec<RegistryKeyDump> = Vec::new();
-            for entry in &fp.registry_keys {
-                if let Ok(mut dump) = export_registry_subtree(&entry.hive, &entry.key_path) {
-                    tokenize_registry_dump(&mut dump, &ctx);
-                    dumps.push(dump);
-                }
-            }
-            if !dumps.is_empty() {
-                let bytes = serde_json::to_vec(&dumps)
-                    .map_err(|e| format!("Failed to serialize registry dump: {}", e))?;
-                raw_blocks.push(RawBlockInput {
-                    key: format!("{}.registry", fp.app_id),
-                    app_id: fp.app_id.clone(),
-                    layer: "registry".to_string(),
-                    subkey: None,
-                    payload: bytes,
-                });
-            }
-        }
-
-        // Env vars block
-        if !fp.env_vars.is_empty() {
-            let mut tokenized_envs = Vec::with_capacity(fp.env_vars.len());
-            for env in &fp.env_vars {
-                let mut e = env.clone();
-                e.value = tokenize_string(&env.value, &ctx);
-                if seen_env_keys.insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
-                {
-                    all_env_vars.push(e.clone());
-                }
-                tokenized_envs.push(e);
-            }
-            let bytes = serde_json::to_vec(&tokenized_envs)
-                .map_err(|e| format!("Failed to serialize env vars: {}", e))?;
-            raw_blocks.push(RawBlockInput {
-                key: format!("{}.env", fp.app_id),
-                app_id: fp.app_id.clone(),
-                layer: "env".to_string(),
-                subkey: None,
-                payload: bytes,
-            });
-        }
-
-        // Shortcuts block
-        if !fp.shortcuts.is_empty() {
-            let tokenized_shortcuts: Vec<ShortcutEntry> = fp
-                .shortcuts
-                .iter()
-                .map(|s| ShortcutEntry {
-                    name: s.name.clone(),
-                    location: s.location.clone(),
-                    lnk_path: tokenize_string(&s.lnk_path, &ctx),
-                    target_path: tokenize_string(&s.target_path, &ctx),
-                    arguments: s.arguments.as_ref().map(|a| tokenize_string(a, &ctx)),
-                    icon_path: s.icon_path.as_ref().map(|i| tokenize_string(i, &ctx)),
-                })
-                .collect();
-            let bytes = serde_json::to_vec(&tokenized_shortcuts)
-                .map_err(|e| format!("Failed to serialize shortcuts: {}", e))?;
-            raw_blocks.push(RawBlockInput {
-                key: format!("{}.shortcuts", fp.app_id),
-                app_id: fp.app_id.clone(),
-                layer: "shortcuts".to_string(),
-                subkey: None,
-                payload: bytes,
-            });
-        }
-    }
-
-    // Extra paths
-    if !config.extra_paths.is_empty() {
-        let extra_roots: Vec<RootSource<'_>> = config
-            .extra_paths
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| Path::new(p.trim()).exists())
-            .map(|(idx, p)| {
-                let path_obj = Path::new(p.trim());
-                let tokenized = if path_obj.is_file() {
-                    let parent = path_obj
-                        .parent()
-                        .map(|par| par.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    tokenize_string(&parent, &ctx)
-                } else {
-                    tokenize_string(p.trim(), &ctx)
-                };
-                RootSource {
-                    id: idx.to_string(),
-                    tokenized_root: tokenized,
-                    dir_id: None,
-                    app_id: Some("extra".to_string()),
-                    source_path: path_obj,
-                    excluded_subpaths: Vec::new(),
-                }
-            })
-            .collect();
-        if !extra_roots.is_empty() {
-            if let Some(payload) = collect_roots_block_entries(
-                &extra_roots,
-                &globs,
-                &ctx,
-                cancel_flag,
-                &skipped_locked,
-                Some(&collect_progress),
-            )? {
-                raw_blocks.push(RawBlockInput {
-                    key: "extra.memory.extra_paths".to_string(),
-                    app_id: "extra".to_string(),
-                    layer: "memory".to_string(),
-                    subkey: Some("extra_paths".to_string()),
-                    payload,
-                });
-            }
-        }
-    }
-
-    // Extra registry keys
-    if !config.extra_registry_keys.is_empty() {
-        let mut extra_dumps = Vec::new();
-        for raw_key in &config.extra_registry_keys {
-            if let Some((hive, subkey)) = parse_registry_spec(raw_key) {
-                if let Ok(mut dump) = export_registry_subtree(&hive, &subkey) {
-                    tokenize_registry_dump(&mut dump, &ctx);
-                    extra_dumps.push(dump);
-                }
-            }
-        }
-        if !extra_dumps.is_empty() {
-            let bytes = serde_json::to_vec(&extra_dumps)
-                .map_err(|e| format!("Failed to serialize extra registry keys: {}", e))?;
-            raw_blocks.push(RawBlockInput {
-                key: "extra.registry".to_string(),
-                app_id: "extra".to_string(),
-                layer: "registry".to_string(),
-                subkey: None,
-                payload: bytes,
-            });
-        }
-    }
-
-    // Extra ENV vars
-    if !config.extra_env_vars.is_empty() {
-        let system_envs = read_env_vars();
-        let mut extra_envs = Vec::new();
-        for name in &config.extra_env_vars {
-            let clean_name = name.trim();
-            if clean_name.is_empty() {
-                continue;
-            }
-            if let Some(found) = system_envs
-                .iter()
-                .find(|e| e.name.eq_ignore_ascii_case(clean_name))
-            {
-                let mut e = found.clone();
-                e.value = tokenize_string(&found.value, &ctx);
-                if seen_env_keys.insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
-                {
-                    all_env_vars.push(e.clone());
-                }
-                extra_envs.push(e);
-            } else if let Ok(val) = std::env::var(clean_name) {
-                let e = EnvVarEntry {
-                    scope: "user".to_string(),
-                    name: clean_name.to_string(),
-                    value: tokenize_string(&val, &ctx),
-                    is_path_list: val.contains(';'),
-                    matched_tokens: Vec::new(),
-                };
-                if seen_env_keys.insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
-                {
-                    all_env_vars.push(e.clone());
-                }
-                extra_envs.push(e);
-            }
-        }
-        if !extra_envs.is_empty() {
-            let bytes = serde_json::to_vec(&extra_envs)
-                .map_err(|e| format!("Failed to serialize extra env vars: {}", e))?;
-            raw_blocks.push(RawBlockInput {
-                key: "extra.env".to_string(),
-                app_id: "extra".to_string(),
-                layer: "env".to_string(),
-                subkey: None,
-                payload: bytes,
-            });
-        }
-    }
-
-    // Dependency order & manifest
-    let dependency_order = resolve_dependency_order(&app_ids, &dep_graph);
-    let runtime_snapshot = if config.include_runtime_snapshot {
-        Some(collect_runtime_snapshot())
-    } else {
-        None
-    };
-
-    let manifest = PackageManifest {
-        format_version: format::FORMAT_VERSION,
-        package_name: config.package_name.clone(),
-        created_at: chrono::Utc::now().to_rfc3339(),
-        machine_name: std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "UNKNOWN".to_string()),
-        os_arch: std::env::consts::ARCH.to_string(),
-        app_ids,
-        apps: app_summaries,
-        heavy_dirs: all_heavy_dirs,
-        env_vars: all_env_vars,
-        dependency_order,
-        runtime_snapshot,
-    };
-    let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|e| format!("Failed to serialize manifest.json: {}", e))?;
-    raw_blocks.push(RawBlockInput {
-        key: "manifest.json".to_string(),
-        app_id: "manifest".to_string(),
-        layer: "manifest".to_string(),
-        subkey: None,
-        payload: manifest_bytes,
-    });
-
     // Encryption setup
     let password = config.password.as_deref().filter(|p| !p.is_empty());
     let encrypted = password.is_some();
@@ -987,505 +1141,746 @@ pub fn pack_bundle_with_job(
     } else {
         (None, None)
     };
-
-    let total_uncompressed_bytes: u64 = raw_blocks.iter().map(|b| b.payload.len() as u64).sum();
-    let total_blocks = raw_blocks.len();
-
-    if let Some(handle) = app {
-        emit_job_progress(
-            handle,
-            JobProgressEvent {
-                job_id: job_id.to_string(),
-                job_type: "pack".to_string(),
-                stage: "Compressing blocks".to_string(),
-                current_block: None,
-                current_item: None,
-                percent: 25.0,
-                processed_bytes: 0,
-                compressed_bytes: Some(0),
-                total_bytes: total_uncompressed_bytes,
-                speed_mbps: 0.0,
-                compression_ratio: None,
-                eta_seconds: None,
-                done: false,
-                cancelled: false,
-                error: None,
-            },
-        );
-    }
-
-    // Parallel chunked compression + per-block AEAD encryption
-    let compress_start = Instant::now();
-    let next_idx = AtomicUsize::new(0);
-    let processed_bytes_atomic = AtomicU64::new(0);
-    let compressed_bytes_atomic = AtomicU64::new(0);
-    let last_emit_ms = AtomicU64::new(0);
-    let results_slots: Vec<Mutex<Option<PreparedBlock>>> =
-        (0..total_blocks).map(|_| Mutex::new(None)).collect();
-    let first_error: Mutex<Option<String>> = Mutex::new(None);
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8)
-        .min(total_blocks.max(1));
-
-    let compression_level = config.compression_level;
     let key_ref = derived_key.as_deref();
     let nonce_ref = salt_nonce.as_ref().map(|(_, n)| n);
 
-    let emit_compress_progress =
-        |block_key: &str, item_label: Option<&str>, force: bool| {
-            let Some(handle) = app else {
-                return;
-            };
-            let now_ms = compress_start.elapsed().as_millis() as u64;
-            if !force {
-                let last_ms = last_emit_ms.load(Ordering::Relaxed);
-                if now_ms.saturating_sub(last_ms) < 120 {
-                    return;
-                }
-                if last_emit_ms
-                    .compare_exchange(last_ms, now_ms, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_err()
-                {
-                    return;
-                }
-            } else {
-                last_emit_ms.store(now_ms, Ordering::Relaxed);
-            }
-
-            let done_uncompressed = processed_bytes_atomic.load(Ordering::Relaxed);
-            let done_compressed = compressed_bytes_atomic.load(Ordering::Relaxed);
-            let pct = if total_uncompressed_bytes > 0 {
-                25.0 + (done_uncompressed as f64 / total_uncompressed_bytes as f64) * 67.0
-            } else {
-                60.0
-            };
-            let elapsed = compress_start.elapsed().as_secs_f64().max(0.001);
-            let speed_bps = done_uncompressed as f64 / elapsed;
-            let speed_mbps = speed_bps / (1024.0 * 1024.0);
-            let compression_ratio = if done_uncompressed > 0 {
-                Some(
-                    (1.0 - (done_compressed as f64 / done_uncompressed as f64)).clamp(0.0, 0.99),
-                )
-            } else {
-                None
-            };
-            let remaining_bytes = total_uncompressed_bytes.saturating_sub(done_uncompressed);
-            let eta_seconds = if remaining_bytes == 0 {
-                Some(0)
-            } else if speed_bps > 1.0 {
-                Some(((remaining_bytes as f64) / speed_bps).ceil().max(1.0) as u64)
-            } else {
-                None
-            };
-            emit_job_progress(
-                handle,
-                JobProgressEvent {
-                    job_id: job_id.to_string(),
-                    job_type: "pack".to_string(),
-                    stage: format!("Compressing {}", block_key),
-                    current_block: Some(block_key.to_string()),
-                    current_item: item_label.map(|s| s.to_string()),
-                    percent: pct.min(92.0),
-                    processed_bytes: done_uncompressed,
-                    compressed_bytes: Some(done_compressed),
-                    total_bytes: total_uncompressed_bytes,
-                    speed_mbps,
-                    compression_ratio,
-                    eta_seconds,
-                    done: false,
-                    cancelled: false,
-                    error: None,
-                },
-            );
-        };
-
-    std::thread::scope(|s| {
-        for _ in 0..worker_count {
-            s.spawn(|| loop {
-                if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
-                    let mut err_guard = first_error.lock().unwrap();
-                    if err_guard.is_none() {
-                        *err_guard = Some("Pack operation cancelled by user".to_string());
-                    }
-                    break;
-                }
-                if first_error.lock().unwrap().is_some() {
-                    break;
-                }
-
-                let idx = next_idx.fetch_add(1, Ordering::SeqCst);
-                if idx >= total_blocks {
-                    break;
-                }
-
-                let raw = &raw_blocks[idx];
-                let sha_hex = format::sha256_hex(&raw.payload);
-                let mut reported_comp: usize = 0;
-                let compressed = match format::compress_payload_with_progress(
-                    &raw.payload,
-                    compression_level,
-                    &|| cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false),
-                    |chunk_raw_len, comp_so_far| {
-                        processed_bytes_atomic.fetch_add(chunk_raw_len as u64, Ordering::Relaxed);
-                        if comp_so_far >= reported_comp {
-                            let delta = comp_so_far - reported_comp;
-                            reported_comp = comp_so_far;
-                            compressed_bytes_atomic.fetch_add(delta as u64, Ordering::Relaxed);
-                        }
-                        emit_compress_progress(&raw.key, None, false);
-                    },
-                ) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let mut err_guard = first_error.lock().unwrap();
-                        if err_guard.is_none() {
-                            *err_guard = Some(e);
-                        }
-                        break;
-                    }
-                };
-
-                let payload_on_disk = if let (Some(k), Some(bn)) = (key_ref, nonce_ref) {
-                    match format::encrypt_block(k, bn, idx as u64, &raw.key, &compressed) {
-                        Ok(ct) => ct,
-                        Err(e) => {
-                            let mut err_guard = first_error.lock().unwrap();
-                            if err_guard.is_none() {
-                                *err_guard = Some(e);
-                            }
-                            break;
-                        }
-                    }
-                } else {
-                    compressed
-                };
-
-                let raw_len = raw.payload.len() as u64;
-                let comp_len = payload_on_disk.len() as u64;
-                let reported_u64 = reported_comp as u64;
-                if comp_len >= reported_u64 {
-                    compressed_bytes_atomic.fetch_add(comp_len - reported_u64, Ordering::Relaxed);
-                } else {
-                    compressed_bytes_atomic.fetch_sub(reported_u64 - comp_len, Ordering::Relaxed);
-                }
-
-                let prepared = PreparedBlock {
-                    key: raw.key.clone(),
-                    app_id: raw.app_id.clone(),
-                    layer: raw.layer.clone(),
-                    subkey: raw.subkey.clone(),
-                    uncompressed_size: raw_len,
-                    sha256_hex: sha_hex,
-                    payload_on_disk,
-                    encrypted,
-                };
-
-                *results_slots[idx].lock().unwrap() = Some(prepared);
-                emit_compress_progress(&raw.key, None, false);
-            });
+    if let Some(parent) = primary_out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output directory: {}", e))?;
         }
-    });
-
-    if let Some(err) = first_error.into_inner().unwrap() {
-        let cancelled = cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false);
-        if let Some(handle) = app {
-            emit_job_progress(
-                handle,
-                JobProgressEvent {
-                    job_id: job_id.to_string(),
-                    job_type: "pack".to_string(),
-                    stage: if cancelled {
-                        "Cancelled".to_string()
-                    } else {
-                        "Failed".to_string()
-                    },
-                    current_block: None,
-                    current_item: None,
-                    percent: 0.0,
-                    processed_bytes: 0,
-                    compressed_bytes: None,
-                    total_bytes: total_uncompressed_bytes,
-                    speed_mbps: 0.0,
-                    compression_ratio: None,
-                    eta_seconds: None,
-                    done: true,
-                    cancelled,
-                    error: Some(err.clone()),
-                },
-            );
-        }
-        return Err(err);
     }
 
-    let prepared_blocks: Vec<PreparedBlock> = results_slots
-        .into_iter()
-        .map(|m| m.into_inner().unwrap().expect("block slot populated"))
-        .collect();
+    let sfx_icon_uri = sfx::select_sfx_icon_from_footprints(&effective_footprints);
+    let tmp_path = match output_mode {
+        PackOutputMode::ExeOnly => {
+            primary_out.with_extension(format!("exe.tmp.{}", uuid::Uuid::new_v4()))
+        }
+        PackOutputMode::CloneboxOnly | PackOutputMode::Both => {
+            primary_out.with_extension(format!("clonebox.tmp.{}", uuid::Uuid::new_v4()))
+        }
+    };
 
-    let output_mode = config.effective_output_mode();
-    let requested_out = PathBuf::from(&config.output_path);
-    let requested_is_exe = requested_out
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("exe"))
-        .unwrap_or(false);
+    // Keep TempPatchedStub alive until ExeOnly tmp file finishes writing; staged on target drive
+    let prepared_stub_opt = if output_mode == PackOutputMode::ExeOnly {
+        let stub = sfx::find_sfx_stub_exe()?;
+        Some(sfx::TempPatchedStub::prepare_in_dir(
+            &stub,
+            sfx_icon_uri.as_deref(),
+            primary_out.parent(),
+        )?)
+    } else {
+        None
+    };
 
-    let final_comp_bytes: u64 = prepared_blocks
-        .iter()
-        .map(|b| b.payload_on_disk.len() as u64)
-        .sum();
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let skipped_locked: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    if let Some(handle) = app {
-        let live_ratio = if total_uncompressed_bytes > 0 {
-            Some(
-                (1.0 - (final_comp_bytes as f64 / total_uncompressed_bytes as f64))
-                    .clamp(0.0, 0.99),
+    let stream_res = (|| -> Result<(u64, u64, usize), String> {
+        if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            return Err("Pack operation cancelled by user".to_string());
+        }
+
+        let file = File::create(&tmp_path).map_err(|e| {
+            format!(
+                "Failed to create temporary archive '{}': {}",
+                tmp_path.display(),
+                e
             )
+        })?;
+        let mut buf_writer = BufWriter::with_capacity(256 * 1024, file);
+
+        let base_offset = if let Some(ref prepared_stub) = prepared_stub_opt {
+            sfx::copy_stub_to_writer(prepared_stub.path(), &mut buf_writer, cancel_flag)?
+        } else {
+            0
+        };
+
+        let archive_writer =
+            StreamingArchiveWriter::begin(buf_writer, base_offset, encrypted, salt_nonce)?;
+
+        let mut sink = StreamingPackSink {
+            writer: archive_writer,
+            compression_level: config.compression_level,
+            encrypted,
+            derived_key: key_ref,
+            base_nonce: nonce_ref,
+            cancel_flag,
+            progress: &progress,
+            total_uncompressed_bytes: 0,
+            total_compressed_bytes: 0,
+            block_count: 0,
+        };
+
+        let mut app_summaries: Vec<PackageAppSummary> = Vec::new();
+        let mut all_heavy_dirs: Vec<HeavyDirInfo> = Vec::new();
+        let mut seen_heavy_ids: HashSet<String> = HashSet::new();
+        let mut all_env_vars: Vec<EnvVarEntry> = Vec::new();
+        let mut seen_env_keys: HashSet<(String, String)> = HashSet::new();
+        let mut dep_graph: HashMap<String, Vec<String>> = HashMap::new();
+        let mut app_ids: Vec<String> = Vec::new();
+
+        let standard_ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
+
+        for fp in &effective_footprints {
+            if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                return Err("Pack operation cancelled by user".to_string());
+            }
+            app_ids.push(fp.app_id.clone());
+            dep_graph.insert(fp.app_id.clone(), fp.linked_app_ids.clone());
+            let (
+                app_include_runtime,
+                app_include_cache,
+                app_include_registry,
+                app_include_shortcuts,
+                selected_subkeys,
+            ) = resolve_pack_app_layers(config, &fp.app_id);
+
+            let memory_paths: Vec<MemorySubItem> = fp
+                .memory_items
+                .iter()
+                .filter(|mem| match selected_subkeys {
+                    Some(list) => list.iter().any(|s| s == &mem.subkey),
+                    None => mem.selected_by_default,
+                })
+                .map(|mem| {
+                    let mut cloned = mem.clone();
+                    cloned.path = tokenize_path(&cloned.path, &standard_ctx);
+                    cloned
+                })
+                .collect();
+
+            let has_in_folder_selected_mem = fp.install_location.as_deref().is_some_and(|inst| {
+                let inst_path = Path::new(inst);
+                let inst_norm = norm_win_path_lower(inst_path);
+                fp.memory_items.iter().any(|mem| {
+                    let is_selected = match selected_subkeys {
+                        Some(list) => list.iter().any(|s| s == &mem.subkey),
+                        None => mem.selected_by_default,
+                    };
+                    if !is_selected {
+                        return false;
+                    }
+                    let mem_norm = norm_win_path_lower(Path::new(&mem.path));
+                    path_matches_or_inside(&mem_norm, &inst_norm)
+                        || resolve_excluded_subpath_for_root(
+                            inst_path,
+                            &inst_norm,
+                            Path::new(&mem.path),
+                        )
+                        .is_some()
+                })
+            });
+
+            app_summaries.push(PackageAppSummary {
+                id: fp.app_id.clone(),
+                name: fp.app_name.clone(),
+                version: fp.version.clone(),
+                icon_base64: fp.icon_base64.clone(),
+                recipe_id: None,
+                linked_app_ids: fp.linked_app_ids.clone(),
+                original_install_location: if app_include_runtime || has_in_folder_selected_mem {
+                    fp.install_location
+                        .as_ref()
+                        .map(|p| tokenize_path(p, &standard_ctx))
+                } else {
+                    None
+                },
+                memory_paths: memory_paths.clone(),
+            });
+
+            if app_include_cache {
+                for hd in &fp.cache_paths {
+                    if seen_heavy_ids.insert(hd.id.clone()) {
+                        let mut tokenized_hd = hd.clone();
+                        tokenized_hd.path = tokenize_path(&hd.path, &standard_ctx);
+                        all_heavy_dirs.push(tokenized_hd);
+                    }
+                }
+            }
+            let install_reloc_id = format!("{}_install", fp.app_id);
+            for hd in &fp.relocation_items {
+                let is_install_reloc = hd.id == install_reloc_id;
+                let include_reloc = if is_install_reloc {
+                    app_include_runtime
+                } else {
+                    app_include_cache
+                };
+                if include_reloc && seen_heavy_ids.insert(hd.id.clone()) {
+                    let mut tokenized_hd = hd.clone();
+                    tokenized_hd.path = tokenize_path(&hd.path, &standard_ctx);
+                    all_heavy_dirs.push(tokenized_hd);
+                }
+            }
+
+            // Icon block
+            if let Some(ref icon_b64) = fp.icon_base64 {
+                if !icon_b64.is_empty() {
+                    sink.write_block(
+                        format!("icon.{}", fp.app_id),
+                        fp.app_id.clone(),
+                        "icon".to_string(),
+                        None,
+                        icon_b64.as_bytes().to_vec(),
+                        true,
+                    )?;
+                }
+            }
+
+            // Runtime block (automatically excluding any in-folder memory/cache subpaths, streamed in bounded parts)
+            if app_include_runtime {
+                if let Some(ref install_loc) = fp.install_location {
+                    let install_path = Path::new(install_loc);
+                    if install_path.exists() {
+                        let install_norm = norm_win_path_lower(install_path);
+                        let mut runtime_excluded: Vec<String> = Vec::new();
+                        for mem in &fp.memory_items {
+                            if let Some(sub) = resolve_excluded_subpath_for_root(
+                                install_path,
+                                &install_norm,
+                                Path::new(&mem.path),
+                            ) {
+                                if !runtime_excluded.contains(&sub) {
+                                    runtime_excluded.push(sub);
+                                }
+                            }
+                        }
+                        for hd in fp.cache_paths.iter().chain(fp.relocation_items.iter()) {
+                            if let Some(sub) = resolve_excluded_subpath_for_root(
+                                install_path,
+                                &install_norm,
+                                Path::new(&hd.path),
+                            ) {
+                                if !runtime_excluded.contains(&sub) {
+                                    runtime_excluded.push(sub);
+                                }
+                            }
+                        }
+
+                        let root = RootSource {
+                            id: "0".to_string(),
+                            tokenized_root: format!("{{{{INSTALL_ROOT:{}}}}}", fp.app_id),
+                            dir_id: None,
+                            app_id: Some(fp.app_id.clone()),
+                            source_path: install_path,
+                            excluded_subpaths: runtime_excluded,
+                        };
+                        let base_key = format!("{}.runtime", fp.app_id);
+                        stream_roots_into_parts(
+                            &[root],
+                            &globs,
+                            &ctx,
+                            cancel_flag,
+                            &skipped_locked,
+                            Some(&progress),
+                            part_raw_limit,
+                            |part_idx, has_more_parts, payload| {
+                                let part_key = if part_idx == 0 && !has_more_parts {
+                                    base_key.clone()
+                                } else {
+                                    format!("{}.part_{:04}", base_key, part_idx + 1)
+                                };
+                                sink.write_block(
+                                    part_key,
+                                    fp.app_id.clone(),
+                                    "runtime".to_string(),
+                                    None,
+                                    payload,
+                                    false,
+                                )
+                            },
+                        )?;
+                    }
+                }
+            }
+
+            // Memory subkey blocks (excluding descendant cache/reloc/more-specific memory dirs, streamed in bounded parts)
+            for (mem_idx, mem) in fp.memory_items.iter().enumerate() {
+                let is_selected = match selected_subkeys {
+                    Some(list) => list.iter().any(|s| s == &mem.subkey),
+                    None => mem.selected_by_default,
+                };
+                if !is_selected {
+                    continue;
+                }
+                let mem_path = Path::new(&mem.path);
+                if !mem_path.exists() {
+                    continue;
+                }
+                let mem_norm = norm_win_path_lower(mem_path);
+                let mut excluded_subpaths: Vec<String> = Vec::new();
+                for hd in fp.cache_paths.iter().chain(fp.relocation_items.iter()) {
+                    if let Some(sub) =
+                        resolve_excluded_subpath_for_root(mem_path, &mem_norm, Path::new(&hd.path))
+                    {
+                        if !excluded_subpaths.contains(&sub) {
+                            excluded_subpaths.push(sub);
+                        }
+                    }
+                }
+                for (other_idx, other_mem) in fp.memory_items.iter().enumerate() {
+                    if other_idx == mem_idx {
+                        continue;
+                    }
+                    if let Some(sub) = resolve_excluded_subpath_for_root(
+                        mem_path,
+                        &mem_norm,
+                        Path::new(&other_mem.path),
+                    ) {
+                        if !excluded_subpaths.contains(&sub) {
+                            excluded_subpaths.push(sub);
+                        }
+                    }
+                }
+                let tokenized_root = tokenize_path(&mem.path, &ctx);
+                let root = RootSource {
+                    id: "0".to_string(),
+                    tokenized_root,
+                    dir_id: None,
+                    app_id: Some(fp.app_id.clone()),
+                    source_path: mem_path,
+                    excluded_subpaths,
+                };
+                let base_key = format!("{}.memory.{}", fp.app_id, mem.subkey);
+                stream_roots_into_parts(
+                    &[root],
+                    &globs,
+                    &ctx,
+                    cancel_flag,
+                    &skipped_locked,
+                    Some(&progress),
+                    part_raw_limit,
+                    |part_idx, has_more_parts, payload| {
+                        let part_key = if part_idx == 0 && !has_more_parts {
+                            base_key.clone()
+                        } else {
+                            format!("{}.part_{:04}", base_key, part_idx + 1)
+                        };
+                        sink.write_block(
+                            part_key,
+                            fp.app_id.clone(),
+                            "memory".to_string(),
+                            Some(mem.subkey.clone()),
+                            payload,
+                            false,
+                        )
+                    },
+                )?;
+            }
+
+            // Cache block (streamed in bounded parts)
+            if app_include_cache && !fp.cache_paths.is_empty() {
+                let roots: Vec<RootSource<'_>> = fp
+                    .cache_paths
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, hd)| Path::new(&hd.path).exists())
+                    .map(|(idx, hd)| RootSource {
+                        id: idx.to_string(),
+                        tokenized_root: format!("{{{{HEAVY_DIR:{}}}}}", hd.id),
+                        dir_id: Some(hd.id.clone()),
+                        app_id: Some(fp.app_id.clone()),
+                        source_path: Path::new(&hd.path),
+                        excluded_subpaths: Vec::new(),
+                    })
+                    .collect();
+                if !roots.is_empty() {
+                    let base_key = format!("{}.cache", fp.app_id);
+                    stream_roots_into_parts(
+                        &roots,
+                        &globs,
+                        &ctx,
+                        cancel_flag,
+                        &skipped_locked,
+                        Some(&progress),
+                        part_raw_limit,
+                        |part_idx, has_more_parts, payload| {
+                            let part_key = if part_idx == 0 && !has_more_parts {
+                                base_key.clone()
+                            } else {
+                                format!("{}.part_{:04}", base_key, part_idx + 1)
+                            };
+                            sink.write_block(
+                                part_key,
+                                fp.app_id.clone(),
+                                "cache".to_string(),
+                                None,
+                                payload,
+                                false,
+                            )
+                        },
+                    )?;
+                }
+            }
+
+            // Registry block
+            if app_include_registry && !fp.registry_keys.is_empty() {
+                let mut dumps: Vec<RegistryKeyDump> = Vec::new();
+                for entry in &fp.registry_keys {
+                    if let Ok(mut dump) = export_registry_subtree(&entry.hive, &entry.key_path) {
+                        tokenize_registry_dump(&mut dump, &ctx);
+                        dumps.push(dump);
+                    }
+                }
+                if !dumps.is_empty() {
+                    let bytes = serde_json::to_vec(&dumps)
+                        .map_err(|e| format!("Failed to serialize registry dump: {}", e))?;
+                    sink.write_block(
+                        format!("{}.registry", fp.app_id),
+                        fp.app_id.clone(),
+                        "registry".to_string(),
+                        None,
+                        bytes,
+                        true,
+                    )?;
+                }
+            }
+
+            // Env vars block
+            if !fp.env_vars.is_empty()
+                && (app_include_runtime || app_include_registry || !memory_paths.is_empty())
+            {
+                let mut tokenized_envs = Vec::with_capacity(fp.env_vars.len());
+                for env in &fp.env_vars {
+                    let mut e = env.clone();
+                    e.value = tokenize_string(&env.value, &ctx);
+                    if seen_env_keys
+                        .insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
+                    {
+                        all_env_vars.push(e.clone());
+                    }
+                    tokenized_envs.push(e);
+                }
+                let bytes = serde_json::to_vec(&tokenized_envs)
+                    .map_err(|e| format!("Failed to serialize env vars: {}", e))?;
+                sink.write_block(
+                    format!("{}.env", fp.app_id),
+                    fp.app_id.clone(),
+                    "env".to_string(),
+                    None,
+                    bytes,
+                    true,
+                )?;
+            }
+
+            // Shortcuts block
+            if app_include_shortcuts && !fp.shortcuts.is_empty() {
+                let tokenized_shortcuts: Vec<ShortcutEntry> = fp
+                    .shortcuts
+                    .iter()
+                    .map(|s| ShortcutEntry {
+                        name: s.name.clone(),
+                        location: s.location.clone(),
+                        lnk_path: tokenize_path(&s.lnk_path, &ctx),
+                        target_path: tokenize_path(&s.target_path, &ctx),
+                        arguments: s.arguments.as_ref().map(|a| tokenize_string(a, &ctx)),
+                        icon_path: s.icon_path.as_ref().map(|i| tokenize_path(i, &ctx)),
+                    })
+                    .collect();
+                let bytes = serde_json::to_vec(&tokenized_shortcuts)
+                    .map_err(|e| format!("Failed to serialize shortcuts: {}", e))?;
+                sink.write_block(
+                    format!("{}.shortcuts", fp.app_id),
+                    fp.app_id.clone(),
+                    "shortcuts".to_string(),
+                    None,
+                    bytes,
+                    true,
+                )?;
+            }
+        }
+
+        // Extra paths (streamed in bounded parts)
+        if !config.extra_paths.is_empty() {
+            let extra_roots: Vec<RootSource<'_>> = config
+                .extra_paths
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| Path::new(p.trim()).exists())
+                .map(|(idx, p)| {
+                    let path_obj = Path::new(p.trim());
+                    let tokenized = if path_obj.is_file() {
+                        let parent = path_obj
+                            .parent()
+                            .map(|par| par.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        tokenize_path(&parent, &ctx)
+                    } else {
+                        tokenize_path(p.trim(), &ctx)
+                    };
+                    RootSource {
+                        id: idx.to_string(),
+                        tokenized_root: tokenized,
+                        dir_id: None,
+                        app_id: Some("extra".to_string()),
+                        source_path: path_obj,
+                        excluded_subpaths: Vec::new(),
+                    }
+                })
+                .collect();
+            if !extra_roots.is_empty() {
+                let base_key = "extra.memory.extra_paths";
+                stream_roots_into_parts(
+                    &extra_roots,
+                    &globs,
+                    &ctx,
+                    cancel_flag,
+                    &skipped_locked,
+                    Some(&progress),
+                    part_raw_limit,
+                    |part_idx, has_more_parts, payload| {
+                        let part_key = if part_idx == 0 && !has_more_parts {
+                            base_key.to_string()
+                        } else {
+                            format!("{}.part_{:04}", base_key, part_idx + 1)
+                        };
+                        sink.write_block(
+                            part_key,
+                            "extra".to_string(),
+                            "memory".to_string(),
+                            Some("extra_paths".to_string()),
+                            payload,
+                            false,
+                        )
+                    },
+                )?;
+            }
+        }
+
+        // Extra registry keys
+        if !config.extra_registry_keys.is_empty() {
+            let mut extra_dumps = Vec::new();
+            for raw_key in &config.extra_registry_keys {
+                if let Some((hive, subkey)) = parse_registry_spec(raw_key) {
+                    if let Ok(mut dump) = export_registry_subtree(&hive, &subkey) {
+                        tokenize_registry_dump(&mut dump, &ctx);
+                        extra_dumps.push(dump);
+                    }
+                }
+            }
+            if !extra_dumps.is_empty() {
+                let bytes = serde_json::to_vec(&extra_dumps)
+                    .map_err(|e| format!("Failed to serialize extra registry keys: {}", e))?;
+                sink.write_block(
+                    "extra.registry".to_string(),
+                    "extra".to_string(),
+                    "registry".to_string(),
+                    None,
+                    bytes,
+                    true,
+                )?;
+            }
+        }
+
+        // Extra ENV vars
+        if !config.extra_env_vars.is_empty() {
+            let system_envs = read_env_vars();
+            let mut extra_envs = Vec::new();
+            for name in &config.extra_env_vars {
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    continue;
+                }
+                if let Some(found) = system_envs
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(clean_name))
+                {
+                    let mut e = found.clone();
+                    e.value = tokenize_string(&found.value, &ctx);
+                    if seen_env_keys
+                        .insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
+                    {
+                        all_env_vars.push(e.clone());
+                    }
+                    extra_envs.push(e);
+                } else if let Ok(val) = std::env::var(clean_name) {
+                    let e = EnvVarEntry {
+                        scope: "user".to_string(),
+                        name: clean_name.to_string(),
+                        value: tokenize_string(&val, &ctx),
+                        is_path_list: val.contains(';'),
+                        matched_tokens: Vec::new(),
+                    };
+                    if seen_env_keys
+                        .insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
+                    {
+                        all_env_vars.push(e.clone());
+                    }
+                    extra_envs.push(e);
+                }
+            }
+            if !extra_envs.is_empty() {
+                let bytes = serde_json::to_vec(&extra_envs)
+                    .map_err(|e| format!("Failed to serialize extra env vars: {}", e))?;
+                sink.write_block(
+                    "extra.env".to_string(),
+                    "extra".to_string(),
+                    "env".to_string(),
+                    None,
+                    bytes,
+                    true,
+                )?;
+            }
+        }
+
+        // Dependency order & manifest block (written last, always tiny)
+        let dependency_order = resolve_dependency_order(&app_ids, &dep_graph);
+        let runtime_snapshot = if config.include_runtime_snapshot {
+            Some(collect_runtime_snapshot())
         } else {
             None
         };
-        let elapsed = compress_start.elapsed().as_secs_f64().max(0.001);
-        let speed_mbps = (total_uncompressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
-        emit_job_progress(
-            handle,
-            JobProgressEvent {
-                job_id: job_id.to_string(),
-                job_type: "pack".to_string(),
-                stage: match output_mode {
-                    PackOutputMode::ExeOnly => "Writing standalone .exe installer".to_string(),
-                    PackOutputMode::Both => "Writing .clonebox & .exe installer".to_string(),
-                    PackOutputMode::CloneboxOnly => "Writing package file".to_string(),
-                },
-                current_block: None,
-                current_item: Some(config.output_path.clone()),
-                percent: 94.0,
-                processed_bytes: total_uncompressed_bytes,
-                compressed_bytes: Some(final_comp_bytes),
-                total_bytes: total_uncompressed_bytes,
-                speed_mbps,
-                compression_ratio: live_ratio,
-                eta_seconds: Some(1),
-                done: false,
-                cancelled: false,
-                error: None,
-            },
-        );
-    }
 
-    let total_compressed_bytes = final_comp_bytes;
+        let manifest = PackageManifest {
+            format_version: format::FORMAT_VERSION,
+            package_name: config.package_name.clone(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            machine_name: std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "UNKNOWN".to_string()),
+            os_arch: std::env::consts::ARCH.to_string(),
+            app_ids,
+            apps: app_summaries,
+            heavy_dirs: all_heavy_dirs,
+            env_vars: all_env_vars,
+            dependency_order,
+            runtime_snapshot,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|e| format!("Failed to serialize manifest.json: {}", e))?;
+        sink.write_block(
+            "manifest.json".to_string(),
+            "manifest".to_string(),
+            "manifest".to_string(),
+            None,
+            manifest_bytes,
+            true,
+        )?;
+
+        let (mut writer, _index, total_uncomp, total_comp, block_count) = sink.finish()?;
+        if prepared_stub_opt.is_some() {
+            sfx::write_sfx_trailer(&mut writer, base_offset)?;
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush output archive: {}", e))?;
+        Ok((total_uncomp, total_comp, block_count))
+    })();
+
+    drop(prepared_stub_opt);
+
+    let (total_uncompressed_bytes, total_compressed_bytes, total_blocks) = match stream_res {
+        Ok(vals) => vals,
+        Err(err) => {
+            drop(tmp_guard);
+            let cancelled = cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false);
+            if let Some(handle) = app {
+                emit_job_progress(
+                    handle,
+                    JobProgressEvent {
+                        job_id: job_id.to_string(),
+                        job_type: "pack".to_string(),
+                        stage: if cancelled {
+                            "Cancelled".to_string()
+                        } else {
+                            "Pack failed".to_string()
+                        },
+                        current_block: None,
+                        current_item: None,
+                        percent: 0.0,
+                        processed_bytes: 0,
+                        compressed_bytes: None,
+                        total_bytes: estimated_collect_bytes,
+                        speed_mbps: 0.0,
+                        compression_ratio: None,
+                        eta_seconds: None,
+                        done: true,
+                        cancelled,
+                        error: Some(err.clone()),
+                    },
+                );
+            }
+            return Err(err);
+        }
+    };
+
+    if primary_out.exists() {
+        let _ = fs::remove_file(&primary_out);
+    }
+    fs::rename(&tmp_path, &primary_out).map_err(|e| {
+        format!(
+            "Failed to finalize package '{}': {}",
+            primary_out.display(),
+            e
+        )
+    })?;
+    tmp_guard.disarm();
 
     let (primary_package_path, sfx_path, output_file_bytes, sfx_file_bytes) = match output_mode {
         PackOutputMode::ExeOnly => {
-            let exe_out = if requested_is_exe {
-                requested_out.clone()
-            } else {
-                requested_out.with_extension("exe")
-            };
-            if let Some(parent) = exe_out.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create output directory: {}", e))?;
-                }
-            }
-            let stub = sfx::find_sfx_stub_exe()?;
-            let prepared_stub = sfx::TempPatchedStub::prepare(&stub, sfx_icon_uri.as_deref())?;
-            let tmp_exe = exe_out.with_extension(format!("exe.tmp.{}", uuid::Uuid::new_v4()));
-
-            let write_exe_res = (|| -> Result<(), String> {
-                if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
-                    return Err("Pack operation cancelled by user".to_string());
-                }
-                let file = File::create(&tmp_exe).map_err(|e| {
-                    format!(
-                        "Failed to create temporary SFX output '{}': {}",
-                        tmp_exe.display(),
-                        e
-                    )
-                })?;
-                let mut writer = BufWriter::with_capacity(256 * 1024, file);
-                let stub_len =
-                    sfx::copy_stub_to_writer(prepared_stub.path(), &mut writer, cancel_flag)?;
-                format::write_archive_at_offset(
-                    &mut writer,
-                    stub_len,
-                    encrypted,
-                    salt_nonce,
-                    &prepared_blocks,
-                )?;
-                sfx::write_sfx_trailer(&mut writer, stub_len)?;
-                writer
-                    .flush()
-                    .map_err(|e| format!("Failed to flush SFX executable: {}", e))?;
-                Ok(())
-            })();
-
-            if let Err(err) = write_exe_res {
-                let _ = fs::remove_file(&tmp_exe);
-                let cancelled = cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false);
-                if let Some(handle) = app {
-                    emit_job_progress(
-                        handle,
-                        JobProgressEvent {
-                            job_id: job_id.to_string(),
-                            job_type: "pack".to_string(),
-                            stage: "Pack failed".to_string(),
-                            current_block: None,
-                            current_item: None,
-                            percent: 0.0,
-                            processed_bytes: 0,
-                            compressed_bytes: None,
-                            total_bytes: total_uncompressed_bytes,
-                            speed_mbps: 0.0,
-                            compression_ratio: None,
-                            eta_seconds: None,
-                            done: true,
-                            cancelled,
-                            error: Some(err.clone()),
-                        },
-                    );
-                }
-                return Err(err);
-            }
-
-            if exe_out.exists() {
-                let _ = fs::remove_file(&exe_out);
-            }
-            fs::rename(&tmp_exe, &exe_out).map_err(|e| {
-                let _ = fs::remove_file(&tmp_exe);
-                format!(
-                    "Failed to finalize SFX executable '{}': {}",
-                    exe_out.display(),
-                    e
-                )
-            })?;
-            sfx::notify_explorer_path_updated(&exe_out);
-
-            let exe_len = fs::metadata(&exe_out)
+            sfx::notify_explorer_path_updated(&primary_out);
+            let exe_len = fs::metadata(&primary_out)
                 .map(|m| m.len())
                 .unwrap_or(total_compressed_bytes);
-            let exe_str = exe_out.to_string_lossy().to_string();
+            let exe_str = primary_out.to_string_lossy().to_string();
             (exe_str.clone(), Some(exe_str), exe_len, Some(exe_len))
         }
-        PackOutputMode::CloneboxOnly | PackOutputMode::Both => {
-            let cbx_out = if requested_is_exe {
-                requested_out.with_extension("clonebox")
-            } else {
-                requested_out.clone()
-            };
-            if let Some(parent) = cbx_out.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("Failed to create output directory: {}", e))?;
-                }
-            }
-            let tmp_path =
-                cbx_out.with_extension(format!("clonebox.tmp.{}", uuid::Uuid::new_v4()));
-
-            let write_res = (|| -> Result<(), String> {
-                if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
-                    return Err("Pack operation cancelled by user".to_string());
-                }
-                let file = File::create(&tmp_path).map_err(|e| {
-                    format!(
-                        "Failed to create temporary archive '{}': {}",
-                        tmp_path.display(),
-                        e
-                    )
-                })?;
-                let mut writer = BufWriter::with_capacity(256 * 1024, file);
-                format::write_archive(&mut writer, encrypted, salt_nonce, &prepared_blocks)?;
-                Ok(())
-            })();
-
-            if let Err(err) = write_res {
-                let _ = fs::remove_file(&tmp_path);
-                let cancelled = cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false);
-                if let Some(handle) = app {
-                    emit_job_progress(
-                        handle,
-                        JobProgressEvent {
-                            job_id: job_id.to_string(),
-                            job_type: "pack".to_string(),
-                            stage: "Pack failed".to_string(),
-                            current_block: None,
-                            current_item: None,
-                            percent: 0.0,
-                            processed_bytes: 0,
-                            compressed_bytes: None,
-                            total_bytes: total_uncompressed_bytes,
-                            speed_mbps: 0.0,
-                            compression_ratio: None,
-                            eta_seconds: None,
-                            done: true,
-                            cancelled,
-                            error: Some(err.clone()),
-                        },
-                    );
-                }
-                return Err(err);
-            }
-
-            if cbx_out.exists() {
-                let _ = fs::remove_file(&cbx_out);
-            }
-            fs::rename(&tmp_path, &cbx_out).map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                format!(
-                    "Failed to finalize package '{}': {}",
-                    cbx_out.display(),
-                    e
-                )
-            })?;
-
-            let cbx_len = fs::metadata(&cbx_out)
+        PackOutputMode::CloneboxOnly => {
+            let cbx_len = fs::metadata(&primary_out)
                 .map(|m| m.len())
                 .unwrap_or(total_compressed_bytes);
-            let cbx_str = cbx_out.to_string_lossy().to_string();
-
-            if output_mode == PackOutputMode::Both {
-                if let Some(handle) = app {
-                    let elapsed = compress_start.elapsed().as_secs_f64().max(0.001);
-                    let speed_mbps = (total_uncompressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
-                    emit_job_progress(
-                        handle,
-                        JobProgressEvent {
-                            job_id: job_id.to_string(),
-                            job_type: "pack".to_string(),
-                            stage: "Building standalone .exe installer".to_string(),
-                            current_block: None,
-                            current_item: Some(cbx_out.with_extension("exe").to_string_lossy().to_string()),
-                            percent: 97.0,
-                            processed_bytes: total_uncompressed_bytes,
-                            compressed_bytes: Some(final_comp_bytes),
-                            total_bytes: total_uncompressed_bytes,
-                            speed_mbps,
-                            compression_ratio: None,
-                            eta_seconds: Some(1),
-                            done: false,
-                            cancelled: false,
-                            error: None,
-                        },
-                    );
-                }
-                let exe_out = cbx_out.with_extension("exe");
-                let stub = sfx::find_sfx_stub_exe()?;
-                let sfx_job = format!("{}-sfx", job_id);
-                let created = sfx::export_sfx_exe_with_stub_and_icon(
-                    &stub,
-                    &cbx_str,
-                    &exe_out.to_string_lossy(),
-                    sfx_icon_uri.as_deref(),
-                    None,
-                    cancel_flag,
-                    &sfx_job,
-                )?;
-                let exe_len = fs::metadata(&created).map(|m| m.len()).ok();
-                (cbx_str, Some(created), cbx_len, exe_len)
-            } else {
-                (cbx_str, None, cbx_len, None)
+            (
+                primary_out.to_string_lossy().to_string(),
+                None,
+                cbx_len,
+                None,
+            )
+        }
+        PackOutputMode::Both => {
+            let cbx_len = fs::metadata(&primary_out)
+                .map(|m| m.len())
+                .unwrap_or(total_compressed_bytes);
+            let cbx_str = primary_out.to_string_lossy().to_string();
+            if let Some(handle) = app {
+                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                let speed_mbps = (total_uncompressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                emit_job_progress(
+                    handle,
+                    JobProgressEvent {
+                        job_id: job_id.to_string(),
+                        job_type: "pack".to_string(),
+                        stage: "Building standalone .exe installer".to_string(),
+                        current_block: None,
+                        current_item: Some(
+                            primary_out.with_extension("exe").to_string_lossy().to_string(),
+                        ),
+                        percent: 97.0,
+                        processed_bytes: total_uncompressed_bytes,
+                        compressed_bytes: Some(total_compressed_bytes),
+                        total_bytes: total_uncompressed_bytes,
+                        speed_mbps,
+                        compression_ratio: None,
+                        eta_seconds: Some(1),
+                        done: false,
+                        cancelled: false,
+                        error: None,
+                    },
+                );
             }
+            let exe_out = primary_out.with_extension("exe");
+            let stub = sfx::find_sfx_stub_exe()?;
+            let sfx_job = format!("{}-sfx", job_id);
+            let created = sfx::export_sfx_exe_with_stub_and_icon(
+                &stub,
+                &cbx_str,
+                &exe_out.to_string_lossy(),
+                sfx_icon_uri.as_deref(),
+                None,
+                cancel_flag,
+                &sfx_job,
+            )?;
+            let exe_len = fs::metadata(&created).map(|m| m.len()).ok();
+            (cbx_str, Some(created), cbx_len, exe_len)
         }
     };
 

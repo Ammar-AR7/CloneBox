@@ -22,6 +22,44 @@ export interface InstalledApp {
   recipeId?: string;
   appGroup?: SmartAppGroup;
   isRunning?: boolean;
+  isCustom?: boolean;
+  executablePath?: string;
+}
+
+export interface CustomLayerPath {
+  subkey?: string;
+  label: string;
+  path: string;
+  kind: 'memory' | 'cache';
+}
+
+export interface CustomAppEntry {
+  id: string;
+  name: string;
+  executablePath?: string;
+  installLocation: string;
+  publisher: string;
+  version: string;
+  appGroup: SmartAppGroup;
+  steamAppId?: string;
+  engineHint?: string;
+  iconBase64?: string;
+  customMemoryPaths: CustomLayerPath[];
+  excludedAutoPaths: string[];
+  extraRegistryKeys: string[];
+  extraEnvVars: string[];
+}
+
+export interface CustomAppProbeResult {
+  suggestedApp: CustomAppEntry;
+  detectedExes: string[];
+  previewFootprint: AppFootprint;
+}
+
+export interface AppFootprintOverride {
+  memoryPathEdits: Record<string, string>;
+  customPaths: CustomLayerPath[];
+  excludedPaths: string[];
 }
 
 export interface HeavyDirInfo {
@@ -110,6 +148,14 @@ export interface AppFootprint {
   relocationItems: HeavyDirInfo[];
 }
 
+export interface AppLayerSelection {
+  includeRuntime: boolean;
+  includeCache: boolean;
+  includeRegistry: boolean;
+  includeShortcuts: boolean;
+  selectedMemorySubkeys?: string[];
+}
+
 export type PackOutputMode = 'clonebox_only' | 'exe_only' | 'both';
 
 export interface PackConfig {
@@ -129,6 +175,8 @@ export interface PackConfig {
   outputMode?: PackOutputMode;
   exclusionGlobs: string[];
   includeRuntimeSnapshot: boolean;
+  footprintOverrides?: Record<string, AppFootprintOverride>;
+  appLayerSelections?: Record<string, AppLayerSelection>;
 }
 
 export interface PackResult {
@@ -273,6 +321,7 @@ export interface RestoreConfig {
   updateEnv: boolean;
   rebuildShortcuts: boolean;
   runHealthChecks: boolean;
+  appLayerSelections?: Record<string, AppLayerSelection>;
 }
 
 export interface HealthCheckItem {
@@ -409,6 +458,8 @@ export interface AppSettings {
   enableNotifications: boolean;
   customExclusionGlobs: string[];
   customDevStacks?: CustomDevStack[];
+  customApps?: CustomAppEntry[];
+  appPathOverrides?: Record<string, AppFootprintOverride>;
 }
 
 export interface JobProgressEvent {
@@ -452,6 +503,7 @@ export interface UacRestoreWizardResumeState {
   updateEnv: boolean;
   rebuildShortcuts: boolean;
   autoRunPreflight?: boolean;
+  appLayerSelections?: Record<string, AppLayerSelection>;
 }
 
 export interface UacResumeState {

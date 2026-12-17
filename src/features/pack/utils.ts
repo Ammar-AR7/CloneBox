@@ -1,7 +1,13 @@
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type {
+  AppFootprint,
+  AppFootprintOverride,
   CompressionEstimateReport,
   CompressionTierEstimate,
+  DriveInfo,
+  HeavyDirInfo,
+  MemorySubItem,
+  PackOutputMode,
   RelocationSafety,
 } from '@/types/clonebox';
 
@@ -52,14 +58,25 @@ export function formatDurationMs(
   return isAr ? `${mins} د ${secs} ث` : `${mins}m ${secs}s`;
 }
 
-export function formatEta(seconds: number | undefined | null): string {
+export function formatDigitalClock(seconds?: number | null): string {
   if (seconds === undefined || seconds === null || !Number.isFinite(seconds) || seconds < 0) {
     return '--:--';
   }
-  const s = Math.round(seconds);
-  const mins = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  if (hours > 0) {
+    const hh = String(hours).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}
+
+export function formatEta(seconds: number | undefined | null): string {
+  return formatDigitalClock(seconds);
 }
 
 export function formatDurationSeconds(
@@ -163,6 +180,27 @@ export function buildFallbackCompressionEstimate(params: {
     selected: estimateTier(params.level),
     presets: [estimateTier(3), estimateTier(9), estimateTier(17)],
   };
+}
+
+export function computePackRequiredOutputBytes(params: {
+  estimatedArchiveBytes: number;
+  outputMode: PackOutputMode;
+}): number {
+  const exportSfx = params.outputMode === 'exe_only' || params.outputMode === 'both';
+  const singleFile = Math.max(0, params.estimatedArchiveBytes || 0) + (exportSfx ? 7 * 1024 * 1024 : 0);
+  const multiplied = params.outputMode === 'both' ? singleFile * 2 : singleFile;
+  return Math.round(multiplied * 1.05);
+}
+
+export function matchDriveForPath(
+  targetPath: string,
+  drives: DriveInfo[] | undefined | null
+): DriveInfo | undefined {
+  if (!Array.isArray(drives) || drives.length === 0) return undefined;
+  const match = targetPath.trim().match(/^([A-Za-z]:)/);
+  if (!match) return undefined;
+  const targetPrefix = match[1].toUpperCase();
+  return drives.find((d) => d.letter.trim().slice(0, 2).toUpperCase() === targetPrefix);
 }
 
 export function sanitizePackageName(name: string): string {
@@ -282,6 +320,161 @@ export function evaluatePasswordStrength(
   return { score: 4, label: isAr ? 'قوية جداً' : 'Very Strong', colorClass: 'bg-[#00A0FF]' };
 }
 
+export function applyFootprintOverride(
+  fp: AppFootprint,
+  override?: AppFootprintOverride,
+  measuredSizes: Record<string, number> = {}
+): AppFootprint {
+  if (!override) return fp;
+
+  const excludedSet = new Set(
+    (override.excludedPaths ?? []).map((p) => p.trim().toLowerCase()).filter(Boolean)
+  );
+  const edits = override.memoryPathEdits ?? {};
+
+  const memoryItems: MemorySubItem[] = [];
+  const seenMemSubkeys = new Set<string>();
+  const seenMemPaths = new Set<string>();
+
+  for (const item of fp.memoryItems) {
+    const editedPath = edits[item.subkey]?.trim();
+    const effectivePath = editedPath || item.path;
+    const normOrig = item.path.trim().toLowerCase();
+    const normEff = effectivePath.trim().toLowerCase();
+    if (excludedSet.has(normOrig) || excludedSet.has(normEff)) {
+      continue;
+    }
+    const measured = editedPath ? measuredSizes[editedPath] : measuredSizes[effectivePath];
+    const nextSize =
+      editedPath && measured !== undefined
+        ? measured
+        : item.sizeBytes === 0 && measured !== undefined
+          ? measured
+          : item.sizeBytes;
+    seenMemSubkeys.add(item.subkey.trim().toLowerCase());
+    if (normEff) seenMemPaths.add(normEff);
+    memoryItems.push({
+      ...item,
+      path: effectivePath,
+      sizeBytes: nextSize,
+    });
+  }
+
+  const cachePaths: HeavyDirInfo[] = [];
+  const seenCacheIds = new Set<string>();
+  const seenCachePaths = new Set<string>();
+  for (const dir of fp.cachePaths) {
+    const normPath = dir.path.trim().toLowerCase();
+    if (excludedSet.has(normPath)) continue;
+    seenCacheIds.add(dir.id.trim().toLowerCase());
+    if (normPath) seenCachePaths.add(normPath);
+    cachePaths.push(dir);
+  }
+
+  const relocationItems: HeavyDirInfo[] = [];
+  const seenRelocIds = new Set<string>();
+  const seenRelocPaths = new Set<string>();
+  for (const dir of fp.relocationItems) {
+    const normPath = dir.path.trim().toLowerCase();
+    if (excludedSet.has(normPath)) continue;
+    seenRelocIds.add(dir.id.trim().toLowerCase());
+    if (normPath) seenRelocPaths.add(normPath);
+    relocationItems.push(dir);
+  }
+
+  for (const [idx, cp] of (override.customPaths ?? []).entries()) {
+    const cleanPath = cp.path.trim();
+    if (!cleanPath) continue;
+    const normPath = cleanPath.toLowerCase();
+    if (excludedSet.has(normPath)) continue;
+    const measured = measuredSizes[cleanPath];
+    const sizeBytes = measured ?? 0;
+
+    if (cp.kind === 'cache') {
+      const id = cp.subkey?.trim() || `custom_cache_${idx}`;
+      const normId = id.toLowerCase();
+      if (seenCachePaths.has(normPath) || seenCacheIds.has(normId)) {
+        if (measured !== undefined) {
+          const existing = cachePaths.find(
+            (d) => d.path.trim().toLowerCase() === normPath || d.id.trim().toLowerCase() === normId
+          );
+          if (existing && existing.sizeBytes === 0) {
+            existing.sizeBytes = measured;
+          }
+        }
+      } else {
+        seenCacheIds.add(normId);
+        seenCachePaths.add(normPath);
+        cachePaths.push({
+          id,
+          label: cp.label.trim() || 'Custom Cache',
+          path: cleanPath,
+          sizeBytes,
+          safety: 'relocatable',
+        });
+      }
+
+      if (seenRelocPaths.has(normPath) || seenRelocIds.has(normId)) {
+        if (measured !== undefined) {
+          const existing = relocationItems.find(
+            (d) => d.path.trim().toLowerCase() === normPath || d.id.trim().toLowerCase() === normId
+          );
+          if (existing && existing.sizeBytes === 0) {
+            existing.sizeBytes = measured;
+          }
+        }
+      } else {
+        seenRelocIds.add(normId);
+        seenRelocPaths.add(normPath);
+        relocationItems.push({
+          id,
+          label: cp.label.trim() || 'Custom Cache',
+          path: cleanPath,
+          sizeBytes,
+          safety: 'relocatable',
+        });
+      }
+    } else {
+      const subkey = cp.subkey?.trim() || `custom_mem_${idx}`;
+      const normSub = subkey.toLowerCase();
+      if (seenMemPaths.has(normPath) || seenMemSubkeys.has(normSub)) {
+        if (measured !== undefined) {
+          const existing = memoryItems.find(
+            (m) =>
+              m.path.trim().toLowerCase() === normPath || m.subkey.trim().toLowerCase() === normSub
+          );
+          if (existing && existing.sizeBytes === 0) {
+            existing.sizeBytes = measured;
+          }
+        }
+      } else {
+        seenMemSubkeys.add(normSub);
+        seenMemPaths.add(normPath);
+        memoryItems.push({
+          subkey,
+          label: cp.label.trim() || 'Custom Memory',
+          path: cleanPath,
+          sizeBytes,
+          selectedByDefault: true,
+        });
+      }
+    }
+  }
+
+  const totalSizeBytes =
+    (fp.runtimeSizeBytes || 0) +
+    memoryItems.reduce((sum, m) => sum + (m.sizeBytes || 0), 0) +
+    cachePaths.reduce((sum, c) => sum + (c.sizeBytes || 0), 0);
+
+  return {
+    ...fp,
+    memoryItems,
+    cachePaths,
+    relocationItems,
+    totalSizeBytes,
+  };
+}
+
 export const DEFAULT_EXCLUSION_GLOBS = [
   '*.tmp',
   '*.log',
@@ -308,6 +501,7 @@ export function getPackCopy(lang: SupportedLanguage) {
     step1: {
       selectedAppsTitle: isAr ? 'البرامج وبيئات التطوير المحددة' : 'Selected Apps & Dev Stacks',
       addAppsBtn: isAr ? 'إضافة برامج أو بيئات' : 'Add Apps / Stacks',
+      addCustomAppBtn: isAr ? '+ إضافة لعبة أو برنامج من الجهاز' : '+ Add App or Game',
       noSelectedTitle: isAr ? 'لم يتم تحديد أي برنامج بعد' : 'No apps selected yet',
       noSelectedDesc: isAr
         ? 'اختر برنامجاً أو بيئة تطوير من القائمة أو أضف مجلداً يدوياً للبدء.'
@@ -361,6 +555,23 @@ export function getPackCopy(lang: SupportedLanguage) {
       inspectingFootprint: isAr ? 'جاري تحليل البصمة والطبقات...' : 'Inspecting layers & footprint...',
       estTotal: isAr ? 'الحجم التقديري غير المضغوط' : 'Estimated Uncompressed Size',
       estCompressed: isAr ? 'الحجم المضغوط المتوقع' : 'Est. Compressed Output',
+      editPath: isAr ? 'تعديل المسار' : 'Edit Path',
+      excludePath: isAr ? 'استبعاد' : 'Exclude',
+      addMemoryPath: isAr ? '+ إضافة مسار ذاكرة / حفظ' : '+ Add Memory / Save Path',
+      addCachePath: isAr ? '+ إضافة مسار كاش' : '+ Add Cache Path',
+      saveOverridesBtn: isAr ? 'حفظ التعديلات في الإعدادات' : 'Save Path Edits',
+      restoreExcludedBtn: isAr ? 'استعادة المسارات المستبعدة' : 'Restore Excluded Paths',
+      cacheSubTitle: isAr ? 'مسارات الكاش المرتبطة' : 'Linked Cache Folders',
+      customBadge: isAr ? 'مخصص' : 'Custom',
+      editedBadge: isAr ? 'معدّل' : 'Edited',
+      pathLabelPlaceholder: isAr ? 'الاسم (مثال: SaveGames)' : 'Label (e.g. SaveGames)',
+      pathValuePlaceholder: isAr ? 'أدخل المسار أو استعرض مجلداً...' : 'Enter path or browse folder...',
+      presetFull: isAr ? 'كامل' : 'Full',
+      presetMemoryOnly: isAr ? 'ذاكرة فقط' : 'Memory Only',
+      presetRuntimeOnly: isAr ? 'تشغيل فقط' : 'Runtime Only',
+      appRuntimeToggle: isAr ? 'ملفات التشغيل' : 'Runtime',
+      appCacheToggle: isAr ? 'الكاش' : 'Cache',
+      layerModeHint: isAr ? 'تخصيص طبقات البرنامج' : 'Per-App Layer Controls',
     },
     step3: {
       packageInfoTitle: isAr ? 'هوية الحزمة ومكان الحفظ' : 'Package Identity & Destination',

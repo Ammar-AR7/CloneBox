@@ -291,15 +291,6 @@ pub fn export_sfx_exe_with_stub_and_icon(
         (len, icon_uri)
     };
 
-    // Prepare stub (with Win32 PE icon resource patched before measuring stub length & writing CBXSFX01 trailer)
-    let prepared_stub = TempPatchedStub::prepare(stub_path, resolved_icon_uri.as_deref())?;
-    let effective_stub_path = prepared_stub.path();
-
-    let stub_len = fs::metadata(effective_stub_path)
-        .map_err(|e| format!("Failed to stat stub binary: {}", e))?
-        .len();
-    let total_bytes = stub_len.saturating_add(pkg_len);
-
     let out_path = PathBuf::from(output_exe_path);
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -307,6 +298,19 @@ pub fn export_sfx_exe_with_stub_and_icon(
                 .map_err(|e| format!("Failed to create output directory: {}", e))?;
         }
     }
+
+    // Prepare stub on the target output drive (with Win32 PE icon resource patched before measuring stub length & writing CBXSFX01 trailer)
+    let prepared_stub = TempPatchedStub::prepare_in_dir(
+        stub_path,
+        resolved_icon_uri.as_deref(),
+        out_path.parent(),
+    )?;
+    let effective_stub_path = prepared_stub.path();
+
+    let stub_len = fs::metadata(effective_stub_path)
+        .map_err(|e| format!("Failed to stat stub binary: {}", e))?
+        .len();
+    let total_bytes = stub_len.saturating_add(pkg_len);
 
     let tmp_path = out_path.with_extension(format!("exe.tmp.{}", uuid::Uuid::new_v4()));
 
@@ -746,6 +750,14 @@ pub struct TempPatchedStub {
 
 impl TempPatchedStub {
     pub fn prepare(stub_path: &Path, icon_data_uri: Option<&str>) -> Result<Self, String> {
+        Self::prepare_in_dir(stub_path, icon_data_uri, None)
+    }
+
+    pub fn prepare_in_dir(
+        stub_path: &Path,
+        icon_data_uri: Option<&str>,
+        staging_dir: Option<&Path>,
+    ) -> Result<Self, String> {
         let Some(uri) = icon_data_uri.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(Self {
                 effective_path: stub_path.to_path_buf(),
@@ -753,8 +765,12 @@ impl TempPatchedStub {
             });
         };
 
-        let tmp_stub =
-            std::env::temp_dir().join(format!("cbx_sfx_stub_{}.exe", uuid::Uuid::new_v4()));
+        let tmp_stub = match staging_dir.filter(|p| !p.as_os_str().is_empty()) {
+            Some(dir) if fs::create_dir_all(dir).is_ok() => {
+                dir.join(format!("cbx_sfx_stub_{}.exe", uuid::Uuid::new_v4()))
+            }
+            _ => std::env::temp_dir().join(format!("cbx_sfx_stub_{}.exe", uuid::Uuid::new_v4())),
+        };
         fs::copy(stub_path, &tmp_stub).map_err(|e| {
             format!(
                 "Failed to stage temporary SFX stub '{}': {}",

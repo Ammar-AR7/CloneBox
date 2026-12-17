@@ -3,8 +3,8 @@ use crate::archive::format::{
     ROOTS_META_PATH,
 };
 use crate::archive::tokens::{
-    build_detokenize_replacements, detokenize_config_bytes, detokenize_standard_only,
-    detokenize_string, TokenContext,
+    build_detokenize_replacements, collect_current_standard_env, detokenize_config_bytes,
+    detokenize_standard_only, detokenize_string, TokenContext,
 };
 use crate::archive::verifier::inspect_package_sync;
 use crate::desktop::{get_system_drives, is_running_as_admin};
@@ -25,6 +25,39 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+fn custom_app_selected(config: &RestoreConfig, app_id: &str) -> bool {
+    config.selected_app_ids.is_empty()
+        || config.selected_app_ids.iter().any(|id| id == app_id)
+        || app_id == "extra"
+}
+
+fn custom_app_include_runtime(config: &RestoreConfig, app_id: &str) -> bool {
+    config
+        .app_layer_selections
+        .get(app_id)
+        .map(|s| s.include_runtime)
+        .unwrap_or(config.include_runtime)
+}
+
+fn custom_app_include_cache(config: &RestoreConfig, app_id: &str) -> bool {
+    config
+        .app_layer_selections
+        .get(app_id)
+        .map(|s| s.include_cache)
+        .unwrap_or(config.include_cache)
+}
+
+fn custom_app_memory_subkeys<'a>(
+    config: &'a RestoreConfig,
+    app_id: &str,
+) -> Option<&'a Vec<String>> {
+    config
+        .app_layer_selections
+        .get(app_id)
+        .and_then(|s| s.selected_memory_subkeys.as_ref())
+        .or_else(|| config.selected_memory_subkeys.get(app_id))
+}
 
 fn should_select_block(blk: &PackageBlockInfo, config: &RestoreConfig) -> bool {
     if blk.layer == "manifest" || blk.layer == "icon" {
@@ -82,19 +115,38 @@ fn should_select_block(blk: &PackageBlockInfo, config: &RestoreConfig) -> bool {
             true
         }
         RestoreMode::Custom => {
-            if !config.selected_app_ids.is_empty()
-                && !config.selected_app_ids.iter().any(|id| id == &blk.app_id)
-                && blk.app_id != "extra"
-            {
+            if !custom_app_selected(config, &blk.app_id) {
                 return false;
             }
+            let app_sel = config.app_layer_selections.get(&blk.app_id);
             match blk.layer.as_str() {
-                "runtime" => config.include_runtime,
-                "cache" => config.include_cache,
-                "env" => config.update_env,
-                "shortcuts" => config.rebuild_shortcuts,
+                "runtime" => custom_app_include_runtime(config, &blk.app_id),
+                "cache" => custom_app_include_cache(config, &blk.app_id),
+                "env" => {
+                    if !config.update_env {
+                        return false;
+                    }
+                    app_sel
+                        .map(|s| {
+                            let has_mem = s
+                                .selected_memory_subkeys
+                                .as_ref()
+                                .map(|m| !m.is_empty())
+                                .unwrap_or(true);
+                            s.include_registry || s.include_runtime || has_mem
+                        })
+                        .unwrap_or(true)
+                }
+                "shortcuts" => {
+                    if !config.rebuild_shortcuts {
+                        return false;
+                    }
+                    app_sel
+                        .map(|s| s.include_shortcuts && s.include_runtime)
+                        .unwrap_or(true)
+                }
                 "memory" => {
-                    if let Some(selected) = config.selected_memory_subkeys.get(&blk.app_id) {
+                    if let Some(selected) = custom_app_memory_subkeys(config, &blk.app_id) {
                         blk.subkey
                             .as_ref()
                             .map(|s| selected.iter().any(|k| k == s))
@@ -103,7 +155,16 @@ fn should_select_block(blk: &PackageBlockInfo, config: &RestoreConfig) -> bool {
                         true
                     }
                 }
-                "registry" => true,
+                "registry" => app_sel
+                    .map(|s| {
+                        let has_mem = s
+                            .selected_memory_subkeys
+                            .as_ref()
+                            .map(|m| !m.is_empty())
+                            .unwrap_or(true);
+                        s.include_registry || s.include_runtime || has_mem
+                    })
+                    .unwrap_or(true),
                 _ => false,
             }
         }
@@ -139,42 +200,7 @@ fn build_restore_token_context(
         }
     }
 
-    let mut standard_env = HashMap::new();
-    for key in [
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PROGRAMDATA",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-    ] {
-        if let Ok(val) = std::env::var(key) {
-            standard_env.insert(key.to_string(), val);
-        }
-    }
-    if !standard_env.contains_key("USERPROFILE") {
-        if let Ok(home) = std::env::var("HOME") {
-            standard_env.insert("USERPROFILE".to_string(), home);
-        }
-    }
-    if let Some(up) = standard_env.get("USERPROFILE").cloned() {
-        standard_env
-            .entry("APPDATA".to_string())
-            .or_insert_with(|| format!("{}\\AppData\\Roaming", up));
-        standard_env
-            .entry("LOCALAPPDATA".to_string())
-            .or_insert_with(|| format!("{}\\AppData\\Local", up));
-    }
-    standard_env
-        .entry("PROGRAMDATA".to_string())
-        .or_insert_with(|| "C:\\ProgramData".to_string());
-    standard_env
-        .entry("ProgramFiles".to_string())
-        .or_insert_with(|| "C:\\Program Files".to_string());
-    standard_env
-        .entry("ProgramFiles(x86)".to_string())
-        .or_insert_with(|| "C:\\Program Files (x86)".to_string());
-
+    let standard_env = collect_current_standard_env();
     TokenContext::with_roots(&standard_env, &config.install_root_overrides, &heavy_dirs)
 }
 
@@ -202,42 +228,7 @@ fn build_default_token_context(manifest: &PackageManifest) -> TokenContext {
             heavy_dirs.insert(hd.id.clone(), resolved);
         }
     }
-    let mut standard_env = HashMap::new();
-    for key in [
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PROGRAMDATA",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-    ] {
-        if let Ok(val) = std::env::var(key) {
-            standard_env.insert(key.to_string(), val);
-        }
-    }
-    if !standard_env.contains_key("USERPROFILE") {
-        if let Ok(home) = std::env::var("HOME") {
-            standard_env.insert("USERPROFILE".to_string(), home);
-        }
-    }
-    if let Some(up) = standard_env.get("USERPROFILE").cloned() {
-        standard_env
-            .entry("APPDATA".to_string())
-            .or_insert_with(|| format!("{}\\AppData\\Roaming", up));
-        standard_env
-            .entry("LOCALAPPDATA".to_string())
-            .or_insert_with(|| format!("{}\\AppData\\Local", up));
-    }
-    standard_env
-        .entry("PROGRAMDATA".to_string())
-        .or_insert_with(|| "C:\\ProgramData".to_string());
-    standard_env
-        .entry("ProgramFiles".to_string())
-        .or_insert_with(|| "C:\\Program Files".to_string());
-    standard_env
-        .entry("ProgramFiles(x86)".to_string())
-        .or_insert_with(|| "C:\\Program Files (x86)".to_string());
-
+    let standard_env = collect_current_standard_env();
     TokenContext::with_roots(&standard_env, &empty_map, &heavy_dirs)
 }
 
@@ -274,20 +265,35 @@ fn resolve_root_destination(
     ctx: &TokenContext,
     manifest: Option<&PackageManifest>,
 ) -> Result<PathBuf, String> {
-    let resolved = detokenize_string(&meta.tokenized_root, ctx, false);
+    let mut resolved = detokenize_string(&meta.tokenized_root, ctx, false);
     if resolved.contains("{{INSTALL_ROOT:") {
-        if let Some(m) = manifest {
-            if let Some(app) = m
-                .apps
-                .iter()
-                .find(|a| meta.app_id.as_deref() == Some(a.id.as_str()))
-            {
-                if let Some(ref orig) = app.original_install_location {
-                    let candidate = detokenize_string(orig, ctx, false);
-                    let trimmed = candidate.trim();
-                    if !trimmed.is_empty() && !trimmed.contains("{{") {
-                        return Ok(PathBuf::from(trimmed));
+        if let Some(app_id) = meta.app_id.as_deref() {
+            let tok = format!("{{{{INSTALL_ROOT:{}}}}}", app_id);
+            if resolved.contains(&tok) {
+                if let Some(m) = manifest {
+                    if let Some(app) = m.apps.iter().find(|a| a.id == app_id) {
+                        if let Some(ref orig) = app.original_install_location {
+                            let candidate = detokenize_string(orig, ctx, false);
+                            let trimmed = candidate.trim().trim_end_matches(['\\', '/']);
+                            if !trimmed.is_empty() && !trimmed.contains("{{") {
+                                resolved = resolved.replace(&tok, trimmed);
+                                if !resolved.contains("{{") {
+                                    return Ok(PathBuf::from(resolved));
+                                }
+                            }
+                        }
                     }
+                }
+                let fallback = ctx
+                    .pairs
+                    .iter()
+                    .find(|(t, _)| t == "{{PROGRAM_FILES}}")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("C:\\Program Files");
+                let fallback_root = PathBuf::from(fallback).join(app_id);
+                resolved = resolved.replace(&tok, &fallback_root.to_string_lossy());
+                if !resolved.contains("{{") {
+                    return Ok(PathBuf::from(resolved));
                 }
             }
         }
@@ -411,6 +417,65 @@ fn check_windows_runtimes() -> Vec<RuntimeCheck> {
     }
 }
 
+fn is_install_reloc_id(id: &str) -> Option<&str> {
+    id.strip_suffix("_install")
+}
+
+fn should_check_heavy_dir_for_restore(
+    hd: &crate::models::HeavyDirInfo,
+    config: &RestoreConfig,
+    active_runtime_app_ids: Option<&HashSet<&str>>,
+    active_cache_app_ids: Option<&HashSet<&str>>,
+) -> bool {
+    if let Some(app_id) = is_install_reloc_id(&hd.id) {
+        if let Some(active) = active_runtime_app_ids {
+            return active.contains(app_id);
+        }
+        return match config.mode {
+            RestoreMode::MemoryOnly | RestoreMode::CacheMerge => false,
+            RestoreMode::Full => config.include_runtime && custom_app_selected(config, app_id),
+            RestoreMode::Custom => {
+                custom_app_selected(config, app_id) && custom_app_include_runtime(config, app_id)
+            }
+        };
+    }
+
+    if let Some(active) = active_cache_app_ids {
+        if active.is_empty() {
+            return false;
+        }
+        return true;
+    }
+
+    match config.mode {
+        RestoreMode::MemoryOnly => false,
+        RestoreMode::CacheMerge => true,
+        RestoreMode::Full => config.include_cache,
+        RestoreMode::Custom => {
+            if !config.app_layer_selections.is_empty() {
+                let candidates: Vec<&str> = if config.selected_app_ids.is_empty() {
+                    config
+                        .app_layer_selections
+                        .keys()
+                        .map(|s| s.as_str())
+                        .collect()
+                } else {
+                    config
+                        .selected_app_ids
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect()
+                };
+                candidates
+                    .into_iter()
+                    .any(|id| custom_app_include_cache(config, id))
+            } else {
+                config.include_cache
+            }
+        }
+    }
+}
+
 pub fn collect_preflight_target_paths(
     config: &RestoreConfig,
     manifest: &PackageManifest,
@@ -418,19 +483,45 @@ pub fn collect_preflight_target_paths(
     let ctx = build_restore_token_context(manifest, config);
     let mut paths = Vec::new();
     for hd in &manifest.heavy_dirs {
+        if !should_check_heavy_dir_for_restore(hd, config, None, None) {
+            continue;
+        }
         let p = detokenize_string(&hd.path, &ctx, false);
         if !p.contains("{{") {
             paths.push(p);
         }
     }
-    for ov in config.install_root_overrides.values() {
-        if !ov.trim().is_empty() {
+    for (app_id, ov) in &config.install_root_overrides {
+        let runtime_wanted = match config.mode {
+            RestoreMode::MemoryOnly | RestoreMode::CacheMerge => false,
+            RestoreMode::Full => config.include_runtime && custom_app_selected(config, app_id),
+            RestoreMode::Custom => {
+                custom_app_selected(config, app_id) && custom_app_include_runtime(config, app_id)
+            }
+        };
+        if runtime_wanted && !ov.trim().is_empty() {
             paths.push(ov.trim().to_string());
         }
     }
-    for ov in config.heavy_dir_overrides.values() {
-        if !ov.trim().is_empty() {
-            paths.push(ov.trim().to_string());
+    let any_cache_wanted = match config.mode {
+        RestoreMode::MemoryOnly => false,
+        RestoreMode::CacheMerge => true,
+        RestoreMode::Full => config.include_cache,
+        RestoreMode::Custom => {
+            if !config.app_layer_selections.is_empty() {
+                manifest.apps.iter().any(|a| {
+                    custom_app_selected(config, &a.id) && custom_app_include_cache(config, &a.id)
+                })
+            } else {
+                config.include_cache
+            }
+        }
+    };
+    if any_cache_wanted {
+        for ov in config.heavy_dir_overrides.values() {
+            if !ov.trim().is_empty() {
+                paths.push(ov.trim().to_string());
+            }
         }
     }
     paths
@@ -734,6 +825,15 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
                     .get(&blk.app_id)
                     .filter(|s| !s.trim().is_empty())
                     .cloned()
+                    .or_else(|| {
+                        manifest
+                            .apps
+                            .iter()
+                            .find(|a| a.id == blk.app_id)
+                            .and_then(|a| a.original_install_location.as_ref())
+                            .map(|orig| detokenize_string(orig, &ctx, false))
+                            .filter(|s| !s.trim().is_empty() && !s.contains("{{"))
+                    })
                     .unwrap_or_else(|| "C:\\Program Files".to_string());
                 let lower = target_root.to_ascii_lowercase();
                 if lower.contains("\\program files") || lower.contains("\\programdata") {
@@ -766,9 +866,37 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
                     resolve_memory_override(config, &blk.app_id, blk.subkey.as_deref());
                 let drv = match target_override {
                     Some(p) => extract_drive_letter(&p.to_string_lossy()),
-                    None => std::env::var("USERPROFILE")
-                        .map(|p| extract_drive_letter(&p))
-                        .unwrap_or_else(|_| "C:".to_string()),
+                    None => manifest
+                        .apps
+                        .iter()
+                        .find(|a| a.id == blk.app_id)
+                        .and_then(|a| {
+                            blk.subkey.as_deref().and_then(|sk| {
+                                a.memory_paths.iter().find(|m| m.subkey == sk).map(|m| {
+                                    let resolved = detokenize_string(&m.path, &ctx, false);
+                                    if let (Some(orig), Some(inst_ov)) = (
+                                        a.original_install_location.as_deref(),
+                                        config.install_root_overrides.get(&blk.app_id),
+                                    ) {
+                                        let orig_resolved = detokenize_string(orig, &ctx, false);
+                                        if !orig_resolved.trim().is_empty()
+                                            && resolved
+                                                .to_ascii_lowercase()
+                                                .starts_with(&orig_resolved.to_ascii_lowercase())
+                                            && !inst_ov.trim().is_empty()
+                                        {
+                                            return extract_drive_letter(inst_ov);
+                                        }
+                                    }
+                                    extract_drive_letter(&resolved)
+                                })
+                            })
+                        })
+                        .unwrap_or_else(|| {
+                            std::env::var("USERPROFILE")
+                                .map(|p| extract_drive_letter(&p))
+                                .unwrap_or_else(|_| "C:".to_string())
+                        }),
                 };
                 *drive_required.entry(drv).or_insert(0) += blk.uncompressed_size;
             }
@@ -825,10 +953,29 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
         }
     }
 
-    // Check heavy_dir file conflicts quickly (without unpacking huge runtime blocks)
+    // Check heavy_dir and install override file conflicts only for selected runtime/cache layers
+    let active_runtime_apps: HashSet<&str> = selected_blocks
+        .iter()
+        .filter(|(_, b)| b.layer == "runtime")
+        .map(|(_, b)| b.app_id.as_str())
+        .collect();
+    let active_cache_apps: HashSet<&str> = selected_blocks
+        .iter()
+        .filter(|(_, b)| b.layer == "cache")
+        .map(|(_, b)| b.app_id.as_str())
+        .collect();
+
     for hd in &manifest.heavy_dirs {
         if conflicts.len() >= MAX_CONFLICTS {
             break;
+        }
+        if !should_check_heavy_dir_for_restore(
+            hd,
+            config,
+            Some(&active_runtime_apps),
+            Some(&active_cache_apps),
+        ) {
+            continue;
         }
         let resolved = detokenize_string(&format!("{{{{HEAVY_DIR:{}}}}}", hd.id), &ctx, false);
         if !resolved.contains("{{") && Path::new(&resolved).exists() {
@@ -842,6 +989,9 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
     for (app_id, ov) in &config.install_root_overrides {
         if conflicts.len() >= MAX_CONFLICTS {
             break;
+        }
+        if !active_runtime_apps.contains(app_id.as_str()) {
+            continue;
         }
         let trimmed = ov.trim();
         if !trimmed.is_empty() && Path::new(trimmed).exists() {
@@ -1428,6 +1578,13 @@ pub fn restore_bundle_with_hook(
                         }
                         if rollback.ensure_dir_tracked(&dest_root).is_err() {
                             continue;
+                        }
+                        if let (Ok(c_orig), Ok(c_dest)) =
+                            (fs::canonicalize(&orig_root), fs::canonicalize(&dest_root))
+                        {
+                            if c_orig == c_dest {
+                                continue;
+                            }
                         }
                         if let Ok(meta) = fs::symlink_metadata(&orig_root) {
                             if meta.file_type().is_symlink() {

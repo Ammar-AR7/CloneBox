@@ -19,6 +19,7 @@ import {
 import { Badge, Button, Card, PlainTechHint, Switch, cn } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type {
+  AppLayerSelection,
   PackageBlockInfo,
   PackageInspection,
   PackageLayerType,
@@ -35,12 +36,14 @@ interface Step1PackageModeProps {
   includeRuntime: boolean;
   includeCache: boolean;
   selectedMemorySubkeys: Record<string, string[]>;
+  appLayerSelections?: Record<string, AppLayerSelection>;
   onModeChange: (mode: RestoreMode) => void;
   onToggleApp: (appId: string) => void;
   onSelectAllApps: (selectAll: boolean) => void;
   onIncludeRuntimeChange: (val: boolean) => void;
   onIncludeCacheChange: (val: boolean) => void;
   onToggleMemorySubkey: (appId: string, subkey: string) => void;
+  onAppLayerSelectionChange?: (appId: string, next: AppLayerSelection) => void;
 }
 
 const LAYER_LABELS: Record<PackageLayerType, { ar: string; en: string; color: string }> = {
@@ -62,12 +65,14 @@ export const Step1PackageMode: React.FC<Step1PackageModeProps> = ({
   includeRuntime,
   includeCache,
   selectedMemorySubkeys,
+  appLayerSelections = {},
   onModeChange,
   onToggleApp,
   onSelectAllApps,
   onIncludeRuntimeChange,
   onIncludeCacheChange,
   onToggleMemorySubkey,
+  onAppLayerSelectionChange,
 }) => {
   const txt = restoreTexts[language].step1;
   const manifest = inspection.manifest;
@@ -113,6 +118,57 @@ export const Step1PackageMode: React.FC<Step1PackageModeProps> = ({
     }
     return map;
   }, [inspection.blocks]);
+
+  const layerBytesByApp = useMemo(() => {
+    const map = new Map<string, { runtime: number; cache: number; memory: number }>();
+    for (const block of inspection.blocks) {
+      const cur = map.get(block.appId) ?? { runtime: 0, cache: 0, memory: 0 };
+      if (block.layer === 'runtime') cur.runtime += block.uncompressedSize;
+      else if (block.layer === 'cache') cur.cache += block.uncompressedSize;
+      else if (block.layer === 'memory') cur.memory += block.uncompressedSize;
+      map.set(block.appId, cur);
+    }
+    return map;
+  }, [inspection.blocks]);
+
+  const resolveAppSel = (appId: string): AppLayerSelection =>
+    appLayerSelections[appId] ?? {
+      includeRuntime,
+      includeCache,
+      includeRegistry: true,
+      includeShortcuts: includeRuntime,
+      selectedMemorySubkeys: selectedMemorySubkeys[appId],
+    };
+
+  const applyAppPreset = (appId: string, preset: 'full' | 'memory_only' | 'runtime_only') => {
+    const subBlocks = memorySubkeysByApp.get(appId) ?? [];
+    const allSubkeys = subBlocks.map((b) => b.subkey || b.key);
+    if (preset === 'full') {
+      onAppLayerSelectionChange?.(appId, {
+        includeRuntime: true,
+        includeCache: true,
+        includeRegistry: true,
+        includeShortcuts: true,
+        selectedMemorySubkeys: allSubkeys,
+      });
+    } else if (preset === 'memory_only') {
+      onAppLayerSelectionChange?.(appId, {
+        includeRuntime: false,
+        includeCache: false,
+        includeRegistry: true,
+        includeShortcuts: false,
+        selectedMemorySubkeys: allSubkeys,
+      });
+    } else {
+      onAppLayerSelectionChange?.(appId, {
+        includeRuntime: true,
+        includeCache: false,
+        includeRegistry: true,
+        includeShortcuts: true,
+        selectedMemorySubkeys: [],
+      });
+    }
+  };
 
   const modeCards: Array<{
     id: RestoreMode;
@@ -491,12 +547,12 @@ export const Step1PackageMode: React.FC<Step1PackageModeProps> = ({
             </div>
           </div>
 
-          {/* Per-App Memory Subkeys */}
+          {/* Per-App Granular Layer & Memory Subkey Cards */}
           <div className="space-y-2 pt-2 border-t border-[var(--surface-border,#DDE7F3)]">
             <p className="text-xs font-semibold text-[var(--color-muted,#475E7A)]">
               {txt.memorySubkeysTitle}
             </p>
-            {selectedAppIds.every((id) => (memorySubkeysByApp.get(id)?.length ?? 0) === 0) ? (
+            {selectedAppIds.length === 0 ? (
               <p className="text-xs text-[var(--color-muted,#475E7A)] italic">
                 {txt.noMemorySubkeys}
               </p>
@@ -504,51 +560,164 @@ export const Step1PackageMode: React.FC<Step1PackageModeProps> = ({
               <div className="space-y-2.5">
                 {selectedAppIds.map((appId) => {
                   const subBlocks = memorySubkeysByApp.get(appId) ?? [];
-                  if (subBlocks.length === 0) return null;
                   const appName = manifest.apps.find((a) => a.id === appId)?.name ?? appId;
                   const activeSubkeys = selectedMemorySubkeys[appId] ?? [];
+                  const appSel = resolveAppSel(appId);
+                  const bytesInfo = layerBytesByApp.get(appId) ?? {
+                    runtime: 0,
+                    cache: 0,
+                    memory: 0,
+                  };
+                  const allSubsSelected =
+                    subBlocks.length > 0 && activeSubkeys.length === subBlocks.length;
+                  const isFullPreset =
+                    appSel.includeRuntime &&
+                    appSel.includeCache &&
+                    (subBlocks.length === 0 || allSubsSelected);
+                  const isMemoryPreset =
+                    !appSel.includeRuntime &&
+                    !appSel.includeCache &&
+                    (subBlocks.length === 0 || activeSubkeys.length > 0);
+                  const isRuntimePreset =
+                    appSel.includeRuntime && !appSel.includeCache && activeSubkeys.length === 0;
+
                   return (
                     <div
                       key={appId}
-                      className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] space-y-2"
+                      data-testid={`restore-app-card-${appId}`}
+                      className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] space-y-2.5"
                     >
-                      <p className="text-xs font-bold text-[var(--color-title,#0E284D)]">
-                        {appName}
-                      </p>
-                      <div className="flex flex-wrap gap-2">
-                        {subBlocks.map((blk) => {
-                          const sub = blk.subkey || blk.key;
-                          const isChecked = activeSubkeys.includes(sub);
-                          return (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+                          {appName}
+                        </p>
+
+                        {onAppLayerSelectionChange && (
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <button
-                              key={blk.key}
                               type="button"
-                              onClick={() => onToggleMemorySubkey(appId, sub)}
+                              onClick={() => applyAppPreset(appId, 'full')}
                               className={cn(
-                                'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors',
-                                isChecked
-                                  ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/12 text-[var(--color-primary,#00A0FF)]'
-                                  : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)]'
+                                'px-2 py-0.5 rounded-lg text-[11px] font-bold border transition-colors',
+                                isFullPreset
+                                  ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/15 text-[var(--color-primary,#00A0FF)]'
+                                  : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-[#00A0FF]/40'
                               )}
                             >
-                              <span
+                              {txt.presetFull}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => applyAppPreset(appId, 'memory_only')}
+                              className={cn(
+                                'px-2 py-0.5 rounded-lg text-[11px] font-bold border transition-colors',
+                                isMemoryPreset
+                                  ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/15 text-[var(--color-primary,#00A0FF)]'
+                                  : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-[#00A0FF]/40'
+                              )}
+                            >
+                              {txt.presetMemoryOnly}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => applyAppPreset(appId, 'runtime_only')}
+                              className={cn(
+                                'px-2 py-0.5 rounded-lg text-[11px] font-bold border transition-colors',
+                                isRuntimePreset
+                                  ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/15 text-[var(--color-primary,#00A0FF)]'
+                                  : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-[#00A0FF]/40'
+                              )}
+                            >
+                              {txt.presetRuntimeOnly}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {onAppLayerSelectionChange && (
+                        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/40 px-2.5 py-1.5">
+                          <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--color-title,#0E284D)] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={appSel.includeRuntime}
+                              onChange={(e) =>
+                                onAppLayerSelectionChange(appId, {
+                                  ...appSel,
+                                  includeRuntime: e.target.checked,
+                                  includeShortcuts: e.target.checked,
+                                })
+                              }
+                              className="w-3.5 h-3.5 accent-[#00A0FF]"
+                            />
+                            <span>{txt.appRuntimeToggle}</span>
+                            {bytesInfo.runtime > 0 && (
+                              <span className="text-[10px] text-[var(--color-muted,#475E7A)] tabular-nums">
+                                (<BidiBytes bytes={bytesInfo.runtime} lang={language} />)
+                              </span>
+                            )}
+                          </label>
+                          <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--color-title,#0E284D)] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={appSel.includeCache}
+                              onChange={(e) =>
+                                onAppLayerSelectionChange(appId, {
+                                  ...appSel,
+                                  includeCache: e.target.checked,
+                                })
+                              }
+                              className="w-3.5 h-3.5 accent-[#00A0FF]"
+                            />
+                            <span>{txt.appCacheToggle}</span>
+                            {bytesInfo.cache > 0 && (
+                              <span className="text-[10px] text-[var(--color-muted,#475E7A)] tabular-nums">
+                                (<BidiBytes bytes={bytesInfo.cache} lang={language} />)
+                              </span>
+                            )}
+                          </label>
+                        </div>
+                      )}
+
+                      {subBlocks.length === 0 ? (
+                        <p className="text-[11px] text-[var(--color-muted,#475E7A)] italic">
+                          {txt.noMemorySubkeys}
+                        </p>
+                      ) : (
+                        <div className="flex flex-wrap gap-2">
+                          {subBlocks.map((blk) => {
+                            const sub = blk.subkey || blk.key;
+                            const isChecked = activeSubkeys.includes(sub);
+                            return (
+                              <button
+                                key={blk.key}
+                                type="button"
+                                onClick={() => onToggleMemorySubkey(appId, sub)}
                                 className={cn(
-                                  'w-3.5 h-3.5 rounded flex items-center justify-center border',
+                                  'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors',
                                   isChecked
-                                    ? 'bg-[var(--color-primary,#00A0FF)] border-[var(--color-primary,#00A0FF)] text-white'
-                                    : 'border-slate-400'
+                                    ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/12 text-[var(--color-primary,#00A0FF)]'
+                                    : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)]'
                                 )}
                               >
-                                {isChecked && <Check className="w-2.5 h-2.5" />}
-                              </span>
-                              <span>{sub}</span>
-                              <span className="opacity-70 tabular-nums">
-                                (<BidiBytes bytes={blk.uncompressedSize} lang={language} />)
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
+                                <span
+                                  className={cn(
+                                    'w-3.5 h-3.5 rounded flex items-center justify-center border',
+                                    isChecked
+                                      ? 'bg-[var(--color-primary,#00A0FF)] border-[var(--color-primary,#00A0FF)] text-white'
+                                      : 'border-slate-400'
+                                  )}
+                                >
+                                  {isChecked && <Check className="w-2.5 h-2.5" />}
+                                </span>
+                                <span>{sub}</span>
+                                <span className="opacity-70 tabular-nums">
+                                  (<BidiBytes bytes={blk.uncompressedSize} lang={language} />)
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   );
                 })}

@@ -24,12 +24,14 @@ import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { BidiBytes, BidiDuration, BidiSpeed, BidiValue } from '@/shared/utils/format';
-import type { LockingProcessInfo, PackOutputMode } from '@/types/clonebox';
+import type { DriveInfo, LockingProcessInfo, PackOutputMode } from '@/types/clonebox';
 import {
   buildFallbackCompressionEstimate,
+  computePackRequiredOutputBytes,
   evaluatePasswordStrength,
   getCompressionProfile,
   getPackCopy,
+  matchDriveForPath,
   sanitizePackageName,
 } from './utils';
 
@@ -57,6 +59,7 @@ interface StepSecurityProps {
   onChangeOutputMode: (mode: PackOutputMode) => void;
   targetPathsForGuard: string[];
   uncompressedBreakdown?: UncompressedBreakdown;
+  drives?: DriveInfo[];
 }
 
 export const StepSecurity: React.FC<StepSecurityProps> = ({
@@ -76,6 +79,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   onChangeOutputMode,
   targetPathsForGuard,
   uncompressedBreakdown,
+  drives: drivesProp,
 }) => {
   const exportSfxExe = outputMode === 'exe_only' || outputMode === 'both';
   const language = useUIStore((s) => s.language);
@@ -143,6 +147,36 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   const fastPreset = estimate.presets.find((p) => p.tier === 'fast') ?? estimate.presets[0];
   const balancedPreset = estimate.presets.find((p) => p.tier === 'balanced') ?? estimate.presets[1];
   const ultraPreset = estimate.presets.find((p) => p.tier === 'ultra') ?? estimate.presets[2];
+
+  const drivesQuery = useQuery({
+    queryKey: ['pack', 'system-drives'],
+    queryFn: async () => (await cloneboxApi.getSystemDrives()) ?? [],
+    enabled: drivesProp === undefined,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const drives = drivesProp ?? (Array.isArray(drivesQuery.data) ? drivesQuery.data : []);
+  const matchedDrive = useMemo(
+    () => matchDriveForPath(outputPath, drives),
+    [outputPath, drives]
+  );
+  const requiredOutputBytes = useMemo(
+    () =>
+      computePackRequiredOutputBytes({
+        estimatedArchiveBytes: estimate.selected.estimatedOutputBytes,
+        outputMode,
+      }),
+    [estimate.selected.estimatedOutputBytes, outputMode]
+  );
+  const hasInsufficientDriveSpace = Boolean(
+    matchedDrive &&
+      Number.isFinite(matchedDrive.freeBytes) &&
+      matchedDrive.freeBytes < requiredOutputBytes
+  );
+  const targetDriveLabel = matchedDrive
+    ? matchedDrive.letter.replace(/\\+$/, '')
+    : outputPath.trim().match(/^([A-Za-z]:)/)?.[1]?.toUpperCase() || '';
 
   const handleChooseOutputPath = async () => {
     if (!isTauriRuntime()) {
@@ -287,6 +321,60 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Pre-Pack Streaming & Drive Free-Space Guard */}
+        {outputPath.trim() && (
+          <div
+            data-testid="pack-drive-space-banner"
+            className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+              hasInsufficientDriveSpace
+                ? 'border-rose-500/45 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+            }`}
+          >
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              {hasInsufficientDriveSpace ? (
+                <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+              ) : (
+                <HardDrive className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-bold">
+                  {hasInsufficientDriveSpace
+                    ? language === 'ar'
+                      ? `مساحة القرص غير كافية على ${targetDriveLabel || 'القرص المختار'}`
+                      : `Insufficient disk space on ${targetDriveLabel || 'target drive'}`
+                    : language === 'ar'
+                      ? `تدفق ضغط مباشر نحو القرص ${targetDriveLabel || 'الهدف'} بذاكرة RAM محدودة (~256 MB) دون ملء C:\\Temp`
+                      : `Streams directly to ${targetDriveLabel || 'target drive'} with bounded RAM (~256 MB) without filling C:\\Temp`}
+                </p>
+                {matchedDrive && (
+                  <p className="text-[11px] opacity-90 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span className="inline-flex items-center gap-1">
+                      <span>{language === 'ar' ? 'المتاح:' : 'Free:'}</span>
+                      <BidiBytes bytes={matchedDrive.freeBytes} lang={language} />
+                    </span>
+                    <span>•</span>
+                    <span className="inline-flex items-center gap-1">
+                      <span>{language === 'ar' ? 'المطلوب التقديري:' : 'Est. Required:'}</span>
+                      <BidiBytes bytes={requiredOutputBytes} lang={language} />
+                    </span>
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {matchedDrive && (
+              <Badge
+                variant={hasInsufficientDriveSpace ? 'danger' : 'success'}
+                className="shrink-0 tabular-nums"
+              >
+                <span dir="ltr">{targetDriveLabel}</span>{' '}
+                <BidiBytes bytes={matchedDrive.freeBytes} lang={language} />
+              </Badge>
+            )}
+          </div>
+        )}
       </Card>
 
       {/* Zstd Compression & SFX */}

@@ -35,6 +35,7 @@ export interface PackJobSession {
   outputPath: string;
   result: PackResult | null;
   error: string | null;
+  startedAtMs?: number;
 }
 
 export interface RestoreJobSession {
@@ -42,6 +43,7 @@ export interface RestoreJobSession {
   packagePath: string;
   result: RestoreResult | null;
   error: string | null;
+  startedAtMs?: number;
 }
 
 export function getRouteForJobType(jobType: string): '/pack' | '/restore' | '/mover' {
@@ -53,6 +55,7 @@ export function getRouteForJobType(jobType: string): '/pack' | '/restore' | '/mo
 interface JobState {
   activeJob: JobProgressEvent | null;
   recentJobs: JobProgressEvent[];
+  jobStartedAtMs: Record<string, number>;
   toasts: ToastItem[];
   pendingPackagePath: string | null;
   isAdmin: boolean;
@@ -81,6 +84,7 @@ interface JobState {
 export const useJobStore = create<JobState>((set) => ({
   activeJob: null,
   recentJobs: [],
+  jobStartedAtMs: {},
   toasts: [],
   pendingPackagePath: null,
   isAdmin: false,
@@ -97,9 +101,30 @@ export const useJobStore = create<JobState>((set) => ({
       const nextRecent = isFinished
         ? [event, ...state.recentJobs.filter((j) => j.jobId !== event.jobId)].slice(0, 15)
         : state.recentJobs;
+      const nextJobStartedAtMs = { ...state.jobStartedAtMs };
+      if (isFinished) {
+        delete nextJobStartedAtMs[event.jobId];
+      } else if (nextJobStartedAtMs[event.jobId] === undefined) {
+        const baseJobId = event.jobId.endsWith('-sfx')
+          ? event.jobId.slice(0, -4)
+          : null;
+        const parentStart =
+          (baseJobId ? nextJobStartedAtMs[baseJobId] : undefined) ??
+          (event.jobType === 'pack' || event.jobType === 'sfx'
+            ? state.packSession?.inProgress
+              ? state.packSession.startedAtMs
+              : undefined
+            : event.jobType === 'restore' || event.jobType === 'cache_merge'
+              ? state.restoreSession?.inProgress
+                ? state.restoreSession.startedAtMs
+                : undefined
+              : undefined);
+        nextJobStartedAtMs[event.jobId] = parentStart ?? Date.now();
+      }
       return {
         activeJob: isFinished ? null : event,
         recentJobs: nextRecent,
+        jobStartedAtMs: nextJobStartedAtMs,
         cancellingJobId:
           isFinished && state.cancellingJobId === event.jobId ? null : state.cancellingJobId,
       };
@@ -131,9 +156,33 @@ export const useJobStore = create<JobState>((set) => ({
 
   setIsAdmin: (isAdmin) => set({ isAdmin }),
 
-  setPackSession: (packSession) => set({ packSession }),
+  setPackSession: (packSession) =>
+    set((state) => {
+      if (!packSession) return { packSession: null };
+      const startedAtMs = packSession.inProgress
+        ? packSession.startedAtMs ?? state.packSession?.startedAtMs ?? Date.now()
+        : packSession.startedAtMs ?? state.packSession?.startedAtMs;
+      return {
+        packSession: {
+          ...packSession,
+          ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+        },
+      };
+    }),
 
-  setRestoreSession: (restoreSession) => set({ restoreSession }),
+  setRestoreSession: (restoreSession) =>
+    set((state) => {
+      if (!restoreSession) return { restoreSession: null };
+      const startedAtMs = restoreSession.inProgress
+        ? restoreSession.startedAtMs ?? state.restoreSession?.startedAtMs ?? Date.now()
+        : restoreSession.startedAtMs ?? state.restoreSession?.startedAtMs;
+      return {
+        restoreSession: {
+          ...restoreSession,
+          ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+        },
+      };
+    }),
 
   setCancellingJobId: (cancellingJobId) => set({ cancellingJobId }),
 

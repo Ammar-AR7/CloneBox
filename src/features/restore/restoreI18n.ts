@@ -40,6 +40,32 @@ export function extractDriveLetter(path: string): string {
   return match ? `${match[1].toUpperCase()}\\` : '';
 }
 
+export function getTokenFriendlyBadges(
+  rawPath: string | undefined,
+  lang: SupportedLanguage
+): string[] {
+  if (!rawPath) return [];
+  const upper = rawPath.toUpperCase();
+  const isAr = lang === 'ar';
+  const labels: string[] = [];
+  if (upper.includes('{{SAVED_GAMES}}')) {
+    labels.push(isAr ? 'الألعاب المحفوظة (Saved Games)' : 'Saved Games');
+  }
+  if (upper.includes('{{DOCUMENTS}}')) {
+    labels.push(isAr ? 'المستندات (Documents)' : 'Documents');
+  }
+  if (upper.includes('{{PUBLIC_DOCUMENTS}}')) {
+    labels.push(isAr ? 'المستندات العامة (Public)' : 'Public Documents');
+  }
+  if (upper.includes('{{LOCALAPPDATA_LOW}}')) {
+    labels.push(isAr ? 'AppData LocalLow' : 'AppData LocalLow');
+  }
+  if (upper.includes('{{INSTALL_ROOT:')) {
+    labels.push(isAr ? 'داخل مجلد اللعبة/البرنامج' : 'In-Folder Save');
+  }
+  return labels;
+}
+
 function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -173,6 +199,11 @@ export const restoreTexts = {
       selectAll: 'تحديد الكل',
       deselectAll: 'إلغاء الكل',
       noAppsSelectedError: 'يجب اختيار برنامج واحد على الأقل للاستعادة.',
+      presetFull: 'كامل',
+      presetMemoryOnly: 'ذاكرة فقط',
+      presetRuntimeOnly: 'تشغيل فقط',
+      appRuntimeToggle: 'ملفات التشغيل',
+      appCacheToggle: 'الكاش',
     },
     step2: {
       title: 'توجيه المسارات الثقيلة وإعادة الربط التلقائي',
@@ -288,6 +319,7 @@ export const restoreTexts = {
       itemLabel: 'العنصر',
       speedLabel: 'السرعة',
       etaLabel: 'الوقت المتبقي',
+      elapsedLabel: 'المنقضي',
       completedSuccess: 'تمت الاستعادة بنجاح',
       completedFailed: 'تعذّر إكمال الاستعادة',
       rollbackTitle: 'تم تفعيل التراجع التلقائي (Rollback)',
@@ -386,6 +418,11 @@ export const restoreTexts = {
       selectAll: 'Select All',
       deselectAll: 'Clear All',
       noAppsSelectedError: 'Please select at least one app to continue.',
+      presetFull: 'Full',
+      presetMemoryOnly: 'Memory Only',
+      presetRuntimeOnly: 'Runtime Only',
+      appRuntimeToggle: 'Runtime',
+      appCacheToggle: 'Cache',
     },
     step2: {
       title: 'Heavy Directory & Path Relocation Wizard',
@@ -501,6 +538,7 @@ export const restoreTexts = {
       itemLabel: 'Item',
       speedLabel: 'Speed',
       etaLabel: 'ETA',
+      elapsedLabel: 'Elapsed',
       completedSuccess: 'Restore Completed Successfully',
       completedFailed: 'Restore Did Not Complete',
       rollbackTitle: 'Automatic Rollback Triggered',

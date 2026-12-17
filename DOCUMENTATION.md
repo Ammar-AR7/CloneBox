@@ -1,11 +1,11 @@
-# 📘 CloneBox v1.0.3 Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
+# 📘 CloneBox v1.0.4 Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
 
 <div align="center">
   <img src="docs/images/clonebox-hero-banner.jpg" alt="CloneBox Hero Banner" width="100%" />
 </div>
 
 > **توثيق مزدوج المستوى (Dual-Layer Documentation):**  
-> يشرح هذا الدليل **كل ميزة في CloneBox بلغة عربية/إنجليزية مبسطة** تناسب أي مستخدم، متبوعةً بـ **المواصفات التقنية الكاملة** (البنية المعمارية، أوامر IPC الـ 36، صيغة الملفات الثنائية `.clonebox`، ومقدّر الضغط المعايَر بالمعالج) للمبرمجين ووكلاء الذكاء الاصطناعي.
+> يشرح هذا الدليل **كل ميزة في CloneBox بلغة عربية/إنجليزية مبسطة** تناسب أي مستخدم، متبوعةً بـ **المواصفات التقنية الكاملة** (البنية المعمارية، أوامر IPC الـ 41، صيغة الملفات الثنائية `.clonebox`، ومقدّر الضغط المعايَر بالمعالج) للمبرمجين ووكلاء الذكاء الاصطناعي.
 
 - [🖼️ شعار النظام ومخطط المميزات (Features Showcase)](docs/images/clonebox-features-showcase.jpg)
 - [🖼️ الغلاف التعريفي (Hero Banner)](docs/images/clonebox-hero-banner.jpg)
@@ -21,7 +21,7 @@ e:\Projects\Desktop\CloneBox
 ├── src-tauri/                         # نواة Rust وخدمات Windows الأصلية
 │   ├── Cargo.toml                     # clonebox_lib + clonebox + clonebox-sfx-stub
 │   └── src/
-│       ├── main.rs                    # التهيئة، Single Instance (127.0.0.1:47839 + انتظار UAC Resume)، System Tray، 36 أمر IPC
+│       ├── main.rs                    # التهيئة، Single Instance (127.0.0.1:47839 + انتظار UAC Resume)، System Tray، 41 أمر IPC
 │       ├── models.rs                  # النماذج المشتركة (InstalledApp, DevStack, CustomDevStack, PackConfig...)
 │       ├── desktop.rs                 # Win32: ITaskbarList3, UAC, File Association, WinRT Toast, Single-Instance
 │       ├── process_guard.rs           # Toolhelp32 + Windows Restart Manager + إغلاق العمليات المقفولة
@@ -88,7 +88,10 @@ e:\Projects\Desktop\CloneBox
 1. **ملفات التشغيل (Runtime):** ملفات البرنامج الرئيسية ليشتغل.
 2. **ذاكرة البرنامج وإعداداته (Memory):** حساباتك، إضافاتك، إعدادات `AppData` ومفاتيح الريجستري، مع إمكانية اختيار العناصر الفرعية بالاسم.
 3. **الملفات الثقيلة المؤقتة (Cache):** مثل كاش Pub وGradle وnpm لتوفير ساعات من إعادة التحميل.
-- **الالتقاط الكامل لذاكرة البرامج بدون إسقاط (`v1.0.2`):** تعزل دالة `scan_appdata_layers_in_roots` مجلدات الكاش والسجلات الفرعية (`cache/`، `logs/`) في طبقة `Cache` وتُبقي في طبقة `Memory` (`Data_<Root>`) جميع ملفات الإعدادات وقواعد البيانات الجذرية (`settings.ini`, `db.sqlite`, `.json`) والمجلدات المخصصة (`backup/`, `Mozilla/`)، مع استثنائها تلقائياً في `packer.rs` عبر `excluded_subpaths` لمنع التكرار وضمان الحفاظ الكامل على ذاكرة البرنامج بعد الحذف والاستعادة.
+- **الالتقاط الكامل لذاكرة البرامج، دعم الألعاب المحمولة، التخصيص لكل برنامج، والبث المباشر منخفض الرام (`v1.0.2–v1.0.4`):**
+  - إضافة أي لعبة منقولة أو برنامج محمول عبر **الاختيار المزدوج (`EXE` أو `مجلد`)** مع استخراج Win32 `VersionInfo` و`Steam AppID` وبصمات الألعاب (`Unreal`, `Unity`, `Goldberg`, `CODEX/RUNE`, `EMPRESS`, `TENOKE`, `FLT`, `OnlineFix`) والبحث في **`Saved Games` و`Documents`/`My Games` و`OneDrive` و`LocalLow` و`Public\Documents` ومجلدات الحفظ المحلية داخل اللعبة** ومفاتيح الريجستري في `HKCU\Software` و`HKLM\Software`.
+  - محرر مسارات تفاعلي في الخطوة 2 لتعديل مسارات الذاكرة/الكاش أو استبعادها أو إضافة مسارات متعددة (`save_app_path_override`)، مع تخصيص مستقل **لكل برنامج (`AppLayerSelection`)** أثناء التغليف والاستعادة (كامل | ذاكرة فقط | تشغيل فقط).
+  - **التغليف المتدفق منخفض الرام (`Streaming Bounded-RAM`) وفحص القرص الهدف:** يقسم `stream_roots_into_parts` الكتل الكبيرة تلقائياً إلى أجزاء (`<= 192 MiB`) يكتبها `StreamingArchiveWriter` مباشرةً إلى القرص المختار دون `C:\Temp`، مع فحص مسبق للمساحة الحرة (`[INSUFFICIENT_DISK_SPACE]`) ومؤقت رقمي ثابت (`MM:SS` / `HH:MM:SS`) محفوظ في الجلسة.
 - **التغليف للقراءة فقط بدون فقدان جودة وتوفير المساحة بوضع `EXE فقط` (`v1.0.1–v1.0.2`):** يستخدم CloneBox ضغطاً غير فاقد (`Lossless`: `flate2` / `brotli`) ويقرأ ملفات البرامج المفتوحة بصيغة مشاركة آمنة (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) مع تسجيل أي ملفات مقفولة في `skippedLockedFiles`. يدعم المعالج **3 أوضاع إخراج**: **`.clonebox` فقط**، أو **`.exe` فقط** (يكتب المشغّل والبيانات بتمريرة واحدة مباشرة عبر `write_archive` إلى ملف `.exe` دون ملف `.clonebox` وسيط لتوفير **50% من المساحة**)، أو **كلاهما**.
 - **مقدّر الضغط المعايَر بالمعالج، وضوح الحجم الناتج، وبث التقدم الحي:** يقيس `estimate_compression_profile` سرعة معالجك ونوى CPU لتقدير **الحجم المضغوط المتوقع ونسبة التوفير والزمن التقريبي** قبل البدء. كما تقسّم دالة `compress_payload_with_progress` ضغط الكتل الكبيرة على دفعات (`~512 KB`) ليتحرك العداد فوق `25%` لحظياً مع إظهار **الحجم المضغوط الناتج** وعزل كل جزء رقمي ووحدة زمنية (`<BidiBytes>` / `<BidiDuration>` / `<BidiRatio>` / `<BidiSpeed>`) بدقة تامة في العربية (`RTL`) والإنجليزية (`LTR`).
 - **نافذة المثبّت المستقل، الأيقونة التلقائية، وتقليص الحجم (`v1.0.2–v1.0.3`):** تعتمد نافذة `CloneBox Setup` شعار المشروع الرسمي `/logo.png` ومنطقة تمرير مستقلة `#clonebox-sfx-scroll` مع أزرار تنقل مثبتة في الأسفل، مع تفعيل `[profile.release]` (`opt-level = "s"`, `lto = "thin"`, `strip = true`, `panic = "abort"`) لتقليص الحجم. كما يحدد `packer.rs` و`sfx.rs` تلقائياً **أيقونة البرنامج المغلّف** (أو **أكبر برنامج من حيث الحجم** عند تغليف عدة برامج) ويحقنها في موارد `RT_GROUP_ICON #32512` و`RT_ICON` الخاصة بـ `clonebox-sfx-stub` قبل ذيل `CBXSFX01` مع إخطار `Windows Explorer` وتفادي سباق أصول `tauri-codegen` عبر `build.rs`.
@@ -160,11 +163,11 @@ e:\Projects\Desktop\CloneBox
 - **الفهرس العشوائي (`index.json`):** يحفظ إزاحة البايت (`offset`) والطول المضغوط والأصلي والـ `SHA-256` لكل طبقة (`runtime`, `memory.<subkey>`, `cache`, `registry`, `env`, `shortcuts`, `icon`, `manifest.json`)، مما يتيح فك طبقة الكاش أو الذاكرة فقط دون قراءة كامل الأرشيف.
 - **المثبّت الذاتي المرئي الموحّد (`Self-Extracting .exe` — `CBXSFX01`):** يجمع بين `clonebox-sfx-stub.exe` (بوضع GUI دون نافذة كونسول سوداء مع تمرير `--target`/`--verify-only` للسطر البرمجي) وبيانات `CLONEBX1` عبر `open_package_reader` و`PayloadSliceReader`؛ يطلق عند النقر المزدوج نافذة **`CloneBox Setup`** المستقلة (`WebView2` + `get_sfx_bootstrap_info` لعرض معالج الاستعادة الكامل بتخصيص الطبقات وإعادة توجيه التثبيت والذاكرة والكاش والربط التلقائي دون فتح تطبيق CloneBox الرئيسي، أو معالج Win32 احتياطي عند غياب WebView2)، كما تتعرف عليه `vault.rs` (`is_standalone_sfx: true`) حتى دون وجود `.clonebox` مرافق.
 
-### د. مرجع أوامر Tauri IPC والأحداث (36 Command + 3 Events)
+### د. مرجع أوامر Tauri IPC والأحداث (41 Command + 3 Events)
 
 المسجّلة في `src-tauri/src/main.rs` والمغلّفة في `src/core/ipc/cloneboxApi.ts`:
 
-- **الاكتشاف والبيئات المخصصة (5):** `scan_installed_apps`, `scan_dev_stacks`, `inspect_app_footprint`, `add_custom_dev_stack`, `remove_custom_dev_stack`.
+- **الاكتشاف والبيئات والألعاب المخصصة (10):** `scan_installed_apps`, `scan_dev_stacks`, `inspect_app_footprint`, `add_custom_dev_stack`, `remove_custom_dev_stack`, `probe_custom_app_source`, `add_custom_app`, `remove_custom_app`, `save_app_path_override`, `measure_path_size`.
 - **الأرشفة والاستعادة والتحقق ومقدّر الضغط (9):** `pack_bundle`, `estimate_compression_profile` (يحسب `CompressionEstimateReport` و`CompressionTierEstimate` عبر اختبار معالج محلي مخزّن مؤقتاً بـ `OnceLock`), `inspect_package`, `verify_package_integrity`, `export_sfx_exe`, `preflight_restore`, `restore_bundle`, `health_check_stack`, `cancel_job`.
 - **النقل والحذف وحارس العمليات (4):** `move_local_app`, `purge_app`, `check_locking_processes`, `terminate_processes`.
 - **الخزنة والسجلات والإعدادات (6):** `list_vault_packages`, `delete_vault_package`, `get_activity_logs`, `export_activity_logs`, `get_app_settings`, `save_app_settings`.
@@ -189,7 +192,7 @@ npm run test
 # 3. بناء الواجهة (Vite)
 npm run build
 
-# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (55 unit + 7 E2E = 62)
+# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (67 unit + 7 E2E = 74)
 cd src-tauri
 cargo test --offline
 

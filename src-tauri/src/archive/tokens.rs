@@ -10,12 +10,221 @@ pub struct TokenContext {
     pub pairs: Vec<(String, String)>,
 }
 
+fn expand_env_vars(raw: &str, env_map: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Some(val) = env_map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(var_name))
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| std::env::var(var_name).ok())
+                {
+                    out.push_str(&val);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            out.push_str(after);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn read_shell_folder_path(
+    hkcu_or_hklm: winreg::HKEY,
+    val_name: &str,
+    env_map: &HashMap<String, String>,
+) -> Option<String> {
+    use winreg::enums::KEY_READ;
+    use winreg::RegKey;
+
+    let root = RegKey::predef(hkcu_or_hklm);
+    for sub in [
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+    ] {
+        if let Ok(key) = root.open_subkey_with_flags(sub, KEY_READ) {
+            if let Ok(raw) = key.get_value::<String, _>(val_name) {
+                let expanded = expand_env_vars(raw.trim(), env_map);
+                let clean = normalize_dir_str(&expanded);
+                if !clean.is_empty() && !clean.contains('%') {
+                    return Some(clean);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Collects standard Windows environment + Known Folder paths for tokenization & restoration.
+pub fn collect_current_standard_env() -> HashMap<String, String> {
+    let mut standard_env = HashMap::new();
+    for key in [
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "PUBLIC",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            standard_env.insert(key.to_string(), val);
+        }
+    }
+
+    // Fallbacks when running in minimal environments
+    if !standard_env.contains_key("USERPROFILE") {
+        if let Ok(home) = std::env::var("HOME") {
+            standard_env.insert("USERPROFILE".to_string(), home);
+        }
+    }
+    if let Some(user_profile) = standard_env.get("USERPROFILE").cloned() {
+        standard_env
+            .entry("APPDATA".to_string())
+            .or_insert_with(|| format!("{}\\AppData\\Roaming", user_profile));
+        standard_env
+            .entry("LOCALAPPDATA".to_string())
+            .or_insert_with(|| format!("{}\\AppData\\Local", user_profile));
+    }
+    standard_env
+        .entry("PROGRAMDATA".to_string())
+        .or_insert_with(|| "C:\\ProgramData".to_string());
+    standard_env
+        .entry("ProgramFiles".to_string())
+        .or_insert_with(|| "C:\\Program Files".to_string());
+    standard_env
+        .entry("ProgramFiles(x86)".to_string())
+        .or_insert_with(|| "C:\\Program Files (x86)".to_string());
+
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        if let Some(saved_games) = read_shell_folder_path(
+            HKEY_CURRENT_USER,
+            "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}",
+            &standard_env,
+        ) {
+            standard_env.insert("SAVED_GAMES".to_string(), saved_games);
+        }
+        if let Some(docs) =
+            read_shell_folder_path(HKEY_CURRENT_USER, "Personal", &standard_env)
+        {
+            standard_env.insert("DOCUMENTS".to_string(), docs);
+        }
+        if let Some(pub_docs) =
+            read_shell_folder_path(HKEY_LOCAL_MACHINE, "Common Documents", &standard_env)
+        {
+            standard_env.insert("PUBLIC_DOCUMENTS".to_string(), pub_docs);
+        }
+        if let Some(local_low) = read_shell_folder_path(
+            HKEY_CURRENT_USER,
+            "{A520A1A4-1780-4FF6-BD18-167343C5AF16}",
+            &standard_env,
+        ) {
+            standard_env.insert("LOCALAPPDATA_LOW".to_string(), local_low);
+        }
+    }
+
+    ensure_derived_standard_env(&mut standard_env);
+    standard_env
+}
+
+fn find_env_ci(env: &HashMap<String, String>, key: &str) -> Option<String> {
+    env.get(key).cloned().or_else(|| {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+    })
+}
+
+fn ensure_derived_standard_env(standard_env: &mut HashMap<String, String>) {
+    let user_profile = find_env_ci(standard_env, "USERPROFILE");
+    let local_appdata = find_env_ci(standard_env, "LOCALAPPDATA");
+    let public_dir = find_env_ci(standard_env, "PUBLIC");
+
+    if find_env_ci(standard_env, "LOCALAPPDATA_LOW").is_none() {
+        if let Some(ref up) = user_profile {
+            let clean = normalize_dir_str(up);
+            if !clean.is_empty() {
+                standard_env.insert(
+                    "LOCALAPPDATA_LOW".to_string(),
+                    format!("{}\\AppData\\LocalLow", clean),
+                );
+            }
+        } else if let Some(ref la) = local_appdata {
+            if let Some(parent) = Path::new(la).parent() {
+                standard_env.insert(
+                    "LOCALAPPDATA_LOW".to_string(),
+                    parent.join("LocalLow").to_string_lossy().to_string(),
+                );
+            }
+        }
+    }
+
+    if find_env_ci(standard_env, "SAVED_GAMES").is_none() {
+        if let Some(ref up) = user_profile {
+            let clean = normalize_dir_str(up);
+            if !clean.is_empty() {
+                standard_env.insert(
+                    "SAVED_GAMES".to_string(),
+                    format!("{}\\Saved Games", clean),
+                );
+            }
+        }
+    }
+
+    if find_env_ci(standard_env, "DOCUMENTS").is_none() {
+        if let Some(ref up) = user_profile {
+            let clean = normalize_dir_str(up);
+            if !clean.is_empty() {
+                standard_env.insert("DOCUMENTS".to_string(), format!("{}\\Documents", clean));
+            }
+        }
+    }
+
+    if find_env_ci(standard_env, "PUBLIC_DOCUMENTS").is_none() {
+        if let Some(ref pub_root) = public_dir {
+            let clean = normalize_dir_str(pub_root);
+            if !clean.is_empty() {
+                standard_env.insert(
+                    "PUBLIC_DOCUMENTS".to_string(),
+                    format!("{}\\Documents", clean),
+                );
+            }
+        } else {
+            standard_env.insert(
+                "PUBLIC_DOCUMENTS".to_string(),
+                "C:\\Users\\Public\\Documents".to_string(),
+            );
+        }
+    }
+}
+
 impl TokenContext {
     pub fn with_roots(
         standard_env: &HashMap<String, String>,
         install_roots: &HashMap<String, String>,
         heavy_dirs: &HashMap<String, String>,
     ) -> Self {
+        let mut effective_env = standard_env.clone();
+        ensure_derived_standard_env(&mut effective_env);
+
         let mut pairs: Vec<(String, String)> = Vec::new();
 
         for (dir_id, path) in heavy_dirs {
@@ -32,6 +241,10 @@ impl TokenContext {
         }
 
         let standard_keys = [
+            ("{{LOCALAPPDATA_LOW}}", "LOCALAPPDATA_LOW"),
+            ("{{SAVED_GAMES}}", "SAVED_GAMES"),
+            ("{{DOCUMENTS}}", "DOCUMENTS"),
+            ("{{PUBLIC_DOCUMENTS}}", "PUBLIC_DOCUMENTS"),
             ("{{APPDATA}}", "APPDATA"),
             ("{{LOCALAPPDATA}}", "LOCALAPPDATA"),
             ("{{PROGRAMDATA}}", "PROGRAMDATA"),
@@ -40,20 +253,15 @@ impl TokenContext {
             ("{{USER_PROFILE}}", "USERPROFILE"),
         ];
         for (token, env_key) in standard_keys {
-            if let Some(val) = standard_env.get(env_key).or_else(|| {
-                standard_env
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(env_key))
-                    .map(|(_, v)| v)
-            }) {
-                let clean = normalize_dir_str(val);
+            if let Some(val) = find_env_ci(&effective_env, env_key) {
+                let clean = normalize_dir_str(&val);
                 if !clean.is_empty() {
                     pairs.push((token.to_string(), clean));
                 }
             }
         }
 
-        // Longest concrete paths first so nested paths like APPDATA win over USERPROFILE
+        // Longest concrete paths first so nested paths like APPDATA / LOCALAPPDATA_LOW / SAVED_GAMES / DOCUMENTS win over USERPROFILE
         pairs.sort_by(|a, b| {
             b.1.len()
                 .cmp(&a.1.len())
@@ -69,43 +277,7 @@ impl TokenContext {
         install_root_overrides: &HashMap<String, String>,
         heavy_dir_overrides: &HashMap<String, String>,
     ) -> Self {
-        let mut standard_env = HashMap::new();
-        for key in [
-            "USERPROFILE",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "PROGRAMDATA",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-        ] {
-            if let Ok(val) = std::env::var(key) {
-                standard_env.insert(key.to_string(), val);
-            }
-        }
-
-        // Fallbacks when running in minimal environments
-        if !standard_env.contains_key("USERPROFILE") {
-            if let Ok(home) = std::env::var("HOME") {
-                standard_env.insert("USERPROFILE".to_string(), home);
-            }
-        }
-        if let Some(user_profile) = standard_env.get("USERPROFILE").cloned() {
-            standard_env
-                .entry("APPDATA".to_string())
-                .or_insert_with(|| format!("{}\\AppData\\Roaming", user_profile));
-            standard_env
-                .entry("LOCALAPPDATA".to_string())
-                .or_insert_with(|| format!("{}\\AppData\\Local", user_profile));
-        }
-        standard_env
-            .entry("PROGRAMDATA".to_string())
-            .or_insert_with(|| "C:\\ProgramData".to_string());
-        standard_env
-            .entry("ProgramFiles".to_string())
-            .or_insert_with(|| "C:\\Program Files".to_string());
-        standard_env
-            .entry("ProgramFiles(x86)".to_string())
-            .or_insert_with(|| "C:\\Program Files (x86)".to_string());
+        let standard_env = collect_current_standard_env();
 
         let mut install_roots = HashMap::new();
         let mut heavy_dirs = HashMap::new();
@@ -162,6 +334,16 @@ fn normalize_dir_str(raw: &str) -> String {
         s.pop();
     }
     s
+}
+
+/// Normalizes path separators (`/` -> `\`) before tokenizing a filesystem path
+/// so mixed-slash Windows paths still match longest-first tokens like `{{INSTALL_ROOT:...}}`.
+pub fn tokenize_path(input: &str, ctx: &TokenContext) -> String {
+    let clean = normalize_dir_str(input);
+    if clean.is_empty() {
+        return String::new();
+    }
+    tokenize_string(&clean, ctx)
 }
 
 /// Tokenizes concrete paths inside arbitrary text (plain paths, JSON-escaped `\\`, and `/`).
@@ -498,5 +680,91 @@ mod tests {
         let input = "C:\\Users\\Alice\\file.txt;C:\\Apple\\bin";
         let tok = tokenize_string(input, &ctx);
         assert_eq!(tok, input);
+    }
+
+    #[test]
+    fn game_and_documents_tokens_win_over_user_profile_and_roundtrip() {
+        let mut src_env = HashMap::new();
+        src_env.insert("USERPROFILE".to_string(), "C:\\Users\\PlayerOne".to_string());
+        src_env.insert("SAVED_GAMES".to_string(), "C:\\Users\\PlayerOne\\Saved Games".to_string());
+        src_env.insert("DOCUMENTS".to_string(), "D:\\OneDrive\\Documents".to_string());
+        src_env.insert("PUBLIC_DOCUMENTS".to_string(), "C:\\Users\\Public\\Documents".to_string());
+        src_env.insert(
+            "LOCALAPPDATA_LOW".to_string(),
+            "C:\\Users\\PlayerOne\\AppData\\LocalLow".to_string(),
+        );
+        let src_ctx = TokenContext::with_roots(&src_env, &HashMap::new(), &HashMap::new());
+
+        let mut dst_env = HashMap::new();
+        dst_env.insert("USERPROFILE".to_string(), "C:\\Users\\PlayerTwo".to_string());
+        dst_env.insert("SAVED_GAMES".to_string(), "E:\\Games\\Saved Games".to_string());
+        dst_env.insert("DOCUMENTS".to_string(), "E:\\Users\\PlayerTwo\\Documents".to_string());
+        dst_env.insert("PUBLIC_DOCUMENTS".to_string(), "D:\\Public\\Documents".to_string());
+        dst_env.insert(
+            "LOCALAPPDATA_LOW".to_string(),
+            "C:\\Users\\PlayerTwo\\AppData\\LocalLow".to_string(),
+        );
+        let dst_ctx = TokenContext::with_roots(&dst_env, &HashMap::new(), &HashMap::new());
+
+        assert_eq!(
+            tokenize_string("C:\\Users\\PlayerOne\\Saved Games\\Respawn\\Apex", &src_ctx),
+            "{{SAVED_GAMES}}\\Respawn\\Apex"
+        );
+        assert_eq!(
+            tokenize_string("D:\\OneDrive\\Documents\\My Games\\Skyrim", &src_ctx),
+            "{{DOCUMENTS}}\\My Games\\Skyrim"
+        );
+        assert_eq!(
+            tokenize_string("C:\\Users\\Public\\Documents\\Steam\\CODEX\\12345", &src_ctx),
+            "{{PUBLIC_DOCUMENTS}}\\Steam\\CODEX\\12345"
+        );
+        assert_eq!(
+            tokenize_string("C:\\Users\\PlayerOne\\AppData\\LocalLow\\Studio\\Game", &src_ctx),
+            "{{LOCALAPPDATA_LOW}}\\Studio\\Game"
+        );
+
+        let tok_cfg = tokenize_string(
+            "sg=C:\\Users\\PlayerOne\\Saved Games\\Game\ndoc=D:\\OneDrive\\Documents\\Save\npub=C:\\Users\\Public\\Documents\\CODEX\nll=C:\\Users\\PlayerOne\\AppData\\LocalLow\\UnityGame",
+            &src_ctx,
+        );
+        assert_eq!(
+            detokenize_string(&tok_cfg, &dst_ctx, false),
+            "sg=E:\\Games\\Saved Games\\Game\ndoc=E:\\Users\\PlayerTwo\\Documents\\Save\npub=D:\\Public\\Documents\\CODEX\nll=C:\\Users\\PlayerTwo\\AppData\\LocalLow\\UnityGame"
+        );
+    }
+
+    #[test]
+    fn current_env_context_orders_game_docs_tokens_before_user_profile_and_normalizes_mixed_slashes() {
+        let std_env = collect_current_standard_env();
+        for key in ["SAVED_GAMES", "DOCUMENTS", "PUBLIC_DOCUMENTS", "LOCALAPPDATA_LOW"] {
+            assert!(
+                std_env.get(key).is_some_and(|v| !v.trim().is_empty()),
+                "expected {} in collect_current_standard_env",
+                key
+            );
+        }
+
+        let ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
+        let sg = std_env.get("SAVED_GAMES").unwrap();
+        let docs = std_env.get("DOCUMENTS").unwrap();
+        let pub_docs = std_env.get("PUBLIC_DOCUMENTS").unwrap();
+        let local_low = std_env.get("LOCALAPPDATA_LOW").unwrap();
+
+        assert_eq!(
+            tokenize_path(&format!("{}/Respawn/Titanfall2", sg), &ctx),
+            "{{SAVED_GAMES}}\\Respawn\\Titanfall2"
+        );
+        assert_eq!(
+            tokenize_path(&format!("{}/My Games/Hades", docs), &ctx),
+            "{{DOCUMENTS}}\\My Games\\Hades"
+        );
+        assert_eq!(
+            tokenize_path(&format!("{}/Steam/RUNE/123", pub_docs), &ctx),
+            "{{PUBLIC_DOCUMENTS}}\\Steam\\RUNE\\123"
+        );
+        assert_eq!(
+            tokenize_path(&format!("{}/TeamCherry/Hollow Knight", local_low), &ctx),
+            "{{LOCALAPPDATA_LOW}}\\TeamCherry\\Hollow Knight"
+        );
     }
 }

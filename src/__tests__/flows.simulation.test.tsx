@@ -7,6 +7,8 @@ import type {
   AppFootprint,
   AppSettings,
   CompressionEstimateReport,
+  CustomAppEntry,
+  CustomAppProbeResult,
   DevStack,
   DriveInfo,
   FileAssociationStatus,
@@ -55,6 +57,11 @@ vi.mock('@/core/ipc/cloneboxApi', () => ({
     inspectAppFootprint: vi.fn(),
     addCustomDevStack: vi.fn(),
     removeCustomDevStack: vi.fn(),
+    probeCustomAppSource: vi.fn(),
+    addCustomApp: vi.fn(),
+    removeCustomApp: vi.fn(),
+    saveAppPathOverride: vi.fn(),
+    measurePathSize: vi.fn(),
     packBundle: vi.fn(),
     estimateCompressionProfile: vi.fn(),
     inspectPackage: vi.fn(),
@@ -1545,4 +1552,273 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     });
     expect(api.preflightRestore.mock.calls[1][0].config.selectedAppIds).toEqual(['flutter-app']);
   });
+
+  it('supports Dual EXE/Folder Custom App/Game probing in Explorer & Pack Step 2 interactive Memory/Cache Path Editor', async () => {
+    const api = vi.mocked(cloneboxApi);
+    const customGameId = 'custom-elden-ring';
+    const suggestedGame: CustomAppEntry = {
+      id: customGameId,
+      name: 'Elden Ring',
+      executablePath: 'D:\\Games\\EldenRing\\Game\\eldenring.exe',
+      installLocation: 'D:\\Games\\EldenRing',
+      publisher: 'FromSoftware',
+      version: '1.12',
+      appGroup: 'games',
+      steamAppId: '1245620',
+      engineHint: 'goldberg',
+      customMemoryPaths: [],
+      excludedAutoPaths: [],
+      extraRegistryKeys: [],
+      extraEnvVars: [],
+    };
+    const gameFootprint: AppFootprint = {
+      appId: customGameId,
+      appName: 'Elden Ring',
+      version: '1.12',
+      installLocation: 'D:\\Games\\EldenRing',
+      runtimeSizeBytes: 50_000_000_000,
+      memoryItems: [
+        {
+          subkey: 'AppData_EldenRing',
+          label: 'Roaming Saves',
+          path: 'C:\\Users\\Dev\\AppData\\Roaming\\EldenRing\\76561198000000000',
+          sizeBytes: 12_000_000,
+          selectedByDefault: true,
+        },
+        {
+          subkey: 'WrongGuess',
+          label: 'Wrong Temp Config',
+          path: 'C:\\Users\\Dev\\AppData\\Local\\WrongGuess',
+          sizeBytes: 500_000,
+          selectedByDefault: true,
+        },
+      ],
+      cachePaths: [
+        {
+          id: 'shader-cache',
+          label: 'Shader Cache',
+          path: 'C:\\Users\\Dev\\AppData\\Local\\D3DSCache',
+          sizeBytes: 40_000_000,
+          safety: 'relocatable',
+        },
+      ],
+      registryKeys: [{ hive: 'HKCU', keyPath: 'Software\\FromSoftware\\EldenRing', valueCount: 2 }],
+      shortcuts: [],
+      envVars: [],
+      linkedAppIds: [],
+      totalSizeBytes: 50_052_500_000,
+      relocationItems: [],
+    };
+    const probeRes: CustomAppProbeResult = {
+      suggestedApp: suggestedGame,
+      detectedExes: ['D:\\Games\\EldenRing\\Game\\eldenring.exe'],
+      previewFootprint: gameFootprint,
+    };
+    const customInstalledGame: InstalledApp = {
+      id: customGameId,
+      name: 'Elden Ring',
+      version: '1.12',
+      publisher: 'FromSoftware',
+      installLocation: 'D:\\Games\\EldenRing',
+      displayIcon: '',
+      estimatedSizeBytes: 50_000_000_000,
+      category: 'portable',
+      linkedAppIds: [],
+      appGroup: 'games',
+      isCustom: true,
+      executablePath: 'D:\\Games\\EldenRing\\Game\\eldenring.exe',
+    };
+
+    vi.mocked(openDialog).mockResolvedValueOnce('D:\\Games\\EldenRing\\Game\\eldenring.exe');
+    api.probeCustomAppSource.mockResolvedValue(probeRes);
+    api.addCustomApp.mockResolvedValue([...MOCK_APPS, customInstalledGame]);
+    api.removeCustomApp.mockResolvedValue(MOCK_APPS);
+    api.measurePathSize.mockResolvedValue(25_000_000);
+    api.saveAppPathOverride.mockImplementation(async ({ overrideConfig }) => ({
+      ...gameFootprint,
+      memoryItems: [
+        {
+          subkey: 'AppData_EldenRing',
+          label: 'Roaming Saves',
+          path:
+            overrideConfig.memoryPathEdits?.AppData_EldenRing ??
+            'C:\\Users\\Dev\\AppData\\Roaming\\EldenRing\\76561198000000000',
+          sizeBytes: 25_000_000,
+          selectedByDefault: true,
+        },
+        ...(overrideConfig.customPaths ?? [])
+          .filter((cp) => cp.kind === 'memory')
+          .map((cp, idx) => ({
+            subkey: cp.subkey || `custom_mem_${idx}`,
+            label: cp.label,
+            path: cp.path,
+            sizeBytes: 25_000_000,
+            selectedByDefault: true,
+          })),
+      ],
+    }));
+    api.inspectAppFootprint.mockImplementation(async ({ appIds }) => {
+      if (appIds.includes(customGameId)) return [gameFootprint];
+      return appIds.map((id) => MOCK_FOOTPRINTS[id]).filter(Boolean);
+    });
+    api.packBundle.mockResolvedValue({
+      packagePath: 'D:\\CloneBoxVault\\Elden-Ring.clonebox',
+      totalUncompressedBytes: 50_037_000_000,
+      totalCompressedBytes: 24_000_000_000,
+      compressionRatio: 0.52,
+      blockCount: 4,
+      durationMs: 2500,
+      encrypted: false,
+    });
+
+    // 1. ExplorerPage: Add Custom App via .exe selection -> appears with Custom badge -> remove
+    const explorer = renderWithQuery(<ExplorerPage />);
+    await waitForCondition(() => {
+      expect(explorer.container.textContent).toContain('+ Add App or Game');
+    });
+    clickEl(findButtonByText(explorer.container, '+ Add App or Game'));
+    await waitForCondition(() => {
+      expect(explorer.container.querySelector('[role="dialog"]')?.textContent).toContain(
+        'Select Executable (.exe)'
+      );
+    });
+
+    const dialog = explorer.container.querySelector('[role="dialog"]')!;
+    clickEl(findButtonByText(dialog, 'Select Executable (.exe)'));
+    await waitForCondition(() => {
+      expect(api.probeCustomAppSource).toHaveBeenCalledWith({
+        path: 'D:\\Games\\EldenRing\\Game\\eldenring.exe',
+      });
+      expect(dialog.textContent).toContain('Goldberg Emu');
+      expect(dialog.textContent).toContain('Steam AppID: 1245620');
+      expect(dialog.textContent).toContain('Roaming Saves');
+    });
+
+    clickEl(findButtonByText(dialog, 'Save & Add to Catalog'));
+    await waitForCondition(() => {
+      expect(api.addCustomApp).toHaveBeenCalledTimes(1);
+      expect(explorer.container.textContent).toContain('Elden Ring');
+      expect(explorer.container.textContent).toContain('Custom');
+    });
+
+    const removeBtn = explorer.container.querySelector(
+      'button[title="Remove custom app"]'
+    ) as HTMLButtonElement;
+    expect(removeBtn).not.toBeNull();
+    clickEl(removeBtn);
+    await waitForCondition(() => {
+      expect(api.removeCustomApp).toHaveBeenCalledWith({ id: customGameId });
+    });
+    explorer.unmount();
+
+    // 2. PackPage: Add custom game in Step 1 -> Step 2 Edit/Exclude/Add Memory & Cache paths -> Pack
+    vi.mocked(openDialog).mockResolvedValueOnce('D:\\Games\\EldenRing\\Game\\eldenring.exe');
+    const pack = renderWithQuery(<PackPage />);
+    await waitForCondition(() => {
+      expect(pack.container.textContent).toContain('+ Add App or Game');
+    });
+
+    clickEl(findButtonByText(pack.container, '+ Add App or Game'));
+    await waitForCondition(() => {
+      expect(pack.container.querySelector('[role="dialog"]')).not.toBeNull();
+    });
+    const packDialog = pack.container.querySelector('[role="dialog"]')!;
+    clickEl(findButtonByText(packDialog, 'Select Executable (.exe)'));
+    await waitForCondition(() => {
+      expect(packDialog.textContent).toContain('Elden Ring');
+    });
+    clickEl(findButtonByText(packDialog, 'Save & Add to Catalog'));
+    await waitForCondition(() => {
+      expect(pack.container.textContent).toContain('Selected Apps & Dev Stacks (1)');
+      expect(pack.container.textContent).toContain('Elden Ring');
+    });
+
+    // Step 1 -> Step 2
+    clickEl(findButtonByText(pack.container, 'Next'));
+    await waitForCondition(() => {
+      expect(pack.container.textContent).toContain('Roaming Saves');
+      expect(pack.container.textContent).toContain('Wrong Temp Config');
+    });
+
+    // Edit memory path for Roaming Saves
+    const editBtn = pack.container.querySelector(
+      'button[aria-label="Edit Path Roaming Saves"]'
+    ) as HTMLButtonElement;
+    clickEl(editBtn);
+    const editInput = findInputByPlaceholder(pack.container, 'Enter path or browse folder...');
+    setInputValue(editInput, 'D:\\Games\\EldenRing\\SavesOverride');
+    // Click check button inside the inline edit container
+    const editCheckBtn = editInput.parentElement?.parentElement?.querySelectorAll('button')[1];
+    expect(editCheckBtn).toBeTruthy();
+    clickEl(editCheckBtn!);
+    await waitForCondition(() => {
+      expect(pack.container.textContent).toContain('D:\\Games\\EldenRing\\SavesOverride');
+      expect(api.measurePathSize).toHaveBeenCalledWith({
+        path: 'D:\\Games\\EldenRing\\SavesOverride',
+      });
+    });
+
+    // Exclude Wrong Temp Config
+    const excludeBtn = pack.container.querySelector(
+      'button[aria-label="Exclude Wrong Temp Config"]'
+    ) as HTMLButtonElement;
+    clickEl(excludeBtn);
+    await waitForCondition(() => {
+      expect(pack.container.textContent).not.toContain('Wrong Temp Config');
+      expect(pack.container.textContent).toContain('Restore Excluded Paths (1)');
+    });
+
+    // Add Custom Memory Path
+    clickEl(findButtonByText(pack.container, '+ Add Memory / Save Path'));
+    await waitForCondition(() => {
+      expect(pack.container.querySelector('input[placeholder*="SaveGames"]')).not.toBeNull();
+    });
+    const lblInput = findInputByPlaceholder(pack.container, 'SaveGames');
+    const pathValInput = findInputByPlaceholder(pack.container, 'Enter path or browse folder...');
+    setInputValue(lblInput, 'Goldberg Saves');
+    setInputValue(pathValInput, 'C:\\Users\\Dev\\AppData\\Roaming\\GSE Saves\\1245620');
+    const exactAddBtn = Array.from(pack.container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Add'
+    );
+    expect(exactAddBtn).toBeTruthy();
+    clickEl(exactAddBtn!);
+    await waitForCondition(() => {
+      expect(pack.container.textContent).toContain('Goldberg Saves');
+      expect(pack.container.textContent).toContain('GSE Saves\\1245620');
+    });
+
+    // Save Path Edits to settings (returns footprint already containing custom paths -> must NOT duplicate)
+    clickEl(findButtonByText(pack.container, 'Save Path Edits'));
+    await waitForCondition(() => {
+      expect(api.saveAppPathOverride).toHaveBeenCalledTimes(1);
+    });
+    const goldbergMatches = pack.container.textContent?.match(/Goldberg Saves/g) ?? [];
+    expect(goldbergMatches.length).toBe(1);
+
+    // Step 2 -> Step 3 -> Step 4
+    clickEl(findButtonByText(pack.container, 'Next'));
+    await waitForCondition(() => {
+      expect(pack.container.textContent).toContain('Start Packing Now');
+    });
+    clickEl(findButtonByText(pack.container, 'Start Packing Now'));
+    await waitForCondition(() => {
+      expect(api.packBundle).toHaveBeenCalledTimes(1);
+      expect(pack.container.textContent).toContain('Package Created Successfully!');
+    });
+
+    const submittedConfig = api.packBundle.mock.calls[0][0].config;
+    expect(submittedConfig.footprintOverrides?.[customGameId]).toEqual({
+      memoryPathEdits: {
+        AppData_EldenRing: 'D:\\Games\\EldenRing\\SavesOverride',
+      },
+      customPaths: [
+        expect.objectContaining({
+          label: 'Goldberg Saves',
+          path: 'C:\\Users\\Dev\\AppData\\Roaming\\GSE Saves\\1245620',
+          kind: 'memory',
+        }),
+      ],
+      excludedPaths: ['C:\\Users\\Dev\\AppData\\Local\\WrongGuess'],
+    });
+  }, 15000);
 });

@@ -13,16 +13,19 @@ import {
 import { Badge, Button, Card, Input, PlainTechHint, Switch, cn } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type {
+  AppLayerSelection,
   DriveInfo,
   HeavyDirInfo,
   MemorySubItem,
   PackageInspection,
   RelocationSafety,
+  RestoreMode,
 } from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
 import {
   computeRemappedEnvValue,
   extractDriveLetter,
+  getTokenFriendlyBadges,
   restoreTexts,
 } from '../restoreI18n';
 import { getTranslations } from '@/core/i18n/translations';
@@ -32,6 +35,11 @@ interface Step2HeavyPathsProps {
   inspection: PackageInspection;
   drives: DriveInfo[];
   selectedAppIds: string[];
+  mode?: RestoreMode;
+  includeRuntime?: boolean;
+  includeCache?: boolean;
+  selectedMemorySubkeys?: Record<string, string[]>;
+  appLayerSelections?: Record<string, AppLayerSelection>;
   heavyDirOverrides: Record<string, string>;
   installRootOverrides: Record<string, string>;
   memoryDirOverrides?: Record<string, string>;
@@ -55,6 +63,11 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
   inspection,
   drives,
   selectedAppIds,
+  mode,
+  includeRuntime = true,
+  includeCache = true,
+  selectedMemorySubkeys,
+  appLayerSelections,
   heavyDirOverrides,
   installRootOverrides,
   memoryDirOverrides = {},
@@ -103,17 +116,42 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
     return map;
   }, [drives]);
 
+  const filteredHeavyDirs = useMemo(() => {
+    const allDirs = manifest?.heavyDirs ?? [];
+    if (!mode || mode === 'full' || mode === 'cache_merge') return allDirs;
+    if (mode === 'memory_only') return [];
+
+    const selectedSet = new Set(selectedAppIds);
+    const cacheBlocks = inspection.blocks.filter((b) => b.layer === 'cache');
+    const anyCacheSelected = selectedAppIds.some(
+      (id) => appLayerSelections?.[id]?.includeCache ?? includeCache
+    );
+    if (!anyCacheSelected) return [];
+
+    return allDirs.filter((dir) => {
+      const matchingBlocks = cacheBlocks.filter(
+        (b) => b.subkey === dir.id || b.key.includes(dir.id)
+      );
+      if (matchingBlocks.length === 0) return true;
+      return matchingBlocks.some(
+        (b) =>
+          selectedSet.has(b.appId) &&
+          (appLayerSelections?.[b.appId]?.includeCache ?? includeCache)
+      );
+    });
+  }, [manifest?.heavyDirs, mode, selectedAppIds, inspection.blocks, appLayerSelections, includeCache]);
+
   const groupedHeavyDirs = useMemo(() => {
     const groups: Record<RelocationSafety, HeavyDirInfo[]> = {
       relocatable: [],
       relocatable_with_remap: [],
       pinned: [],
     };
-    for (const dir of manifest?.heavyDirs ?? []) {
+    for (const dir of filteredHeavyDirs) {
       groups[dir.safety].push(dir);
     }
     return groups;
-  }, [manifest?.heavyDirs]);
+  }, [filteredHeavyDirs]);
 
   const envPreviewRows = useMemo(() => {
     if (!manifest) return [];
@@ -161,9 +199,14 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
     }> = [];
     for (const app of manifest.apps) {
       if (!selectedAppIds.includes(app.id)) continue;
+      const allowedSubkeys =
+        mode === 'custom' && selectedMemorySubkeys && app.id in selectedMemorySubkeys
+          ? new Set(selectedMemorySubkeys[app.id])
+          : null;
       const memList = app.memoryPaths ?? [];
       if (memList.length > 0) {
         for (const item of memList) {
+          if (allowedSubkeys && !allowedSubkeys.has(item.subkey)) continue;
           rows.push({
             key: `${app.id}.${item.subkey}`,
             appId: app.id,
@@ -177,6 +220,7 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
           (b) => b.appId === app.id && b.layer === 'memory' && b.subkey
         );
         for (const blk of memBlocks) {
+          if (allowedSubkeys && !allowedSubkeys.has(blk.subkey!)) continue;
           rows.push({
             key: `${app.id}.${blk.subkey}`,
             appId: app.id,
@@ -193,7 +237,7 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
       }
     }
     return rows;
-  }, [manifest, selectedAppIds, inspection.blocks]);
+  }, [manifest, selectedAppIds, inspection.blocks, mode, selectedMemorySubkeys]);
 
   const browseDirectory = async (currentPath: string, onPick: (picked: string) => void) => {
     try {
@@ -210,9 +254,20 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
     }
   };
 
-  if (!manifest) return null;
+  const selectedApps = useMemo(
+    () => (manifest?.apps ?? []).filter((a) => selectedAppIds.includes(a.id)),
+    [manifest?.apps, selectedAppIds]
+  );
 
-  const selectedApps = manifest.apps.filter((a) => selectedAppIds.includes(a.id));
+  const runtimeApps = useMemo(() => {
+    if (!mode || mode === 'full') return selectedApps;
+    if (mode === 'memory_only' || mode === 'cache_merge') return [];
+    return selectedApps.filter(
+      (a) => appLayerSelections?.[a.id]?.includeRuntime ?? includeRuntime
+    );
+  }, [selectedApps, mode, appLayerSelections, includeRuntime]);
+
+  if (!manifest) return null;
 
   return (
     <div className="space-y-5">
@@ -366,10 +421,10 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
       {/* Heavy Directories Grouped by Safety */}
       <Card className="space-y-4">
         <h3 className="text-sm font-extrabold text-[var(--color-title,#0E284D)]">
-          {txt.heavyDirsTitle} ({manifest.heavyDirs.length})
+          {txt.heavyDirsTitle} ({filteredHeavyDirs.length})
         </h3>
 
-        {manifest.heavyDirs.length === 0 ? (
+        {filteredHeavyDirs.length === 0 ? (
           <p className="text-xs text-[var(--color-muted,#475E7A)]">{txt.noHeavyDirs}</p>
         ) : (
           <div className="space-y-4">
@@ -497,13 +552,13 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
       </Card>
 
       {/* Install Root Overrides per App */}
-      {selectedApps.length > 0 && (
+      {runtimeApps.length > 0 && (
         <Card className="space-y-3">
           <h3 className="text-sm font-extrabold text-[var(--color-title,#0E284D)]">
             {txt.installRootsTitle}
           </h3>
           <div className="space-y-2.5">
-            {selectedApps.map((app) => {
+            {runtimeApps.map((app) => {
               const val = installRootOverrides[app.id] ?? '';
               const driveKey = val ? extractDriveLetter(val) : '';
               const matchedDrive = driveKey ? drivesByLetter.get(driveKey) : undefined;
@@ -589,6 +644,7 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
                 const val = memoryDirOverrides[key] ?? '';
                 const driveKey = val ? extractDriveLetter(val) : '';
                 const matchedDrive = driveKey ? drivesByLetter.get(driveKey) : undefined;
+                const tokenBadges = getTokenFriendlyBadges(item.path, language);
                 return (
                   <div
                     key={key}
@@ -600,6 +656,11 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
                         <Badge variant="neutral" className="text-[10px]">
                           {item.label} ({item.subkey})
                         </Badge>
+                        {tokenBadges.map((lbl) => (
+                          <Badge key={lbl} variant="primary" className="text-[10px]">
+                            {lbl}
+                          </Badge>
+                        ))}
                       </div>
                       <div className="flex items-center gap-1.5">
                         {item.sizeBytes > 0 && (

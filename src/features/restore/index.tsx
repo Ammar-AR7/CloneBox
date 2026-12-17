@@ -21,9 +21,11 @@ import { useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
 import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import type {
+  AppLayerSelection,
   ConflictPolicy,
   HealthCheckItem,
   HealthCheckResult,
+  PackageAppSummary,
   PackageInspection,
   PreflightReport,
   RestoreConfig,
@@ -94,6 +96,9 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
   const [includeRuntime, setIncludeRuntime] = useState(true);
   const [includeCache, setIncludeCache] = useState(true);
   const [selectedMemorySubkeys, setSelectedMemorySubkeys] = useState<Record<string, string[]>>({});
+  const [appLayerSelections, setAppLayerSelections] = useState<Record<string, AppLayerSelection>>(
+    {}
+  );
   const [heavyDirOverrides, setHeavyDirOverrides] = useState<Record<string, string>>({});
   const [installRootOverrides, setInstallRootOverrides] = useState<Record<string, string>>({});
   const [memoryDirOverrides, setMemoryDirOverrides] = useState<Record<string, string>>({});
@@ -144,19 +149,86 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
     staleTime: 30_000,
   });
 
-  const applyModeDefaults = useCallback((nextMode: RestoreMode) => {
-    setMode(nextMode);
-    if (nextMode === 'full') {
-      setIncludeRuntime(true);
-      setIncludeCache(true);
-    } else if (nextMode === 'memory_only') {
-      setIncludeRuntime(false);
-      setIncludeCache(false);
-    } else if (nextMode === 'cache_merge') {
-      setIncludeRuntime(false);
-      setIncludeCache(true);
-    }
-  }, []);
+  const buildDefaultAppSelections = useCallback(
+    (
+      apps: PackageAppSummary[],
+      incRuntime: boolean,
+      incCache: boolean,
+      memMap: Record<string, string[]>,
+      incRegistry = true,
+      incShortcuts = incRuntime
+    ): Record<string, AppLayerSelection> => {
+      const next: Record<string, AppLayerSelection> = {};
+      for (const app of apps) {
+        next[app.id] = {
+          includeRuntime: incRuntime,
+          includeCache: incCache,
+          includeRegistry: incRegistry,
+          includeShortcuts: incShortcuts,
+          ...(memMap[app.id] ? { selectedMemorySubkeys: memMap[app.id] } : {}),
+        };
+      }
+      return next;
+    },
+    []
+  );
+
+  const applyModeDefaults = useCallback(
+    (nextMode: RestoreMode) => {
+      setMode(nextMode);
+      const apps = inspection?.manifest?.apps ?? [];
+      if (nextMode === 'full') {
+        setIncludeRuntime(true);
+        setIncludeCache(true);
+        if (apps.length > 0) {
+          setAppLayerSelections(
+            buildDefaultAppSelections(apps, true, true, selectedMemorySubkeys, true, true)
+          );
+        }
+      } else if (nextMode === 'memory_only') {
+        setIncludeRuntime(false);
+        setIncludeCache(false);
+        if (apps.length > 0) {
+          setAppLayerSelections(
+            buildDefaultAppSelections(apps, false, false, selectedMemorySubkeys, true, false)
+          );
+        }
+      } else if (nextMode === 'cache_merge') {
+        setIncludeRuntime(false);
+        setIncludeCache(true);
+        if (apps.length > 0) {
+          setAppLayerSelections(
+            buildDefaultAppSelections(apps, false, true, selectedMemorySubkeys, false, false)
+          );
+        }
+      } else if (apps.length > 0) {
+        setAppLayerSelections((prev) => {
+          const next = { ...prev };
+          for (const app of apps) {
+            if (!next[app.id]) {
+              next[app.id] = {
+                includeRuntime,
+                includeCache,
+                includeRegistry: true,
+                includeShortcuts: includeRuntime,
+                ...(selectedMemorySubkeys[app.id]
+                  ? { selectedMemorySubkeys: selectedMemorySubkeys[app.id] }
+                  : {}),
+              };
+            }
+          }
+          return next;
+        });
+      }
+    },
+    [
+      buildDefaultAppSelections,
+      includeCache,
+      includeRuntime,
+      inspection?.manifest?.apps,
+      selectedMemorySubkeys,
+    ]
+  );
 
   const hydrateFromInspection = useCallback(
     (
@@ -185,6 +257,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       setRebuildShortcuts(resumeOverride?.rebuildShortcuts ?? true);
 
       const manifest = data.manifest;
+      let resolvedMemMap: Record<string, string[]> = resumeOverride?.selectedMemorySubkeys ?? {};
       if (manifest) {
         setSelectedAppIds(
           resumeOverride?.selectedAppIds?.length
@@ -201,10 +274,11 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
             }
           }
         }
-        setSelectedMemorySubkeys(resumeOverride?.selectedMemorySubkeys ?? memMap);
+        resolvedMemMap = resumeOverride?.selectedMemorySubkeys ?? memMap;
+        setSelectedMemorySubkeys(resolvedMemMap);
       } else {
         setSelectedAppIds(resumeOverride?.selectedAppIds ?? []);
-        setSelectedMemorySubkeys(resumeOverride?.selectedMemorySubkeys ?? {});
+        setSelectedMemorySubkeys(resolvedMemMap);
       }
 
       if (resumeOverride) {
@@ -212,9 +286,39 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
         setIncludeRuntime(resumeOverride.includeRuntime);
         setIncludeCache(resumeOverride.includeCache);
         setConflictPolicy(resumeOverride.conflictPolicy);
+        if (resumeOverride.appLayerSelections) {
+          setAppLayerSelections(resumeOverride.appLayerSelections);
+        } else if (manifest) {
+          setAppLayerSelections(
+            buildDefaultAppSelections(
+              manifest.apps,
+              resumeOverride.includeRuntime,
+              resumeOverride.includeCache,
+              resolvedMemMap
+            )
+          );
+        } else {
+          setAppLayerSelections({});
+        }
       } else {
         const initialMode: RestoreMode = preferredMode ?? 'full';
-        applyModeDefaults(initialMode);
+        const initRuntime = initialMode === 'full';
+        const initCache = initialMode === 'full' || initialMode === 'cache_merge';
+        setMode(initialMode);
+        setIncludeRuntime(initRuntime);
+        setIncludeCache(initCache);
+        setAppLayerSelections(
+          manifest
+            ? buildDefaultAppSelections(
+                manifest.apps,
+                initRuntime,
+                initCache,
+                resolvedMemMap,
+                initialMode !== 'cache_merge',
+                initRuntime
+              )
+            : {}
+        );
         if (initialMode === 'cache_merge') {
           setConflictPolicy('merge_newer');
         } else {
@@ -222,7 +326,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
         }
       }
     },
-    [applyModeDefaults, setRestoreSession]
+    [buildDefaultAppSelections, setRestoreSession]
   );
 
   const loadAndInspectPackage = useCallback(
@@ -309,6 +413,9 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
             updateEnv: resumeOverride.updateEnv,
             rebuildShortcuts: resumeOverride.rebuildShortcuts,
             runHealthChecks: true,
+            ...(restoredMode === 'custom' && resumeOverride.appLayerSelections
+              ? { appLayerSelections: resumeOverride.appLayerSelections }
+              : {}),
           };
 
           setPreflightLoading(true);
@@ -501,12 +608,32 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       if (v.trim()) cleanMemory[k] = v.trim();
     }
 
+    const resolvedSelectedApps =
+      mode === 'custom' ? selectedAppIds : inspection?.manifest?.appIds ?? selectedAppIds;
+
+    let resolvedAppLayerSelections: Record<string, AppLayerSelection> | undefined;
+    if (mode === 'custom' && resolvedSelectedApps.length > 0) {
+      resolvedAppLayerSelections = {};
+      for (const appId of resolvedSelectedApps) {
+        const cur = appLayerSelections[appId];
+        const appRuntime = cur?.includeRuntime ?? includeRuntime;
+        const appCache = cur?.includeCache ?? includeCache;
+        const subs = selectedMemorySubkeys[appId] ?? cur?.selectedMemorySubkeys;
+        resolvedAppLayerSelections[appId] = {
+          includeRuntime: appRuntime,
+          includeCache: appCache,
+          includeRegistry: cur?.includeRegistry ?? true,
+          includeShortcuts: cur?.includeShortcuts ?? appRuntime,
+          ...(subs !== undefined ? { selectedMemorySubkeys: subs } : {}),
+        };
+      }
+    }
+
     return {
       packagePath,
       password: packagePassword || undefined,
       mode,
-      selectedAppIds:
-        mode === 'custom' ? selectedAppIds : inspection?.manifest?.appIds ?? selectedAppIds,
+      selectedAppIds: resolvedSelectedApps,
       includeRuntime: mode === 'full' ? true : mode === 'custom' ? includeRuntime : false,
       selectedMemorySubkeys,
       includeCache:
@@ -523,8 +650,12 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       updateEnv,
       rebuildShortcuts,
       runHealthChecks: true,
+      ...(resolvedAppLayerSelections
+        ? { appLayerSelections: resolvedAppLayerSelections }
+        : {}),
     };
   }, [
+    appLayerSelections,
     conflictPolicy,
     heavyDirOverrides,
     includeCache,
@@ -692,6 +823,9 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
             updateEnv,
             rebuildShortcuts,
             autoRunPreflight: currentStep === 3,
+            ...(mode === 'custom' && Object.keys(appLayerSelections).length > 0
+              ? { appLayerSelections }
+              : {}),
           },
         }
       : undefined;
@@ -826,13 +960,81 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
   };
 
   const handleToggleMemorySubkey = (appId: string, subkey: string) => {
-    setSelectedMemorySubkeys((prev) => {
-      const current = prev[appId] ?? [];
-      const next = current.includes(subkey)
-        ? current.filter((k) => k !== subkey)
-        : [...current, subkey];
-      return { ...prev, [appId]: next };
+    const current = selectedMemorySubkeys[appId] ?? [];
+    const next = current.includes(subkey)
+      ? current.filter((k) => k !== subkey)
+      : [...current, subkey];
+    setSelectedMemorySubkeys((prev) => ({ ...prev, [appId]: next }));
+    setAppLayerSelections((prevSel) => {
+      const curSel = prevSel[appId];
+      if (!curSel) return prevSel;
+      return {
+        ...prevSel,
+        [appId]: { ...curSel, selectedMemorySubkeys: next },
+      };
     });
+  };
+
+  const handleGlobalIncludeRuntimeChange = (val: boolean) => {
+    setIncludeRuntime(val);
+    setAppLayerSelections((prev) => {
+      const next: Record<string, AppLayerSelection> = {};
+      const allIds = new Set([
+        ...(inspection?.manifest?.apps.map((a) => a.id) ?? []),
+        ...Object.keys(prev),
+      ]);
+      for (const appId of allIds) {
+        const cur = prev[appId];
+        next[appId] = {
+          includeRuntime: val,
+          includeCache: cur?.includeCache ?? includeCache,
+          includeRegistry: cur?.includeRegistry ?? true,
+          includeShortcuts: val,
+          ...(cur?.selectedMemorySubkeys !== undefined
+            ? { selectedMemorySubkeys: cur.selectedMemorySubkeys }
+            : selectedMemorySubkeys[appId] !== undefined
+              ? { selectedMemorySubkeys: selectedMemorySubkeys[appId] }
+              : {}),
+        };
+      }
+      return next;
+    });
+  };
+
+  const handleGlobalIncludeCacheChange = (val: boolean) => {
+    setIncludeCache(val);
+    setAppLayerSelections((prev) => {
+      const next: Record<string, AppLayerSelection> = {};
+      const allIds = new Set([
+        ...(inspection?.manifest?.apps.map((a) => a.id) ?? []),
+        ...Object.keys(prev),
+      ]);
+      for (const appId of allIds) {
+        const cur = prev[appId];
+        next[appId] = {
+          includeRuntime: cur?.includeRuntime ?? includeRuntime,
+          includeCache: val,
+          includeRegistry: cur?.includeRegistry ?? true,
+          includeShortcuts: cur?.includeShortcuts ?? (cur?.includeRuntime ?? includeRuntime),
+          ...(cur?.selectedMemorySubkeys !== undefined
+            ? { selectedMemorySubkeys: cur.selectedMemorySubkeys }
+            : selectedMemorySubkeys[appId] !== undefined
+              ? { selectedMemorySubkeys: selectedMemorySubkeys[appId] }
+              : {}),
+        };
+      }
+      return next;
+    });
+  };
+
+  const handleAppLayerSelectionChange = (appId: string, nextSel: AppLayerSelection) => {
+    setAppLayerSelections((prev) => ({ ...prev, [appId]: nextSel }));
+    if (nextSel.selectedMemorySubkeys !== undefined) {
+      setSelectedMemorySubkeys((prev) => ({
+        ...prev,
+        [appId]: nextSel.selectedMemorySubkeys!,
+      }));
+    }
   };
 
   const canProceedFromStep1 = useMemo(() => {
@@ -900,7 +1102,15 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       for (const app of inspection.manifest.apps) {
         if (!activeAppIds.includes(app.id)) continue;
         const safeApp = app.name.replace(/[<>:"/\\|?*]+/g, '_').trim() || app.id;
-        nextRoots[app.id] = `${base}\\Apps\\${safeApp}`;
+        const appRuntimeEnabled =
+          mode === 'full'
+            ? true
+            : mode === 'custom'
+              ? (appLayerSelections[app.id]?.includeRuntime ?? includeRuntime)
+              : false;
+        if (appRuntimeEnabled) {
+          nextRoots[app.id] = `${base}\\Apps\\${safeApp}`;
+        }
         const memList = app.memoryPaths ?? [];
         if (memList.length > 0) {
           for (const item of memList) {
@@ -916,9 +1126,18 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
         }
       }
 
-      for (const dir of inspection.manifest.heavyDirs) {
-        if (dir.safety !== 'pinned') {
-          nextHeavy[dir.id] = `${base}\\Cache\\${dir.id}`;
+      const anyCacheEnabled =
+        mode === 'full' || mode === 'cache_merge'
+          ? true
+          : mode === 'custom'
+            ? activeAppIds.some((id) => appLayerSelections[id]?.includeCache ?? includeCache)
+            : false;
+
+      if (anyCacheEnabled) {
+        for (const dir of inspection.manifest.heavyDirs) {
+          if (dir.safety !== 'pinned') {
+            nextHeavy[dir.id] = `${base}\\Cache\\${dir.id}`;
+          }
         }
       }
 
@@ -926,7 +1145,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       setMemoryDirOverrides(nextMemory);
       setHeavyDirOverrides(nextHeavy);
     },
-    [inspection, mode, selectedAppIds]
+    [appLayerSelections, includeCache, includeRuntime, inspection, mode, selectedAppIds]
   );
 
   const handleResetAllRelocations = useCallback(() => {
@@ -1182,12 +1401,14 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
               includeRuntime={includeRuntime}
               includeCache={includeCache}
               selectedMemorySubkeys={selectedMemorySubkeys}
+              appLayerSelections={appLayerSelections}
               onModeChange={applyModeDefaults}
               onToggleApp={handleToggleApp}
               onSelectAllApps={handleSelectAllApps}
-              onIncludeRuntimeChange={setIncludeRuntime}
-              onIncludeCacheChange={setIncludeCache}
+              onIncludeRuntimeChange={handleGlobalIncludeRuntimeChange}
+              onIncludeCacheChange={handleGlobalIncludeCacheChange}
               onToggleMemorySubkey={handleToggleMemorySubkey}
+              onAppLayerSelectionChange={handleAppLayerSelectionChange}
             />
           )}
 
@@ -1199,6 +1420,11 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
               selectedAppIds={
                 mode === 'custom' ? selectedAppIds : inspection.manifest.apps.map((a) => a.id)
               }
+              mode={mode}
+              includeRuntime={includeRuntime}
+              includeCache={includeCache}
+              selectedMemorySubkeys={selectedMemorySubkeys}
+              appLayerSelections={appLayerSelections}
               heavyDirOverrides={heavyDirOverrides}
               installRootOverrides={installRootOverrides}
               memoryDirOverrides={memoryDirOverrides}

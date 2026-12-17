@@ -182,6 +182,9 @@ export function getExplorerCopy(lang: SupportedLanguage) {
       large: isAr ? 'حجم كبير (+500MB)' : 'Large (>500MB)',
     },
     tableRunningBadge: isAr ? 'شغال الآن' : 'Running',
+    tableCustomBadge: isAr ? 'مضاف يدوياً' : 'Custom',
+    addCustomAppBtn: isAr ? '+ إضافة لعبة أو برنامج من الجهاز' : '+ Add App or Game',
+    removeCustomAppTitle: isAr ? 'إزالة من القائمة المضافة يدوياً' : 'Remove custom app',
     toolbar: {
       searchApps: isAr
         ? 'ابحث باسم البرنامج، الناشر، أو المسار...'

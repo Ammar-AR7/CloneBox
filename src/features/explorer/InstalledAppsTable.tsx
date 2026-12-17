@@ -25,6 +25,7 @@ import {
   PackagePlus,
   RefreshCw,
   ScanSearch,
+  Trash2,
 } from 'lucide-react';
 import { Badge, Button, Card, EmptyState } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
@@ -54,6 +55,7 @@ interface InstalledAppsTableProps {
   onPackMemory: (app: InstalledApp) => void;
   onMoveDrive: (app: InstalledApp) => void;
   onInspect: (target: InspectTarget) => void;
+  onRemoveCustomApp?: (id: string) => void;
 }
 
 const columnHelper = createColumnHelper<InstalledApp>();
@@ -133,6 +135,7 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
   onPackMemory,
   onMoveDrive,
   onInspect,
+  onRemoveCustomApp,
 }) => {
   const language = useUIStore((s) => s.language);
   const copy = getExplorerCopy(language);
@@ -199,6 +202,11 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
                     <Badge variant="success" className="text-[10px] px-2 py-0 gap-1">
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                       <span>{copy.tableRunningBadge}</span>
+                    </Badge>
+                  )}
+                  {app.isCustom && (
+                    <Badge variant="warning" className="text-[10px] px-2 py-0">
+                      {copy.tableCustomBadge}
                     </Badge>
                   )}
                   {app.version && (
@@ -349,6 +357,17 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
                 <ScanSearch className="w-3.5 h-3.5" />
                 <span className="hidden 2xl:inline">{copy.actions.inspectFootprint}</span>
               </Button>
+              {app.isCustom && onRemoveCustomApp && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="px-2 py-1 text-[11px] text-rose-500 hover:text-rose-600 hover:bg-rose-500/10"
+                  title={copy.removeCustomAppTitle}
+                  onClick={() => onRemoveCustomApp(app.id)}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </Button>
+              )}
             </div>
           );
         },
@@ -367,6 +386,7 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
       onPackMemory,
       onMoveDrive,
       onInspect,
+      onRemoveCustomApp,
     ]
   );
 

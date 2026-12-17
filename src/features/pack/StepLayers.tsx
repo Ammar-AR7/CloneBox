@@ -1,16 +1,28 @@
 import React, { useState } from 'react';
+import { open } from '@tauri-apps/plugin-dialog';
 import {
+  Check,
   Database,
   Filter,
   FolderGit2,
+  FolderOpen,
   Layers,
+  Pencil,
   Plus,
+  RotateCcw,
+  Save,
   ShieldCheck,
+  Trash2,
   X,
 } from 'lucide-react';
 import { Badge, Button, Card, Input, PlainTechHint, Switch } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
-import type { AppFootprint } from '@/types/clonebox';
+import type {
+  AppFootprint,
+  AppFootprintOverride,
+  AppLayerSelection,
+  CustomLayerPath,
+} from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
 import { buildFallbackCompressionEstimate, getPackCopy, getSafetyMeta } from './utils';
 
@@ -27,9 +39,18 @@ interface StepLayersProps {
   onChangeIncludeSnapshot: (v: boolean) => void;
   selectedMemorySubkeys: Record<string, string[]>;
   onChangeSelectedMemorySubkeys: (next: Record<string, string[]>) => void;
+  appLayerSelections?: Record<string, AppLayerSelection>;
+  onChangeAppLayerSelection?: (appId: string, next: AppLayerSelection) => void;
   exclusionGlobs: string[];
   onChangeExclusionGlobs: (globs: string[]) => void;
   compressionLevel?: number;
+  footprintOverrides?: Record<string, AppFootprintOverride>;
+  onEditMemoryPath?: (appId: string, subkey: string, nextPath: string) => void;
+  onExcludeLayerPath?: (appId: string, path: string, subkey?: string) => void;
+  onAddCustomLayerPath?: (appId: string, item: CustomLayerPath) => void;
+  onRestoreExcludedPaths?: (appId: string) => void;
+  onSaveAppPathOverride?: (appId: string) => Promise<void>;
+  savingOverrideAppId?: string | null;
 }
 
 export const StepLayers: React.FC<StepLayersProps> = ({
@@ -45,13 +66,34 @@ export const StepLayers: React.FC<StepLayersProps> = ({
   onChangeIncludeSnapshot,
   selectedMemorySubkeys,
   onChangeSelectedMemorySubkeys,
+  appLayerSelections = {},
+  onChangeAppLayerSelection,
   exclusionGlobs,
   onChangeExclusionGlobs,
   compressionLevel = 9,
+  footprintOverrides = {},
+  onEditMemoryPath,
+  onExcludeLayerPath,
+  onAddCustomLayerPath,
+  onRestoreExcludedPaths,
+  onSaveAppPathOverride,
+  savingOverrideAppId = null,
 }) => {
   const language = useUIStore((s) => s.language);
   const copy = getPackCopy(language);
   const [globInput, setGlobInput] = useState('');
+
+  // Inline edit state for an existing memory item: key = `${appId}:${subkey}`
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editPathValue, setEditPathValue] = useState('');
+
+  // Inline add form state keyed by appId
+  const [addingForApp, setAddingForApp] = useState<{
+    appId: string;
+    kind: 'memory' | 'cache';
+  } | null>(null);
+  const [newLayerLabel, setNewLayerLabel] = useState('');
+  const [newLayerPath, setNewLayerPath] = useState('');
 
   const toggleSubkey = (appId: string, subkey: string) => {
     const current = selectedMemorySubkeys[appId] ?? [];
@@ -80,9 +122,120 @@ export const StepLayers: React.FC<StepLayersProps> = ({
     setGlobInput('');
   };
 
+  const browseFolder = async (defaultPath: string | undefined, onPicked: (picked: string) => void) => {
+    try {
+      const picked = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: defaultPath || undefined,
+      });
+      if (typeof picked === 'string' && picked.trim()) {
+        onPicked(picked.trim());
+      }
+    } catch {
+      // Cancelled or non-Tauri preview
+    }
+  };
+
+  const startEditItem = (appId: string, subkey: string, currentPath: string) => {
+    setEditingKey(`${appId}:${subkey}`);
+    setEditPathValue(currentPath);
+  };
+
+  const commitEditItem = (appId: string, subkey: string) => {
+    const trimmed = editPathValue.trim();
+    if (trimmed && onEditMemoryPath) {
+      onEditMemoryPath(appId, subkey, trimmed);
+    }
+    setEditingKey(null);
+    setEditPathValue('');
+  };
+
+  const openAddForm = (appId: string, kind: 'memory' | 'cache') => {
+    setAddingForApp({ appId, kind });
+    setNewLayerLabel('');
+    setNewLayerPath('');
+  };
+
+  const commitAddForm = () => {
+    if (!addingForApp || !onAddCustomLayerPath) return;
+    const cleanPath = newLayerPath.trim();
+    if (!cleanPath) return;
+    const label =
+      newLayerLabel.trim() ||
+      cleanPath.split(/[\\/]/).filter(Boolean).pop() ||
+      (addingForApp.kind === 'memory' ? 'Custom Saves' : 'Custom Cache');
+    const prefix = addingForApp.kind === 'memory' ? 'custom_mem' : 'custom_cache';
+    onAddCustomLayerPath(addingForApp.appId, {
+      subkey: `${prefix}_${Date.now().toString(36)}`,
+      label,
+      path: cleanPath,
+      kind: addingForApp.kind,
+    });
+    setAddingForApp(null);
+    setNewLayerLabel('');
+    setNewLayerPath('');
+  };
+
+  const resolveAppSel = (appId: string): AppLayerSelection =>
+    appLayerSelections[appId] ?? {
+      includeRuntime,
+      includeCache,
+      includeRegistry: true,
+      includeShortcuts: true,
+    };
+
+  const applyAppPreset = (
+    fp: AppFootprint,
+    preset: 'full' | 'memory_only' | 'runtime_only'
+  ) => {
+    const allSubs = fp.memoryItems.map((m) => m.subkey);
+    if (preset === 'full') {
+      onChangeAppLayerSelection?.(fp.appId, {
+        includeRuntime: true,
+        includeCache: true,
+        includeRegistry: true,
+        includeShortcuts: true,
+        selectedMemorySubkeys: allSubs,
+      });
+      onChangeSelectedMemorySubkeys({
+        ...selectedMemorySubkeys,
+        [fp.appId]: allSubs,
+      });
+    } else if (preset === 'memory_only') {
+      onChangeAppLayerSelection?.(fp.appId, {
+        includeRuntime: false,
+        includeCache: false,
+        includeRegistry: true,
+        includeShortcuts: false,
+        selectedMemorySubkeys: allSubs,
+      });
+      onChangeSelectedMemorySubkeys({
+        ...selectedMemorySubkeys,
+        [fp.appId]: allSubs,
+      });
+    } else {
+      onChangeAppLayerSelection?.(fp.appId, {
+        includeRuntime: true,
+        includeCache: false,
+        includeRegistry: true,
+        includeShortcuts: true,
+        selectedMemorySubkeys: [],
+      });
+      onChangeSelectedMemorySubkeys({
+        ...selectedMemorySubkeys,
+        [fp.appId]: [],
+      });
+    }
+  };
+
   const { runtimeBytes, memoryBytes, cacheBytes, estimatedBytes } = footprints.reduce(
     (acc, fp) => {
-      if (includeRuntime) {
+      const appSel = appLayerSelections[fp.appId];
+      const appRuntime = appSel?.includeRuntime ?? includeRuntime;
+      const appCache = appSel?.includeCache ?? includeCache;
+
+      if (appRuntime) {
         acc.runtimeBytes += fp.runtimeSizeBytes || 0;
       }
       const selectedSubs = new Set(selectedMemorySubkeys[fp.appId] ?? []);
@@ -91,7 +244,7 @@ export const StepLayers: React.FC<StepLayersProps> = ({
           acc.memoryBytes += mem.sizeBytes || 0;
         }
       }
-      if (includeCache) {
+      if (appCache) {
         for (const c of fp.cachePaths) {
           acc.cacheBytes += c.sizeBytes || 0;
         }
@@ -113,8 +266,15 @@ export const StepLayers: React.FC<StepLayersProps> = ({
   }).selected.estimatedOutputBytes;
 
   const allHeavyItems = footprints.flatMap((fp) => {
+    const appSel = appLayerSelections[fp.appId];
+    const appRuntime = appSel?.includeRuntime ?? includeRuntime;
+    const appCache = appSel?.includeCache ?? includeCache;
     const seen = new Set<string>();
-    return [...fp.cachePaths, ...fp.relocationItems]
+    const rawItems = [
+      ...(appCache ? fp.cachePaths : []),
+      ...(appRuntime || appCache ? fp.relocationItems : []),
+    ];
+    return rawItems
       .filter((item) => {
         const key = `${item.id}:${item.path}`;
         if (seen.has(key)) return false;
@@ -152,10 +312,10 @@ export const StepLayers: React.FC<StepLayersProps> = ({
           isRtl={language === 'ar'}
           plain={
             language === 'ar'
-              ? 'فكّر بالبرنامج كثلاثة أجزاء: (1) البرنامج نفسه لكي يعمل، (2) إعداداتك وحساباتك المسجلة لكي يفتح وكأنه جهازك القديم، (3) الملفات المؤقتة الثقيلة التي توفر عليك إعادة التحميل.'
-              : 'Think of any app in 3 parts: (1) the program itself so it launches, (2) your saved settings & logins so it remembers everything, and (3) downloaded caches to avoid re-downloading gigabytes.'
+              ? 'فكّر بالبرنامج كثلاثة أجزاء: (1) البرنامج نفسه لكي يعمل، (2) إعداداتك وحساباتك المسجلة لكي يفتح وكأنه جهازك القديم، (3) الملفات المؤقتة الثقيلة التي توفر عليك إعادة التحميل. يمكنك تعديل أو إضافة أي مسار حفظ أو كاش هنا.'
+              : 'Think of any app in 3 parts: (1) the program itself so it launches, (2) your saved settings & logins so it remembers everything, and (3) downloaded caches to avoid re-downloading gigabytes. You can also edit, exclude, or add custom save/cache paths below.'
           }
-          tech="Layers split capture into RUNTIME (installDir), MEMORY (AppData/HKCU subkeys & ENV tokens), CACHE (pub-cache/Gradle/npm heavy dirs), and LINKED sibling SDKs with glob exclusions applied pre-compression."
+          tech="Layers split capture into RUNTIME (installDir), MEMORY (AppData/Saved Games/Documents/HKCU subkeys & ENV tokens), CACHE (pub-cache/Gradle/npm heavy dirs), and LINKED sibling SDKs with per-app FootprintOverrides applied pre-compression."
         />
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -201,7 +361,7 @@ export const StepLayers: React.FC<StepLayersProps> = ({
         </div>
       </Card>
 
-      {/* Per-App Granular Memory Subkeys */}
+      {/* Per-App Granular Memory Subkeys & Interactive Path Editor */}
       <Card className="p-4 sm:p-5 space-y-3">
         <div className="flex items-center gap-2">
           <Database className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
@@ -223,13 +383,38 @@ export const StepLayers: React.FC<StepLayersProps> = ({
           <div className="space-y-3">
             {footprints.map((fp) => {
               const selectedSet = new Set(selectedMemorySubkeys[fp.appId] ?? []);
+              const appOverride = footprintOverrides[fp.appId];
+              const hasOverrides = Boolean(
+                appOverride &&
+                  (Object.keys(appOverride.memoryPathEdits ?? {}).length > 0 ||
+                    (appOverride.customPaths ?? []).length > 0 ||
+                    (appOverride.excludedPaths ?? []).length > 0)
+              );
+              const excludedCount = appOverride?.excludedPaths?.length ?? 0;
+
+              const appSel = resolveAppSel(fp.appId);
+              const allMemSelected =
+                fp.memoryItems.length > 0 && selectedSet.size === fp.memoryItems.length;
+              const isFullPreset =
+                appSel.includeRuntime &&
+                appSel.includeCache &&
+                (fp.memoryItems.length === 0 || allMemSelected);
+              const isMemoryPreset =
+                !appSel.includeRuntime &&
+                !appSel.includeCache &&
+                (fp.memoryItems.length === 0 || selectedSet.size > 0);
+              const isRuntimePreset =
+                appSel.includeRuntime && !appSel.includeCache && selectedSet.size === 0;
+              const appCacheTotalBytes = fp.cachePaths.reduce((s, c) => s + (c.sizeBytes || 0), 0);
+
               return (
                 <div
                   key={fp.appId}
-                  className="rounded-xl border border-[var(--surface-border,#DDE7F3)] p-3.5 space-y-2.5"
+                  data-testid={`pack-app-card-${fp.appId}`}
+                  className="rounded-xl border border-[var(--surface-border,#DDE7F3)] p-3.5 space-y-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <span className="text-xs sm:text-sm font-bold text-[var(--color-title,#0E284D)] truncate">
                         {fp.appName}
                       </span>
@@ -237,26 +422,154 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                         {selectedSet.size}/{fp.memoryItems.length}
                       </Badge>
                     </div>
-                    {fp.memoryItems.length > 0 && (
-                      <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {fp.memoryItems.length > 0 && (
+                        <>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setAllSubkeysForApp(fp, true)}
+                          >
+                            {copy.step2.selectAll}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setAllSubkeysForApp(fp, false)}
+                          >
+                            {copy.step2.deselectAll}
+                          </Button>
+                        </>
+                      )}
+                      {onAddCustomLayerPath && (
+                        <>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => openAddForm(fp.appId, 'memory')}
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>{copy.step2.addMemoryPath}</span>
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => openAddForm(fp.appId, 'cache')}
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>{copy.step2.addCachePath}</span>
+                          </Button>
+                        </>
+                      )}
+                      {excludedCount > 0 && onRestoreExcludedPaths && (
                         <Button
                           variant="ghost"
                           size="sm"
-                          onClick={() => setAllSubkeysForApp(fp, true)}
+                          onClick={() => onRestoreExcludedPaths(fp.appId)}
                         >
-                          {copy.step2.selectAll}
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>
+                            {copy.step2.restoreExcludedBtn} ({excludedCount})
+                          </span>
                         </Button>
+                      )}
+                      {hasOverrides && onSaveAppPathOverride && (
                         <Button
-                          variant="ghost"
+                          variant="secondary"
                           size="sm"
-                          onClick={() => setAllSubkeysForApp(fp, false)}
+                          loading={savingOverrideAppId === fp.appId}
+                          onClick={() => void onSaveAppPathOverride(fp.appId)}
                         >
-                          {copy.step2.deselectAll}
+                          <Save className="w-3.5 h-3.5" />
+                          <span>{copy.step2.saveOverridesBtn}</span>
                         </Button>
-                      </div>
-                    )}
+                      )}
+                    </div>
                   </div>
 
+                  {/* Per-App Granular Presets & Runtime/Cache Toggles */}
+                  {onChangeAppLayerSelection && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/40 px-2.5 py-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => applyAppPreset(fp, 'full')}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                            isFullPreset
+                              ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/15 text-[var(--color-primary,#00A0FF)]'
+                              : 'border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] text-[var(--color-muted,#475E7A)] hover:border-[#00A0FF]/40'
+                          }`}
+                        >
+                          {copy.step2.presetFull}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyAppPreset(fp, 'memory_only')}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                            isMemoryPreset
+                              ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/15 text-[var(--color-primary,#00A0FF)]'
+                              : 'border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] text-[var(--color-muted,#475E7A)] hover:border-[#00A0FF]/40'
+                          }`}
+                        >
+                          {copy.step2.presetMemoryOnly}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyAppPreset(fp, 'runtime_only')}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                            isRuntimePreset
+                              ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/15 text-[var(--color-primary,#00A0FF)]'
+                              : 'border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] text-[var(--color-muted,#475E7A)] hover:border-[#00A0FF]/40'
+                          }`}
+                        >
+                          {copy.step2.presetRuntimeOnly}
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--color-title,#0E284D)] cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={appSel.includeRuntime}
+                            onChange={(e) =>
+                              onChangeAppLayerSelection(fp.appId, {
+                                ...appSel,
+                                includeRuntime: e.target.checked,
+                              })
+                            }
+                            className="w-3.5 h-3.5 accent-[#00A0FF]"
+                          />
+                          <span>{copy.step2.appRuntimeToggle}</span>
+                          {fp.runtimeSizeBytes > 0 && (
+                            <span className="text-[10px] text-[var(--color-muted,#475E7A)] tabular-nums">
+                              (<BidiBytes bytes={fp.runtimeSizeBytes} lang={language} />)
+                            </span>
+                          )}
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--color-title,#0E284D)] cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={appSel.includeCache}
+                            onChange={(e) =>
+                              onChangeAppLayerSelection(fp.appId, {
+                                ...appSel,
+                                includeCache: e.target.checked,
+                              })
+                            }
+                            className="w-3.5 h-3.5 accent-[#00A0FF]"
+                          />
+                          <span>{copy.step2.appCacheToggle}</span>
+                          {appCacheTotalBytes > 0 && (
+                            <span className="text-[10px] text-[var(--color-muted,#475E7A)] tabular-nums">
+                              (<BidiBytes bytes={appCacheTotalBytes} lang={language} />)
+                            </span>
+                          )}
+                        </label>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Memory Items */}
                   {fp.memoryItems.length === 0 ? (
                     <p className="text-xs text-[var(--color-muted,#475E7A)]">
                       {copy.step2.noMemoryItems}
@@ -265,46 +578,267 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                       {fp.memoryItems.map((item) => {
                         const checked = selectedSet.has(item.subkey);
+                        const itemEditKey = `${fp.appId}:${item.subkey}`;
+                        const isEditing = editingKey === itemEditKey;
+                        const isCustom = appOverride?.customPaths?.some(
+                          (cp) => cp.subkey === item.subkey || cp.path === item.path
+                        );
+                        const isEdited = Boolean(appOverride?.memoryPathEdits?.[item.subkey]);
+
                         return (
-                          <label
+                          <div
                             key={`${fp.appId}-${item.subkey}`}
-                            className={`flex items-start justify-between gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-colors ${
+                            className={`rounded-xl border p-2.5 space-y-2 transition-colors ${
                               checked
                                 ? 'border-[#00A0FF]/45 bg-[#00A0FF]/[0.06]'
                                 : 'border-[var(--surface-border,#DDE7F3)] hover:bg-slate-500/5'
                             }`}
                           >
-                            <div className="flex items-start gap-2 min-w-0 flex-1">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => toggleSubkey(fp.appId, item.subkey)}
-                                className="mt-0.5 w-4 h-4 accent-[#00A0FF] shrink-0"
-                              />
+                            <div className="flex items-start justify-between gap-2">
+                              <label className="flex items-start gap-2 min-w-0 flex-1 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleSubkey(fp.appId, item.subkey)}
+                                  className="mt-0.5 w-4 h-4 accent-[#00A0FF] shrink-0"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-xs font-semibold text-[var(--color-title,#0E284D)]">
+                                      {item.label}
+                                    </span>
+                                    <Badge variant="neutral" className="text-[10px]">
+                                      {item.subkey}
+                                    </Badge>
+                                    {isCustom && (
+                                      <Badge variant="primary" className="text-[10px]">
+                                        {copy.step2.customBadge}
+                                      </Badge>
+                                    )}
+                                    {isEdited && (
+                                      <Badge variant="warning" className="text-[10px]">
+                                        {copy.step2.editedBadge}
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <p
+                                    dir="ltr"
+                                    className="text-[10px] font-mono text-[var(--color-muted,#475E7A)] truncate mt-0.5 selectable-text"
+                                    title={item.path}
+                                  >
+                                    {item.path}
+                                  </p>
+                                </div>
+                              </label>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <span className="text-[11px] font-bold tabular-nums text-[var(--color-muted,#475E7A)] me-1">
+                                  <BidiBytes bytes={item.sizeBytes} lang={language} />
+                                </span>
+                                {onEditMemoryPath && (
+                                  <button
+                                    type="button"
+                                    onClick={() => startEditItem(fp.appId, item.subkey, item.path)}
+                                    title={copy.step2.editPath}
+                                    aria-label={`${copy.step2.editPath} ${item.label}`}
+                                    className="p-1 rounded-lg text-[var(--color-muted,#475E7A)] hover:text-[var(--color-primary,#00A0FF)] hover:bg-[#00A0FF]/10 transition-colors"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {onExcludeLayerPath && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onExcludeLayerPath(fp.appId, item.path, item.subkey)}
+                                    title={copy.step2.excludePath}
+                                    aria-label={`${copy.step2.excludePath} ${item.label}`}
+                                    className="p-1 rounded-lg text-[var(--color-muted,#475E7A)] hover:text-rose-500 hover:bg-rose-500/10 transition-colors"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {isEditing && (
+                              <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 pt-1 border-t border-[var(--surface-border,#DDE7F3)]">
+                                <Input
+                                  dir="ltr"
+                                  value={editPathValue}
+                                  onChange={(e) => setEditPathValue(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      commitEditItem(fp.appId, item.subkey);
+                                    }
+                                  }}
+                                  placeholder={copy.step2.pathValuePlaceholder}
+                                  className="h-8 text-[11px] font-mono"
+                                />
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() =>
+                                    void browseFolder(editPathValue, (picked) =>
+                                      setEditPathValue(picked)
+                                    )
+                                  }
+                                  title={copy.step1.browseFolder}
+                                >
+                                  <FolderOpen className="w-3.5 h-3.5" />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="primary"
+                                  size="sm"
+                                  onClick={() => commitEditItem(fp.appId, item.subkey)}
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => {
+                                    setEditingKey(null);
+                                    setEditPathValue('');
+                                  }}
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </Button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Per-App Cache Paths (with Exclude) */}
+                  {fp.cachePaths.length > 0 && (
+                    <div
+                      className={`pt-2 border-t border-[var(--surface-border,#DDE7F3)] space-y-1.5 transition-opacity ${
+                        appSel.includeCache ? '' : 'opacity-50'
+                      }`}
+                    >
+                      <p className="text-[11px] font-bold text-[var(--color-muted,#475E7A)]">
+                        {copy.step2.cacheSubTitle} ({fp.cachePaths.length})
+                      </p>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        {fp.cachePaths.map((c) => {
+                          const safety = getSafetyMeta(c.safety, language);
+                          return (
+                            <div
+                              key={`${fp.appId}-cache-${c.id}-${c.path}`}
+                              className="rounded-xl border border-[var(--surface-border,#DDE7F3)] p-2 flex items-center justify-between gap-2"
+                            >
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="text-xs font-semibold text-[var(--color-title,#0E284D)]">
-                                    {item.label}
-                                  </span>
-                                  <Badge variant="neutral" className="text-[10px]">
-                                    {item.subkey}
+                                  <span className="text-xs font-semibold truncate">{c.label}</span>
+                                  <Badge variant={safety.variant} className="text-[10px]">
+                                    {safety.label}
                                   </Badge>
                                 </div>
                                 <p
                                   dir="ltr"
-                                  className="text-[10px] font-mono text-[var(--color-muted,#475E7A)] truncate mt-0.5"
-                                  title={item.path}
+                                  className="text-[10px] font-mono text-[var(--color-muted,#475E7A)] truncate"
+                                  title={c.path}
                                 >
-                                  {item.path}
+                                  {c.path}
                                 </p>
                               </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <Badge variant="neutral" className="tabular-nums text-[10px]">
+                                  <BidiBytes bytes={c.sizeBytes} lang={language} />
+                                </Badge>
+                                {onExcludeLayerPath && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onExcludeLayerPath(fp.appId, c.path)}
+                                    title={copy.step2.excludePath}
+                                    aria-label={`${copy.step2.excludePath} ${c.label}`}
+                                    className="p-1 rounded-lg text-[var(--color-muted,#475E7A)] hover:text-rose-500 hover:bg-rose-500/10 transition-colors"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                            <span className="text-[11px] font-bold tabular-nums text-[var(--color-muted,#475E7A)] shrink-0">
-                              <BidiBytes bytes={item.sizeBytes} lang={language} />
-                            </span>
-                          </label>
-                        );
-                      })}
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Inline Add Custom Memory or Cache Path Form */}
+                  {addingForApp?.appId === fp.appId && (
+                    <div className="rounded-xl border border-[#00A0FF]/40 bg-[#00A0FF]/[0.05] p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+                          {addingForApp.kind === 'memory'
+                            ? copy.step2.addMemoryPath
+                            : copy.step2.addCachePath}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setAddingForApp(null)}
+                          className="p-1 rounded text-[var(--color-muted,#475E7A)] hover:text-[var(--color-title,#0E284D)]"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-[1fr_1.6fr_auto] gap-2 items-center">
+                        <Input
+                          value={newLayerLabel}
+                          onChange={(e) => setNewLayerLabel(e.target.value)}
+                          placeholder={copy.step2.pathLabelPlaceholder}
+                          className="h-9 text-xs"
+                        />
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <Input
+                            dir="ltr"
+                            value={newLayerPath}
+                            onChange={(e) => setNewLayerPath(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                commitAddForm();
+                              }
+                            }}
+                            placeholder={copy.step2.pathValuePlaceholder}
+                            className="h-9 text-xs font-mono"
+                          />
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              void browseFolder(fp.installLocation, (picked) => {
+                                setNewLayerPath(picked);
+                                if (!newLayerLabel.trim()) {
+                                  const seg = picked.split(/[\\/]/).filter(Boolean).pop();
+                                  if (seg) setNewLayerLabel(seg);
+                                }
+                              })
+                            }
+                            title={copy.step1.browseFolder}
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                          </Button>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          disabled={!newLayerPath.trim()}
+                          onClick={commitAddForm}
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>{copy.step1.addBtn}</span>
+                        </Button>
+                      </div>
                     </div>
                   )}
                 </div>

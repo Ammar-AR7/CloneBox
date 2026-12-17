@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
   ArrowRight,
@@ -13,16 +13,29 @@ import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
-import type { JobProgressEvent, PackConfig, PackOutputMode, PackResult } from '@/types/clonebox';
+import type {
+  AppFootprintOverride,
+  AppLayerSelection,
+  CustomAppEntry,
+  CustomLayerPath,
+  JobProgressEvent,
+  PackConfig,
+  PackOutputMode,
+  PackResult,
+} from '@/types/clonebox';
 import { StepComponents } from './StepComponents';
 import { StepLayers } from './StepLayers';
 import { StepSecurity } from './StepSecurity';
 import { StepProgress } from './StepProgress';
 import {
+  applyFootprintOverride,
+  buildFallbackCompressionEstimate,
   clearPackHandoff,
+  computePackRequiredOutputBytes,
   DEFAULT_EXCLUSION_GLOBS,
   getPackCopy,
   joinWindowsPath,
+  matchDriveForPath,
   peekPackHandoff,
   sanitizePackageName,
 } from './utils';
@@ -33,6 +46,7 @@ export const PackPage: React.FC = () => {
   const t = getTranslations(language);
   const copy = getPackCopy(language);
   const addToast = useJobStore((s) => s.addToast);
+  const queryClient = useQueryClient();
   const globalActiveJob = useJobStore((s) => s.activeJob);
   const recentJobs = useJobStore((s) => s.recentJobs);
   const packSession = useJobStore((s) => s.packSession ?? null);
@@ -82,7 +96,15 @@ export const PackPage: React.FC = () => {
     initialHandoff?.mode !== 'memory_only'
   );
   const [selectedMemorySubkeys, setSelectedMemorySubkeys] = useState<Record<string, string[]>>({});
+  const [appLayerSelections, setAppLayerSelections] = useState<Record<string, AppLayerSelection>>(
+    {}
+  );
   const [exclusionGlobs, setExclusionGlobs] = useState<string[]>(DEFAULT_EXCLUSION_GLOBS);
+  const [footprintOverrides, setFootprintOverrides] = useState<
+    Record<string, AppFootprintOverride>
+  >({});
+  const [measuredPathSizes, setMeasuredPathSizes] = useState<Record<string, number>>({});
+  const [savingOverrideAppId, setSavingOverrideAppId] = useState<string | null>(null);
 
   // Step 3 state
   const [packageName, setPackageName] = useState<string>('clonebox-bundle');
@@ -128,9 +150,36 @@ export const PackPage: React.FC = () => {
     queryFn: () => cloneboxApi.scanDevStacks(),
   });
 
+  const drivesQuery = useQuery({
+    queryKey: ['pack', 'system-drives'],
+    queryFn: async () => (await cloneboxApi.getSystemDrives()) ?? [],
+    staleTime: 30_000,
+    retry: false,
+  });
+
   const installedApps = appsQuery.data ?? [];
   const devStacks = stacksQuery.data ?? [];
+  const drives = Array.isArray(drivesQuery.data) ? drivesQuery.data : [];
   const vaultDir = settingsQuery.data?.vaultDir || '';
+
+  const addCustomAppMutation = useMutation({
+    mutationFn: (app: CustomAppEntry) => cloneboxApi.addCustomApp({ app }),
+    onSuccess: (updated, app) => {
+      queryClient.setQueryData(['explorer', 'installed-apps'], updated);
+      setSelectedAppIds((prev) => (prev.includes(app.id) ? prev : [...prev, app.id]));
+      addToast({
+        title: language === 'ar' ? 'تمت إضافة البرنامج وتحديده للتغليف' : 'App/Game added and selected',
+        variant: 'success',
+      });
+    },
+    onError: (err) => {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    },
+  });
 
   // Seed settings defaults once loaded
   useEffect(() => {
@@ -154,6 +203,12 @@ export const PackPage: React.FC = () => {
       const ext = outputMode === 'exe_only' ? 'exe' : 'clonebox';
       const fileName = `${sanitizePackageName(packageName)}.${ext}`;
       setOutputPath(joinWindowsPath(settings.vaultDir, fileName));
+    }
+    if (settings.appPathOverrides) {
+      setFootprintOverrides((prev) => ({
+        ...settings.appPathOverrides,
+        ...prev,
+      }));
     }
   }, [settingsQuery.data, packageName, outputMode]);
 
@@ -209,9 +264,171 @@ export const PackPage: React.FC = () => {
     staleTime: 1000 * 60 * 3,
   });
 
-  const footprints = footprintQuery.data ?? [];
+  const rawFootprints = footprintQuery.data ?? [];
 
-  // Initialize default memory subkeys for newly inspected apps
+  const footprints = useMemo(
+    () =>
+      rawFootprints.map((fp) =>
+        applyFootprintOverride(fp, footprintOverrides[fp.appId], measuredPathSizes)
+      ),
+    [rawFootprints, footprintOverrides, measuredPathSizes]
+  );
+
+  const measureAndStorePathSize = (targetPath: string) => {
+    const clean = targetPath.trim();
+    if (!clean) return;
+    void cloneboxApi
+      .measurePathSize({ path: clean })
+      .then((bytes) => {
+        if (Number.isFinite(bytes)) {
+          setMeasuredPathSizes((prev) => ({ ...prev, [clean]: bytes }));
+        }
+      })
+      .catch(() => {});
+  };
+
+  const getOrInitOverride = (
+    prev: Record<string, AppFootprintOverride>,
+    appId: string
+  ): AppFootprintOverride =>
+    prev[appId] ?? {
+      memoryPathEdits: {},
+      customPaths: [],
+      excludedPaths: [],
+    };
+
+  const handleEditMemoryPath = (appId: string, subkey: string, nextPath: string) => {
+    const clean = nextPath.trim();
+    if (!clean) return;
+    setFootprintOverrides((prev) => {
+      const curr = getOrInitOverride(prev, appId);
+      const customIdx = curr.customPaths.findIndex((c) => c.subkey === subkey);
+      if (customIdx >= 0) {
+        const nextCustom = curr.customPaths.map((c, idx) =>
+          idx === customIdx ? { ...c, path: clean } : c
+        );
+        return {
+          ...prev,
+          [appId]: { ...curr, customPaths: nextCustom },
+        };
+      }
+      return {
+        ...prev,
+        [appId]: {
+          ...curr,
+          memoryPathEdits: { ...curr.memoryPathEdits, [subkey]: clean },
+        },
+      };
+    });
+    measureAndStorePathSize(clean);
+  };
+
+  const handleExcludeLayerPath = (appId: string, path: string, subkey?: string) => {
+    const clean = path.trim();
+    setFootprintOverrides((prev) => {
+      const curr = getOrInitOverride(prev, appId);
+      const isCustom = curr.customPaths.some(
+        (cp) =>
+          (subkey && cp.subkey === subkey) ||
+          cp.path.trim().toLowerCase() === clean.toLowerCase()
+      );
+      if (isCustom) {
+        return {
+          ...prev,
+          [appId]: {
+            ...curr,
+            customPaths: curr.customPaths.filter(
+              (cp) =>
+                !(subkey && cp.subkey === subkey) &&
+                cp.path.trim().toLowerCase() !== clean.toLowerCase()
+            ),
+          },
+        };
+      }
+      const alreadyExcluded = curr.excludedPaths.some(
+        (p) => p.trim().toLowerCase() === clean.toLowerCase()
+      );
+      return {
+        ...prev,
+        [appId]: {
+          ...curr,
+          excludedPaths: alreadyExcluded ? curr.excludedPaths : [...curr.excludedPaths, clean],
+        },
+      };
+    });
+    if (subkey) {
+      setSelectedMemorySubkeys((prev) => ({
+        ...prev,
+        [appId]: (prev[appId] ?? []).filter((s) => s !== subkey),
+      }));
+    }
+  };
+
+  const handleAddCustomLayerPath = (appId: string, item: CustomLayerPath) => {
+    const subkey = item.subkey || `custom_${Date.now().toString(36)}`;
+    const nextItem: CustomLayerPath = { ...item, subkey };
+    setFootprintOverrides((prev) => {
+      const curr = getOrInitOverride(prev, appId);
+      return {
+        ...prev,
+        [appId]: {
+          ...curr,
+          customPaths: [...curr.customPaths, nextItem],
+        },
+      };
+    });
+    if (nextItem.kind === 'memory') {
+      setSelectedMemorySubkeys((prev) => {
+        const list = prev[appId] ?? [];
+        if (list.includes(subkey)) return prev;
+        return { ...prev, [appId]: [...list, subkey] };
+      });
+    }
+    measureAndStorePathSize(nextItem.path);
+  };
+
+  const handleRestoreExcludedPaths = (appId: string) => {
+    setFootprintOverrides((prev) => {
+      const curr = getOrInitOverride(prev, appId);
+      return {
+        ...prev,
+        [appId]: { ...curr, excludedPaths: [] },
+      };
+    });
+  };
+
+  const handleSaveAppPathOverride = async (appId: string) => {
+    const overrideConfig = footprintOverrides[appId] ?? {
+      memoryPathEdits: {},
+      customPaths: [],
+      excludedPaths: [],
+    };
+    setSavingOverrideAppId(appId);
+    try {
+      const updatedFp = await cloneboxApi.saveAppPathOverride({ appId, overrideConfig });
+      queryClient.setQueryData(
+        ['pack', 'footprint', effectiveAppIds],
+        (prev: typeof rawFootprints | undefined) => {
+          if (!prev) return prev;
+          return prev.map((item) => (item.appId === appId ? updatedFp : item));
+        }
+      );
+      addToast({
+        title: language === 'ar' ? 'تم حفظ تعديلات المسارات' : 'Path overrides saved',
+        variant: 'success',
+      });
+    } catch (err) {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setSavingOverrideAppId(null);
+    }
+  };
+
+  // Initialize default memory subkeys and per-app layer selections for newly inspected apps
   useEffect(() => {
     if (footprints.length === 0) return;
     setSelectedMemorySubkeys((prev) => {
@@ -227,7 +444,23 @@ export const PackPage: React.FC = () => {
       }
       return changed ? next : prev;
     });
-  }, [footprints, handoffMode]);
+    setAppLayerSelections((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const fp of footprints) {
+        if (!(fp.appId in next)) {
+          changed = true;
+          next[fp.appId] = {
+            includeRuntime,
+            includeCache,
+            includeRegistry: true,
+            includeShortcuts: includeRuntime,
+          };
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [footprints, handoffMode, includeRuntime, includeCache]);
 
   // Listen to live progress events directly so we also catch final done/cancelled events
   useEffect(() => {
@@ -249,28 +482,34 @@ export const PackPage: React.FC = () => {
   const targetPathsForGuard = useMemo(() => {
     const set = new Set<string>(extraPaths);
     for (const fp of footprints) {
-      if (includeRuntime && fp.installLocation) set.add(fp.installLocation);
+      const sel = appLayerSelections[fp.appId];
+      const appRuntime = sel?.includeRuntime ?? includeRuntime;
+      const appCache = sel?.includeCache ?? includeCache;
+      if (appRuntime && fp.installLocation) set.add(fp.installLocation);
       const selectedSubs = new Set(selectedMemorySubkeys[fp.appId] ?? []);
       for (const mem of fp.memoryItems) {
         if (selectedSubs.has(mem.subkey) && mem.path) {
           set.add(mem.path);
         }
       }
-      if (includeCache) {
+      if (appCache) {
         for (const c of fp.cachePaths) {
           if (c.path) set.add(c.path);
         }
       }
     }
     return Array.from(set);
-  }, [footprints, extraPaths, includeRuntime, includeCache, selectedMemorySubkeys]);
+  }, [footprints, extraPaths, includeRuntime, includeCache, selectedMemorySubkeys, appLayerSelections]);
 
   const uncompressedBreakdown = useMemo(() => {
     let runtimeBytes = 0;
     let memoryBytes = 0;
     let cacheBytes = 0;
     for (const fp of footprints) {
-      if (includeRuntime) {
+      const sel = appLayerSelections[fp.appId];
+      const appRuntime = sel?.includeRuntime ?? includeRuntime;
+      const appCache = sel?.includeCache ?? includeCache;
+      if (appRuntime) {
         runtimeBytes += fp.runtimeSizeBytes || 0;
       }
       const selectedSubs = new Set(selectedMemorySubkeys[fp.appId] ?? []);
@@ -279,7 +518,7 @@ export const PackPage: React.FC = () => {
           memoryBytes += mem.sizeBytes || 0;
         }
       }
-      if (includeCache) {
+      if (appCache) {
         for (const c of fp.cachePaths) {
           cacheBytes += c.sizeBytes || 0;
         }
@@ -287,7 +526,7 @@ export const PackPage: React.FC = () => {
     }
     const totalBytes = runtimeBytes + memoryBytes + cacheBytes;
     return { totalBytes, runtimeBytes, memoryBytes, cacheBytes };
-  }, [footprints, includeRuntime, selectedMemorySubkeys, includeCache]);
+  }, [footprints, includeRuntime, selectedMemorySubkeys, includeCache, appLayerSelections]);
 
   const isPackRunning = Boolean(packSession?.inProgress) || globalActiveJob?.jobType === 'pack';
   const packResult: PackResult | null = packSession?.result ?? null;
@@ -322,13 +561,56 @@ export const PackPage: React.FC = () => {
   const canGoStep2 = selectedAppIds.length > 0 || extraPaths.length > 0;
   const isPasswordInvalid =
     encryptWithPassword && (password.trim().length === 0 || password !== confirmPassword);
+
+  const estimatedRequiredOutputBytes = useMemo(() => {
+    const estArchive = buildFallbackCompressionEstimate({
+      totalBytes: uncompressedBreakdown.totalBytes,
+      runtimeBytes: uncompressedBreakdown.runtimeBytes,
+      memoryBytes: uncompressedBreakdown.memoryBytes,
+      cacheBytes: uncompressedBreakdown.cacheBytes,
+      level: compressionLevel,
+      encrypted: encryptWithPassword,
+      exportSfx: exportSfxExe,
+    }).selected.estimatedOutputBytes;
+    return computePackRequiredOutputBytes({
+      estimatedArchiveBytes: estArchive,
+      outputMode,
+    });
+  }, [uncompressedBreakdown, compressionLevel, encryptWithPassword, exportSfxExe, outputMode]);
+
+  const matchedOutputDrive = useMemo(
+    () => matchDriveForPath(outputPath, drives),
+    [outputPath, drives]
+  );
+
+  const hasInsufficientDriveSpace = Boolean(
+    matchedOutputDrive &&
+      Number.isFinite(matchedOutputDrive.freeBytes) &&
+      matchedOutputDrive.freeBytes < estimatedRequiredOutputBytes
+  );
+
   const canStartPack =
     canGoStep2 &&
     packageName.trim().length > 0 &&
     outputPath.trim().length > 0 &&
-    !isPasswordInvalid;
+    !isPasswordInvalid &&
+    !hasInsufficientDriveSpace;
 
   const startPacking = () => {
+    if (hasInsufficientDriveSpace) {
+      addToast({
+        title:
+          language === 'ar'
+            ? 'مساحة القرص غير كافية في المسار المحدد'
+            : 'Insufficient free space on target drive',
+        description:
+          language === 'ar'
+            ? 'اختر قرصاً بمساحة حرة أكبر أو حرّر مساحة قبل بدء التغليف.'
+            : 'Pick a drive with more free space or free up disk space before packing.',
+        variant: 'danger',
+      });
+      return;
+    }
     if (!canStartPack) {
       addToast({
         title: t.common.error,
@@ -336,6 +618,33 @@ export const PackPage: React.FC = () => {
         variant: 'warning',
       });
       return;
+    }
+
+    const activeOverrides: Record<string, AppFootprintOverride> = {};
+    for (const [id, ov] of Object.entries(footprintOverrides)) {
+      if (
+        Object.keys(ov.memoryPathEdits ?? {}).length > 0 ||
+        (ov.customPaths ?? []).length > 0 ||
+        (ov.excludedPaths ?? []).length > 0
+      ) {
+        activeOverrides[id] = ov;
+      }
+    }
+
+    const resolvedAppLayerSelections: Record<string, AppLayerSelection> = {};
+    for (const appId of effectiveAppIds) {
+      const baseSel = appLayerSelections[appId];
+      resolvedAppLayerSelections[appId] = {
+        includeRuntime: baseSel?.includeRuntime ?? includeRuntime,
+        includeCache: baseSel?.includeCache ?? includeCache,
+        includeRegistry: baseSel?.includeRegistry ?? true,
+        includeShortcuts: baseSel?.includeShortcuts ?? (baseSel?.includeRuntime ?? includeRuntime),
+        ...(selectedMemorySubkeys[appId] !== undefined
+          ? { selectedMemorySubkeys: selectedMemorySubkeys[appId] }
+          : baseSel?.selectedMemorySubkeys !== undefined
+            ? { selectedMemorySubkeys: baseSel.selectedMemorySubkeys }
+            : {}),
+      };
     }
 
     const config: PackConfig = {
@@ -355,6 +664,12 @@ export const PackPage: React.FC = () => {
       outputMode,
       exclusionGlobs,
       includeRuntimeSnapshot,
+      ...(Object.keys(activeOverrides).length > 0
+        ? { footprintOverrides: activeOverrides }
+        : {}),
+      ...(Object.keys(resolvedAppLayerSelections).length > 0
+        ? { appLayerSelections: resolvedAppLayerSelections }
+        : {}),
     };
 
     setLocalProgress(null);
@@ -507,6 +822,10 @@ export const PackPage: React.FC = () => {
           installedApps={installedApps}
           devStacks={devStacks}
           isLoadingCatalog={appsQuery.isPending || stacksQuery.isPending}
+          onAddCustomApp={async (app) => {
+            await addCustomAppMutation.mutateAsync(app);
+          }}
+          isAddingCustomApp={addCustomAppMutation.isPending}
         />
       )}
 
@@ -517,11 +836,45 @@ export const PackPage: React.FC = () => {
           includeRuntime={includeRuntime}
           onChangeIncludeRuntime={(v) => {
             setIncludeRuntime(v);
+            setAppLayerSelections((prev) => {
+              const next: Record<string, AppLayerSelection> = {};
+              const allIds = new Set([...effectiveAppIds, ...Object.keys(prev)]);
+              for (const id of allIds) {
+                const cur = prev[id];
+                next[id] = {
+                  includeRuntime: v,
+                  includeCache: cur?.includeCache ?? includeCache,
+                  includeRegistry: cur?.includeRegistry ?? true,
+                  includeShortcuts: v,
+                  ...(cur?.selectedMemorySubkeys !== undefined
+                    ? { selectedMemorySubkeys: cur.selectedMemorySubkeys }
+                    : {}),
+                };
+              }
+              return next;
+            });
             setHandoffMode(v || includeCache ? 'full' : 'memory_only');
           }}
           includeCache={includeCache}
           onChangeIncludeCache={(v) => {
             setIncludeCache(v);
+            setAppLayerSelections((prev) => {
+              const next: Record<string, AppLayerSelection> = {};
+              const allIds = new Set([...effectiveAppIds, ...Object.keys(prev)]);
+              for (const id of allIds) {
+                const cur = prev[id];
+                next[id] = {
+                  includeRuntime: cur?.includeRuntime ?? includeRuntime,
+                  includeCache: v,
+                  includeRegistry: cur?.includeRegistry ?? true,
+                  includeShortcuts: cur?.includeShortcuts ?? (cur?.includeRuntime ?? includeRuntime),
+                  ...(cur?.selectedMemorySubkeys !== undefined
+                    ? { selectedMemorySubkeys: cur.selectedMemorySubkeys }
+                    : {}),
+                };
+              }
+              return next;
+            });
             setHandoffMode(includeRuntime || v ? 'full' : 'memory_only');
           }}
           includeLinkedComponents={includeLinkedComponents}
@@ -530,9 +883,20 @@ export const PackPage: React.FC = () => {
           onChangeIncludeSnapshot={setIncludeRuntimeSnapshot}
           selectedMemorySubkeys={selectedMemorySubkeys}
           onChangeSelectedMemorySubkeys={setSelectedMemorySubkeys}
+          appLayerSelections={appLayerSelections}
+          onChangeAppLayerSelection={(appId, nextSel) =>
+            setAppLayerSelections((prev) => ({ ...prev, [appId]: nextSel }))
+          }
           exclusionGlobs={exclusionGlobs}
           onChangeExclusionGlobs={setExclusionGlobs}
           compressionLevel={compressionLevel}
+          footprintOverrides={footprintOverrides}
+          onEditMemoryPath={handleEditMemoryPath}
+          onExcludeLayerPath={handleExcludeLayerPath}
+          onAddCustomLayerPath={handleAddCustomLayerPath}
+          onRestoreExcludedPaths={handleRestoreExcludedPaths}
+          onSaveAppPathOverride={handleSaveAppPathOverride}
+          savingOverrideAppId={savingOverrideAppId}
         />
       )}
 
@@ -554,6 +918,7 @@ export const PackPage: React.FC = () => {
           onChangeOutputMode={handleOutputModeChange}
           targetPathsForGuard={targetPathsForGuard}
           uncompressedBreakdown={uncompressedBreakdown}
+          drives={drives}
         />
       )}
 

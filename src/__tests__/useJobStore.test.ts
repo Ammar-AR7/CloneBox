@@ -29,6 +29,7 @@ describe('useJobStore', () => {
       restoreSession: null,
       cancellingJobId: null,
       pendingElevationArgs: null,
+      jobStartedAtMs: {},
     });
   });
 
@@ -231,5 +232,40 @@ describe('useJobStore', () => {
     expect(useJobStore.getState().pendingElevationArgs).toEqual(['D:\\Vault\\bundle.clonebox']);
     store.clearElevationRequest();
     expect(useJobStore.getState().pendingElevationArgs).toBeNull();
+  });
+
+  it('stamps startedAtMs on packSession/restoreSession and preserves parent start time for nested -sfx jobs', () => {
+    const store = useJobStore.getState();
+
+    const fixedStart = Date.now() - 45_000;
+    store.setPackSession({
+      inProgress: true,
+      packageName: 'bundle',
+      outputPath: 'D:\\Vault\\bundle.clonebox',
+      result: null,
+      error: null,
+      startedAtMs: fixedStart,
+    });
+    expect(useJobStore.getState().packSession?.startedAtMs).toBe(fixedStart);
+
+    // Calling setPackSession again while inProgress preserves initial startedAtMs
+    store.setPackSession({
+      inProgress: true,
+      packageName: 'bundle',
+      outputPath: 'D:\\Vault\\bundle.clonebox',
+      result: null,
+      error: null,
+    });
+    expect(useJobStore.getState().packSession?.startedAtMs).toBe(fixedStart);
+
+    // Active pack job + nested -sfx subjob inherit parent startedAtMs
+    store.updateJobProgress(makeJobEvent({ jobId: 'pack-99', jobType: 'pack', percent: 50 }));
+    store.updateJobProgress(makeJobEvent({ jobId: 'pack-99-sfx', jobType: 'sfx', percent: 80 }));
+    expect(useJobStore.getState().jobStartedAtMs['pack-99']).toBe(fixedStart);
+    expect(useJobStore.getState().jobStartedAtMs['pack-99-sfx']).toBe(fixedStart);
+
+    // Done clears jobStartedAtMs entry
+    store.updateJobProgress(makeJobEvent({ jobId: 'pack-99-sfx', jobType: 'sfx', done: true, percent: 100 }));
+    expect(useJobStore.getState().jobStartedAtMs['pack-99-sfx']).toBeUndefined();
   });
 });

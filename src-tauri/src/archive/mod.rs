@@ -691,6 +691,8 @@ mod tests {
             output_mode: None,
             exclusion_globs: vec!["*.tmp".to_string(), "**/Crashpad/**".to_string()],
             include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
         };
 
         let pack_res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack succeeds");
@@ -742,6 +744,7 @@ mod tests {
             update_env: false,
             rebuild_shortcuts: false,
             run_health_checks: false,
+            app_layer_selections: HashMap::new(),
         };
 
         // Mutate original settings.json so we prove restore actually overwrote & remapped it from archive
@@ -784,6 +787,8 @@ mod tests {
             output_mode: None,
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).unwrap();
 
@@ -813,6 +818,7 @@ mod tests {
             update_env: false,
             rebuild_shortcuts: false,
             run_health_checks: false,
+            app_layer_selections: HashMap::new(),
         };
 
         let res = restore_bundle_sync(&restore_cfg, None, None).unwrap();
@@ -852,6 +858,8 @@ mod tests {
             output_mode: None,
             exclusion_globs: vec!["*.tmp".to_string(), "**/Crashpad/**".to_string()],
             include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).unwrap();
 
@@ -880,6 +888,7 @@ mod tests {
             update_env: false,
             rebuild_shortcuts: false,
             run_health_checks: false,
+            app_layer_selections: HashMap::new(),
         };
 
         let hook = || Err("Simulated mid-restore failure".to_string());
@@ -927,6 +936,8 @@ mod tests {
             output_mode: None,
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[], None, None).unwrap();
 
@@ -975,6 +986,8 @@ mod tests {
             output_mode: None,
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[], None, None).unwrap();
 
@@ -995,6 +1008,7 @@ mod tests {
             update_env: false,
             rebuild_shortcuts: false,
             run_health_checks: false,
+            app_layer_selections: HashMap::new(),
         })
         .expect("preflight ok");
         assert!(preflight.arch_compatible);
@@ -1140,6 +1154,8 @@ mod tests {
             output_mode: Some(crate::models::PackOutputMode::ExeOnly),
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
         };
 
         let res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("exe-only pack succeeds");
@@ -1237,6 +1253,8 @@ mod tests {
             output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack reloc bundle");
 
@@ -1272,6 +1290,7 @@ mod tests {
             update_env: true,
             rebuild_shortcuts: false,
             run_health_checks: false,
+            app_layer_selections: HashMap::new(),
         };
 
         let res = restore_bundle_sync(&restore_cfg, None, None).expect("reloc restore ok");
@@ -1359,6 +1378,8 @@ mod tests {
             output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
             exclusion_globs: Vec::new(),
             include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack fdm bundle");
 
@@ -1385,6 +1406,7 @@ mod tests {
             update_env: false,
             rebuild_shortcuts: false,
             run_health_checks: false,
+            app_layer_selections: HashMap::new(),
         };
         let res = restore_bundle_sync(&restore_no_cache, None, None).expect("restore without cache");
         assert!(res.success, "restore failed: {:?}", res.error);
@@ -1395,5 +1417,1173 @@ mod tests {
             !cache_dir.join("thumb.cache").exists(),
             "cache file must NOT be leaked inside memory block when include_cache=false"
         );
+    }
+
+    #[test]
+    fn pack_applies_footprint_overrides_and_isolates_in_folder_saves() {
+        let tmp = TempDirGuard::new("overrides_infolder_saves");
+        let game_dir = tmp.0.join("Games/MyGame");
+        let save_dir = game_dir.join("TENOKE").join("storage");
+        let wrong_mem = tmp.0.join("WrongMem");
+        let orig_edit_src = tmp.0.join("OrigMem");
+        let edited_mem = tmp.0.join("EditedMem");
+        let custom_mem = tmp.0.join("SavedGames/MyGame");
+        let custom_cache = tmp.0.join("ShaderCache/MyGame");
+
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::create_dir_all(&wrong_mem).unwrap();
+        fs::create_dir_all(&orig_edit_src).unwrap();
+        fs::create_dir_all(&edited_mem).unwrap();
+        fs::create_dir_all(&custom_mem).unwrap();
+        fs::create_dir_all(&custom_cache).unwrap();
+
+        fs::write(game_dir.join("game.exe"), b"GAME_BINARY_BYTES").unwrap();
+        fs::write(save_dir.join("slot1.sav"), b"IN_FOLDER_SAVE_DATA").unwrap();
+        fs::write(wrong_mem.join("junk.dat"), b"SHOULD_BE_EXCLUDED").unwrap();
+        fs::write(orig_edit_src.join("old.cfg"), b"OLD").unwrap();
+        fs::write(edited_mem.join("user.cfg"), b"NEW_EDITED_CFG").unwrap();
+        fs::write(custom_mem.join("profile.sav"), b"CUSTOM_MEMORY_SAVE").unwrap();
+        fs::write(custom_cache.join("dx.cache"), b"CUSTOM_SHADER_CACHE").unwrap();
+
+        let fp = AppFootprint {
+            app_id: "my_game".to_string(),
+            app_name: "My Game".to_string(),
+            version: Some("1.0".to_string()),
+            icon_base64: None,
+            install_location: Some(game_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 17,
+            memory_items: vec![
+                MemorySubItem {
+                    subkey: "InFolder_tenoke".to_string(),
+                    label: "TENOKE Saves".to_string(),
+                    path: save_dir.to_string_lossy().to_string(),
+                    size_bytes: 19,
+                    selected_by_default: true,
+                },
+                MemorySubItem {
+                    subkey: "WrongAuto".to_string(),
+                    label: "Wrong Auto".to_string(),
+                    path: wrong_mem.to_string_lossy().to_string(),
+                    size_bytes: 18,
+                    selected_by_default: true,
+                },
+                MemorySubItem {
+                    subkey: "ConfigDir".to_string(),
+                    label: "Config Dir".to_string(),
+                    path: orig_edit_src.to_string_lossy().to_string(),
+                    size_bytes: 3,
+                    selected_by_default: true,
+                },
+            ],
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 57,
+            relocation_items: Vec::new(),
+        };
+
+        let mut memory_path_edits = HashMap::new();
+        memory_path_edits.insert(
+            "ConfigDir".to_string(),
+            edited_mem.to_string_lossy().to_string(),
+        );
+
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "my_game".to_string(),
+            crate::models::AppFootprintOverride {
+                memory_path_edits,
+                custom_paths: vec![
+                    crate::models::CustomLayerPath {
+                        subkey: Some("Custom_SavedGames".to_string()),
+                        label: "Custom Saved Games".to_string(),
+                        path: custom_mem.to_string_lossy().to_string(),
+                        kind: "memory".to_string(),
+                    },
+                    crate::models::CustomLayerPath {
+                        subkey: Some("custom_shaders".to_string()),
+                        label: "Shader Cache".to_string(),
+                        path: custom_cache.to_string_lossy().to_string(),
+                        kind: "cache".to_string(),
+                    },
+                ],
+                excluded_paths: vec![wrong_mem.to_string_lossy().to_string()],
+            },
+        );
+
+        let pkg_path = tmp.0.join("my_game.clonebox");
+        let pack_cfg = PackConfig {
+            package_name: "MyGameBundle".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["my_game".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: true,
+            include_linked_components: false,
+            compression_level: 6,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: overrides,
+            app_layer_selections: HashMap::new(),
+        };
+
+        pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack game with overrides");
+
+        let insp = inspect_package_sync(&pkg_path.to_string_lossy(), None).expect("inspect");
+        assert!(insp.blocks.iter().any(|b| b.key == "my_game.runtime"));
+        assert!(insp
+            .blocks
+            .iter()
+            .any(|b| b.key == "my_game.memory.InFolder_tenoke"));
+        assert!(insp
+            .blocks
+            .iter()
+            .any(|b| b.key == "my_game.memory.ConfigDir"));
+        assert!(insp
+            .blocks
+            .iter()
+            .any(|b| b.key == "my_game.memory.Custom_SavedGames"));
+        assert!(insp.blocks.iter().any(|b| b.key == "my_game.cache"));
+        assert!(
+            !insp
+                .blocks
+                .iter()
+                .any(|b| b.key == "my_game.memory.WrongAuto"),
+            "excluded memory subkey must not be packed"
+        );
+
+        // Verify runtime block does NOT contain TENOKE/storage/slot1.sav (no duplicate bytes!)
+        let mut raw_file = File::open(&pkg_path).unwrap();
+        let (header, index) = format::read_archive_metadata(&mut raw_file).unwrap();
+        let rt_idx = index
+            .blocks
+            .iter()
+            .position(|b| b.key == "my_game.runtime")
+            .unwrap();
+        let rt_plain =
+            format::read_block_verified(&mut raw_file, &header, rt_idx, &index.blocks[rt_idx], None)
+                .unwrap();
+        let rt_entries = format::decode_entries(&rt_plain).unwrap();
+        assert!(rt_entries.iter().any(|e| e.rel_path == "game.exe"));
+        assert!(
+            !rt_entries
+                .iter()
+                .any(|e| e.rel_path.to_ascii_lowercase().contains("slot1.sav")),
+            "in-folder save must be excluded from runtime block"
+        );
+
+        // Wipe originals and test MemoryOnly restore with install_root_override
+        fs::remove_dir_all(&game_dir).unwrap();
+        fs::remove_dir_all(&edited_mem).unwrap();
+        fs::remove_dir_all(&custom_mem).unwrap();
+        fs::remove_dir_all(&custom_cache).unwrap();
+
+        let relocated_game = tmp.0.join("NewDrive/Games/MyGame");
+        let mut install_ov = HashMap::new();
+        install_ov.insert(
+            "my_game".to_string(),
+            relocated_game.to_string_lossy().to_string(),
+        );
+
+        let mem_only_res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: pkg_path.to_string_lossy().to_string(),
+                password: None,
+                mode: RestoreMode::MemoryOnly,
+                selected_app_ids: vec!["my_game".to_string()],
+                include_runtime: false,
+                selected_memory_subkeys: HashMap::new(),
+                include_cache: false,
+                heavy_dir_overrides: HashMap::new(),
+                install_root_overrides: install_ov.clone(),
+                memory_dir_overrides: HashMap::new(),
+                link_relocated_paths: false,
+                conflict_policy: ConflictPolicy::OverwriteWithBackup,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+            },
+            None,
+            None,
+        )
+        .expect("memory_only restore ok");
+        assert!(mem_only_res.success);
+        assert_eq!(
+            fs::read(relocated_game.join("TENOKE/storage/slot1.sav")).unwrap(),
+            b"IN_FOLDER_SAVE_DATA"
+        );
+        assert!(!relocated_game.join("game.exe").exists());
+        assert_eq!(
+            fs::read(edited_mem.join("user.cfg")).unwrap(),
+            b"NEW_EDITED_CFG"
+        );
+        assert_eq!(
+            fs::read(custom_mem.join("profile.sav")).unwrap(),
+            b"CUSTOM_MEMORY_SAVE"
+        );
+        assert!(!custom_cache.join("dx.cache").exists());
+
+        // Full restore restores runtime + cache + memory cleanly
+        let full_res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: pkg_path.to_string_lossy().to_string(),
+                password: None,
+                mode: RestoreMode::Full,
+                selected_app_ids: vec!["my_game".to_string()],
+                include_runtime: true,
+                selected_memory_subkeys: HashMap::new(),
+                include_cache: true,
+                heavy_dir_overrides: HashMap::new(),
+                install_root_overrides: install_ov,
+                memory_dir_overrides: HashMap::new(),
+                link_relocated_paths: false,
+                conflict_policy: ConflictPolicy::OverwriteWithBackup,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+            },
+            None,
+            None,
+        )
+        .expect("full restore ok");
+        assert!(full_res.success);
+        assert_eq!(
+            fs::read(relocated_game.join("game.exe")).unwrap(),
+            b"GAME_BINARY_BYTES"
+        );
+        assert_eq!(
+            fs::read(custom_cache.join("dx.cache")).unwrap(),
+            b"CUSTOM_SHADER_CACHE"
+        );
+
+        // Custom mode: restore only selected memory subkey + cache (no runtime)
+        let custom_dir = tmp.0.join("CustomModeTarget");
+        let mut custom_subkeys = HashMap::new();
+        custom_subkeys.insert("my_game".to_string(), vec!["ConfigDir".to_string()]);
+        let mut custom_mem_ov = HashMap::new();
+        custom_mem_ov.insert(
+            "my_game.ConfigDir".to_string(),
+            custom_dir.join("cfg").to_string_lossy().to_string(),
+        );
+        let mut custom_heavy_ov = HashMap::new();
+        custom_heavy_ov.insert(
+            "custom_shaders".to_string(),
+            custom_dir.join("cache").to_string_lossy().to_string(),
+        );
+        let custom_res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: pkg_path.to_string_lossy().to_string(),
+                password: None,
+                mode: RestoreMode::Custom,
+                selected_app_ids: vec!["my_game".to_string()],
+                include_runtime: false,
+                selected_memory_subkeys: custom_subkeys,
+                include_cache: true,
+                heavy_dir_overrides: custom_heavy_ov.clone(),
+                install_root_overrides: HashMap::new(),
+                memory_dir_overrides: custom_mem_ov,
+                link_relocated_paths: false,
+                conflict_policy: ConflictPolicy::OverwriteWithBackup,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+            },
+            None,
+            None,
+        )
+        .expect("custom restore ok");
+        assert!(custom_res.success);
+        assert_eq!(
+            fs::read(custom_dir.join("cfg/user.cfg")).unwrap(),
+            b"NEW_EDITED_CFG"
+        );
+        assert_eq!(
+            fs::read(custom_dir.join("cache/dx.cache")).unwrap(),
+            b"CUSTOM_SHADER_CACHE"
+        );
+
+        // CacheMerge mode: preserves newer local cache file
+        let mut older_file = File::create(custom_dir.join("cache/dx.cache")).unwrap();
+        older_file.write_all(b"NEWER_LOCAL_CACHE").unwrap();
+        let _ = older_file.set_modified(UNIX_EPOCH + Duration::from_secs(1_900_000_000));
+        let merge_res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: pkg_path.to_string_lossy().to_string(),
+                password: None,
+                mode: RestoreMode::CacheMerge,
+                selected_app_ids: vec!["my_game".to_string()],
+                include_runtime: false,
+                selected_memory_subkeys: HashMap::new(),
+                include_cache: true,
+                heavy_dir_overrides: custom_heavy_ov,
+                install_root_overrides: HashMap::new(),
+                memory_dir_overrides: HashMap::new(),
+                link_relocated_paths: false,
+                conflict_policy: ConflictPolicy::MergeNewer,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+            },
+            None,
+            None,
+        )
+        .expect("cache_merge restore ok");
+        assert!(merge_res.success);
+        assert_eq!(
+            fs::read(custom_dir.join("cache/dx.cache")).unwrap(),
+            b"NEWER_LOCAL_CACHE"
+        );
+    }
+
+    #[test]
+    fn pack_and_restore_tokenizes_saved_games_and_documents_and_supports_memory_overrides() {
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let std_env = tokens::collect_current_standard_env();
+        let sg_root = PathBuf::from(
+            std_env
+                .get("SAVED_GAMES")
+                .expect("SAVED_GAMES present in standard env"),
+        );
+        let docs_root = PathBuf::from(
+            std_env
+                .get("DOCUMENTS")
+                .expect("DOCUMENTS present in standard env"),
+        );
+        let locallow_root = PathBuf::from(
+            std_env
+                .get("LOCALAPPDATA_LOW")
+                .expect("LOCALAPPDATA_LOW present in standard env"),
+        );
+
+        let uid = uuid::Uuid::new_v4().to_string();
+        let sg_dir = sg_root.join(format!("_cbx_test_{}", uid));
+        let docs_dir = docs_root.join(format!("_cbx_test_{}", uid));
+        let locallow_dir = locallow_root.join(format!("_cbx_test_{}", uid));
+        fs::create_dir_all(&sg_dir).unwrap();
+        let _sg_guard = CleanupDir(sg_dir.clone());
+        fs::create_dir_all(&docs_dir).unwrap();
+        let _docs_guard = CleanupDir(docs_dir.clone());
+        fs::create_dir_all(&locallow_dir).unwrap();
+        let _ll_guard = CleanupDir(locallow_dir.clone());
+
+        fs::write(sg_dir.join("save0.dat"), b"SAVED_GAMES_PAYLOAD").unwrap();
+        fs::write(
+            docs_dir.join("game.ini"),
+            format!("SaveDir={}\n", sg_dir.display()).as_bytes(),
+        )
+        .unwrap();
+        fs::write(locallow_dir.join("unity.prefs"), b"LOCALLOW_PAYLOAD").unwrap();
+
+        let tmp = TempDirGuard::new("sg_docs_tokens");
+        let pkg_path = tmp.0.join("sg_docs.clonebox");
+
+        let fp = AppFootprint {
+            app_id: "sg_game".to_string(),
+            app_name: "SavedGames Game".to_string(),
+            version: Some("1.0".to_string()),
+            icon_base64: None,
+            install_location: None,
+            runtime_size_bytes: 0,
+            memory_items: vec![
+                MemorySubItem {
+                    subkey: "SavedGames_sg".to_string(),
+                    label: "Saved Games".to_string(),
+                    path: sg_dir.to_string_lossy().to_string(),
+                    size_bytes: 19,
+                    selected_by_default: true,
+                },
+                MemorySubItem {
+                    subkey: "Documents_sg".to_string(),
+                    label: "Documents".to_string(),
+                    path: docs_dir.to_string_lossy().to_string(),
+                    size_bytes: 32,
+                    selected_by_default: true,
+                },
+                MemorySubItem {
+                    subkey: "LocalLow_sg".to_string(),
+                    label: "LocalLow".to_string(),
+                    path: locallow_dir.to_string_lossy().to_string(),
+                    size_bytes: 16,
+                    selected_by_default: true,
+                },
+            ],
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 67,
+            relocation_items: Vec::new(),
+        };
+
+        let pack_cfg = PackConfig {
+            package_name: "SavedGamesBundle".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["sg_game".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: false,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 6,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+        };
+        pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack sg/docs bundle");
+
+        // Verify stored archive manifest + block root metadata contain portable tokens (not raw machine paths)
+        let mut raw_file = File::open(&pkg_path).unwrap();
+        let (header, index) = format::read_archive_metadata(&mut raw_file).unwrap();
+        let man_idx = index
+            .blocks
+            .iter()
+            .position(|b| b.layer == "manifest")
+            .unwrap();
+        let man_bytes =
+            format::read_block_verified(&mut raw_file, &header, man_idx, &index.blocks[man_idx], None)
+                .unwrap();
+        let raw_manifest: crate::models::PackageManifest =
+            serde_json::from_slice(&man_bytes).unwrap();
+        let raw_mem_paths = &raw_manifest.apps[0].memory_paths;
+        assert!(
+            raw_mem_paths
+                .iter()
+                .any(|m| m.subkey == "SavedGames_sg" && m.path.starts_with("{{SAVED_GAMES}}")),
+            "expected {{{{SAVED_GAMES}}}} token in stored manifest memory_paths: {:?}",
+            raw_mem_paths
+        );
+        assert!(
+            raw_mem_paths
+                .iter()
+                .any(|m| m.subkey == "Documents_sg" && m.path.starts_with("{{DOCUMENTS}}")),
+            "expected {{{{DOCUMENTS}}}} token in stored manifest memory_paths: {:?}",
+            raw_mem_paths
+        );
+        assert!(
+            raw_mem_paths
+                .iter()
+                .any(|m| m.subkey == "LocalLow_sg" && m.path.starts_with("{{LOCALAPPDATA_LOW}}")),
+            "expected {{{{LOCALAPPDATA_LOW}}}} token in stored manifest memory_paths: {:?}",
+            raw_mem_paths
+        );
+
+        let docs_blk_idx = index
+            .blocks
+            .iter()
+            .position(|b| b.key == "sg_game.memory.Documents_sg")
+            .unwrap();
+        let docs_blk_bytes = format::read_block_verified(
+            &mut raw_file,
+            &header,
+            docs_blk_idx,
+            &index.blocks[docs_blk_idx],
+            None,
+        )
+        .unwrap();
+        let docs_entries = format::decode_entries(&docs_blk_bytes).unwrap();
+        let docs_ini = docs_entries
+            .iter()
+            .find(|e| e.rel_path == "game.ini")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&docs_ini.data).contains("SaveDir={{SAVED_GAMES}}\\"),
+            "expected tokenized Saved Games path in game.ini: {}",
+            String::from_utf8_lossy(&docs_ini.data)
+        );
+
+        // inspect_package_sync detokenizes preview paths for current host
+        let insp = inspect_package_sync(&pkg_path.to_string_lossy(), None).expect("inspect");
+        let preview_manifest = insp.manifest.expect("manifest");
+        assert!(preview_manifest.apps[0]
+            .memory_paths
+            .iter()
+            .any(|m| m.subkey == "SavedGames_sg" && m.path == sg_dir.to_string_lossy()));
+
+        // 1. Default detokenized restore (no memory_dir_overrides) restores into Saved Games / Documents / LocalLow
+        fs::remove_dir_all(&sg_dir).unwrap();
+        fs::remove_dir_all(&docs_dir).unwrap();
+        fs::remove_dir_all(&locallow_dir).unwrap();
+
+        let default_res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: pkg_path.to_string_lossy().to_string(),
+                password: None,
+                mode: RestoreMode::MemoryOnly,
+                selected_app_ids: vec!["sg_game".to_string()],
+                include_runtime: false,
+                selected_memory_subkeys: HashMap::new(),
+                include_cache: false,
+                heavy_dir_overrides: HashMap::new(),
+                install_root_overrides: HashMap::new(),
+                memory_dir_overrides: HashMap::new(),
+                link_relocated_paths: false,
+                conflict_policy: ConflictPolicy::OverwriteWithBackup,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+            },
+            None,
+            None,
+        )
+        .expect("default detokenized restore");
+        assert!(default_res.success, "restore failed: {:?}", default_res.error);
+        assert_eq!(fs::read(sg_dir.join("save0.dat")).unwrap(), b"SAVED_GAMES_PAYLOAD");
+        assert_eq!(fs::read(locallow_dir.join("unity.prefs")).unwrap(), b"LOCALLOW_PAYLOAD");
+        assert_eq!(
+            fs::read_to_string(docs_dir.join("game.ini")).unwrap(),
+            format!("SaveDir={}\n", sg_dir.display())
+        );
+
+        // 2. Relocated restore with memory_dir_overrides + link_relocated_paths
+        fs::remove_dir_all(&sg_dir).unwrap();
+        fs::remove_dir_all(&docs_dir).unwrap();
+        fs::remove_dir_all(&locallow_dir).unwrap();
+
+        let dst_sg = tmp.0.join("restored_sg");
+        let dst_docs = tmp.0.join("restored_docs");
+        let dst_ll = tmp.0.join("restored_locallow");
+        let mut mem_ov = HashMap::new();
+        mem_ov.insert(
+            "sg_game.SavedGames_sg".to_string(),
+            dst_sg.to_string_lossy().to_string(),
+        );
+        mem_ov.insert(
+            "sg_game.Documents_sg".to_string(),
+            dst_docs.to_string_lossy().to_string(),
+        );
+        mem_ov.insert(
+            "sg_game.LocalLow_sg".to_string(),
+            dst_ll.to_string_lossy().to_string(),
+        );
+
+        let res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: pkg_path.to_string_lossy().to_string(),
+                password: None,
+                mode: RestoreMode::MemoryOnly,
+                selected_app_ids: vec!["sg_game".to_string()],
+                include_runtime: false,
+                selected_memory_subkeys: HashMap::new(),
+                include_cache: false,
+                heavy_dir_overrides: HashMap::new(),
+                install_root_overrides: HashMap::new(),
+                memory_dir_overrides: mem_ov,
+                link_relocated_paths: true,
+                conflict_policy: ConflictPolicy::OverwriteWithBackup,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+            },
+            None,
+            None,
+        )
+        .expect("restore sg/docs with memory overrides");
+        assert!(res.success, "restore failed: {:?}", res.error);
+        assert_eq!(fs::read(dst_sg.join("save0.dat")).unwrap(), b"SAVED_GAMES_PAYLOAD");
+        assert_eq!(fs::read(dst_ll.join("unity.prefs")).unwrap(), b"LOCALLOW_PAYLOAD");
+        assert!(dst_docs.join("game.ini").is_file());
+        #[cfg(target_os = "windows")]
+        {
+            assert!(res.created_junctions_count >= 3);
+            assert_eq!(fs::read(sg_dir.join("save0.dat")).unwrap(), b"SAVED_GAMES_PAYLOAD");
+            assert_eq!(fs::read(locallow_dir.join("unity.prefs")).unwrap(), b"LOCALLOW_PAYLOAD");
+            // Remove NTFS junctions explicitly before TempDirGuard cleans dst_*
+            let _ = crate::mover::remove_path_robust(&sg_dir);
+            let _ = crate::mover::remove_path_robust(&docs_dir);
+            let _ = crate::mover::remove_path_robust(&locallow_dir);
+        }
+    }
+
+    #[test]
+    fn per_app_layer_selections_pack_mixed_bundle_and_custom_restore_with_preflight() {
+        let tmp = TempDirGuard::new("per_app_layers");
+
+        // App 1: Full (Runtime + Memory + Cache)
+        let app1_install = tmp.0.join("Program Files/AppOne");
+        let app1_mem_a = tmp.0.join("AppData/AppOne/settings");
+        let app1_mem_b = tmp.0.join("AppData/AppOne/plugins");
+        let app1_cache = tmp.0.join("Cache/AppOne");
+        fs::create_dir_all(&app1_install).unwrap();
+        fs::create_dir_all(&app1_mem_a).unwrap();
+        fs::create_dir_all(&app1_mem_b).unwrap();
+        fs::create_dir_all(&app1_cache).unwrap();
+        fs::write(app1_install.join("one.exe"), b"APP1_RUNTIME").unwrap();
+        fs::write(app1_mem_a.join("cfg.json"), b"{\"ok\":true}").unwrap();
+        fs::write(app1_mem_b.join("ext.dat"), b"PLUGIN_DATA").unwrap();
+        fs::write(app1_cache.join("shader.bin"), b"APP1_CACHE").unwrap();
+
+        // App 2: Has Runtime + Memory + Cache on disk, but we pack Memory Only!
+        let app2_install = tmp.0.join("Program Files/AppTwo");
+        let app2_mem_save = app2_install.join("saves");
+        let app2_cache = tmp.0.join("Cache/AppTwo");
+        fs::create_dir_all(&app2_mem_save).unwrap();
+        fs::create_dir_all(&app2_cache).unwrap();
+        fs::write(app2_install.join("two.exe"), b"APP2_RUNTIME_MUST_BE_EXCLUDED").unwrap();
+        fs::write(app2_mem_save.join("slot0.sav"), b"APP2_SAVE_DATA").unwrap();
+        fs::write(app2_cache.join("temp.cache"), b"APP2_CACHE_MUST_BE_EXCLUDED").unwrap();
+
+        let fp1 = AppFootprint {
+            app_id: "app_one".to_string(),
+            app_name: "App One".to_string(),
+            version: Some("1.0".to_string()),
+            icon_base64: None,
+            install_location: Some(app1_install.to_string_lossy().to_string()),
+            runtime_size_bytes: 12,
+            memory_items: vec![
+                MemorySubItem {
+                    subkey: "settings".to_string(),
+                    label: "Settings".to_string(),
+                    path: app1_mem_a.to_string_lossy().to_string(),
+                    size_bytes: 11,
+                    selected_by_default: true,
+                },
+                MemorySubItem {
+                    subkey: "plugins".to_string(),
+                    label: "Plugins".to_string(),
+                    path: app1_mem_b.to_string_lossy().to_string(),
+                    size_bytes: 11,
+                    selected_by_default: true,
+                },
+            ],
+            cache_paths: vec![HeavyDirInfo {
+                id: "app1_cache".to_string(),
+                label: "App1 Cache".to_string(),
+                path: app1_cache.to_string_lossy().to_string(),
+                size_bytes: 10,
+                safety: RelocationSafety::Relocatable,
+                env_var_name: None,
+                description: None,
+            }],
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 44,
+            relocation_items: vec![HeavyDirInfo {
+                id: "app_one_install".to_string(),
+                label: "App One Install".to_string(),
+                path: app1_install.to_string_lossy().to_string(),
+                size_bytes: 12,
+                safety: RelocationSafety::Relocatable,
+                env_var_name: None,
+                description: None,
+            }],
+        };
+
+        let fp2 = AppFootprint {
+            app_id: "app_two".to_string(),
+            app_name: "App Two".to_string(),
+            version: Some("2.0".to_string()),
+            icon_base64: None,
+            install_location: Some(app2_install.to_string_lossy().to_string()),
+            runtime_size_bytes: 29,
+            memory_items: vec![MemorySubItem {
+                subkey: "InFolder_saves".to_string(),
+                label: "Saves".to_string(),
+                path: app2_mem_save.to_string_lossy().to_string(),
+                size_bytes: 14,
+                selected_by_default: true,
+            }],
+            cache_paths: vec![HeavyDirInfo {
+                id: "app2_cache".to_string(),
+                label: "App2 Cache".to_string(),
+                path: app2_cache.to_string_lossy().to_string(),
+                size_bytes: 26,
+                safety: RelocationSafety::Relocatable,
+                env_var_name: None,
+                description: None,
+            }],
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 69,
+            relocation_items: vec![HeavyDirInfo {
+                id: "app_two_install".to_string(),
+                label: "App Two Install".to_string(),
+                path: app2_install.to_string_lossy().to_string(),
+                size_bytes: 29,
+                safety: RelocationSafety::Relocatable,
+                env_var_name: None,
+                description: None,
+            }],
+        };
+
+        let mut pack_layers = HashMap::new();
+        pack_layers.insert(
+            "app_one".to_string(),
+            crate::models::AppLayerSelection {
+                include_runtime: true,
+                include_cache: true,
+                include_registry: true,
+                include_shortcuts: true,
+                selected_memory_subkeys: Some(vec!["settings".to_string()]),
+            },
+        );
+        pack_layers.insert(
+            "app_two".to_string(),
+            crate::models::AppLayerSelection {
+                include_runtime: false,
+                include_cache: false,
+                include_registry: false,
+                include_shortcuts: false,
+                selected_memory_subkeys: Some(vec!["InFolder_saves".to_string()]),
+            },
+        );
+
+        let pkg_path = tmp.0.join("mixed_layers.clonebox");
+        let pack_cfg = PackConfig {
+            package_name: "MixedLayers".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["app_one".to_string(), "app_two".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: true,
+            include_linked_components: false,
+            compression_level: 6,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: pack_layers,
+        };
+        pack_bundle_sync(&pack_cfg, &[fp1, fp2], None, None).expect("pack mixed bundle");
+
+        let insp = inspect_package_sync(&pkg_path.to_string_lossy(), None).expect("inspect");
+        assert!(insp.blocks.iter().any(|b| b.key == "app_one.runtime"));
+        assert!(insp.blocks.iter().any(|b| b.key == "app_one.memory.settings"));
+        assert!(!insp.blocks.iter().any(|b| b.key == "app_one.memory.plugins"));
+        assert!(insp.blocks.iter().any(|b| b.key == "app_one.cache"));
+        assert!(!insp.blocks.iter().any(|b| b.key == "app_two.runtime"));
+        assert!(!insp.blocks.iter().any(|b| b.key == "app_two.cache"));
+        assert!(insp
+            .blocks
+            .iter()
+            .any(|b| b.key == "app_two.memory.InFolder_saves"));
+
+        let manifest = insp.manifest.expect("manifest");
+        assert!(
+            !manifest.heavy_dirs.iter().any(|hd| hd.id == "app2_cache" || hd.id == "app_two_install"),
+            "app_two runtime/cache heavy dirs must not be emitted when not packed: {:?}",
+            manifest.heavy_dirs
+        );
+
+        // Now test Custom restore + preflight:
+        // Select app_one Memory ONLY (include_runtime=false, include_cache=false) + app_two Memory ONLY
+        let mut restore_layers = HashMap::new();
+        restore_layers.insert(
+            "app_one".to_string(),
+            crate::models::AppLayerSelection {
+                include_runtime: false,
+                include_cache: false,
+                include_registry: false,
+                include_shortcuts: false,
+                selected_memory_subkeys: Some(vec!["settings".to_string()]),
+            },
+        );
+        restore_layers.insert(
+            "app_two".to_string(),
+            crate::models::AppLayerSelection {
+                include_runtime: false,
+                include_cache: false,
+                include_registry: false,
+                include_shortcuts: false,
+                selected_memory_subkeys: Some(vec!["InFolder_saves".to_string()]),
+            },
+        );
+
+        let dst_app1_mem = tmp.0.join("Restored/AppOne/settings");
+        let dst_app2_mem = tmp.0.join("Restored/AppTwo/saves");
+        let dst_app1_install = tmp.0.join("Restored/AppOne/Program Files");
+        let mut mem_ov = HashMap::new();
+        mem_ov.insert(
+            "app_one.settings".to_string(),
+            dst_app1_mem.to_string_lossy().to_string(),
+        );
+        mem_ov.insert(
+            "app_two.InFolder_saves".to_string(),
+            dst_app2_mem.to_string_lossy().to_string(),
+        );
+        let mut install_ov = HashMap::new();
+        install_ov.insert(
+            "app_one".to_string(),
+            dst_app1_install.to_string_lossy().to_string(),
+        );
+        let mut heavy_ov = HashMap::new();
+        heavy_ov.insert(
+            "app1_cache".to_string(),
+            tmp.0.join("Restored/AppOne/Cache").to_string_lossy().to_string(),
+        );
+
+        let mem_only_custom_cfg = RestoreConfig {
+            package_path: pkg_path.to_string_lossy().to_string(),
+            password: None,
+            mode: RestoreMode::Custom,
+            selected_app_ids: vec!["app_one".to_string(), "app_two".to_string()],
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: true,
+            heavy_dir_overrides: heavy_ov.clone(),
+            install_root_overrides: install_ov.clone(),
+            memory_dir_overrides: mem_ov.clone(),
+            link_relocated_paths: false,
+            conflict_policy: ConflictPolicy::OverwriteWithBackup,
+            update_env: false,
+            rebuild_shortcuts: false,
+            run_health_checks: false,
+            app_layer_selections: restore_layers.clone(),
+        };
+
+        // Preflight must NOT require Admin for Program Files when app_one runtime is disabled!
+        let preflight = preflight_restore_sync(&mem_only_custom_cfg).expect("preflight");
+        assert!(
+            !preflight.requires_admin,
+            "Memory-only per-app selection must not flag Program Files UAC admin requirement"
+        );
+        let target_paths = restorer::collect_preflight_target_paths(&mem_only_custom_cfg, &manifest);
+        assert!(
+            target_paths.is_empty(),
+            "runtime/cache overrides must not be checked when runtime+cache are off: {:?}",
+            target_paths
+        );
+
+        let res_mem = restore_bundle_sync(&mem_only_custom_cfg, None, None).expect("restore mem only");
+        assert!(res_mem.success);
+        assert_eq!(fs::read(dst_app1_mem.join("cfg.json")).unwrap(), b"{\"ok\":true}");
+        assert_eq!(fs::read(dst_app2_mem.join("slot0.sav")).unwrap(), b"APP2_SAVE_DATA");
+        assert!(!dst_app1_install.exists());
+        assert!(!tmp.0.join("Restored/AppOne/Cache").exists());
+
+        // Now switch app_one to Runtime Only (no memory, no cache) in Custom mode
+        restore_layers.insert(
+            "app_one".to_string(),
+            crate::models::AppLayerSelection {
+                include_runtime: true,
+                include_cache: false,
+                include_registry: false,
+                include_shortcuts: false,
+                selected_memory_subkeys: Some(Vec::new()),
+            },
+        );
+        let runtime_only_cfg = RestoreConfig {
+            selected_app_ids: vec!["app_one".to_string()],
+            app_layer_selections: restore_layers,
+            memory_dir_overrides: HashMap::new(),
+            ..mem_only_custom_cfg
+        };
+        let target_paths_rt = restorer::collect_preflight_target_paths(&runtime_only_cfg, &manifest);
+        assert!(target_paths_rt.iter().any(|p| p.contains("Program Files")));
+        let res_rt = restore_bundle_sync(&runtime_only_cfg, None, None).expect("restore app_one runtime");
+        assert!(res_rt.success);
+        assert_eq!(fs::read(dst_app1_install.join("one.exe")).unwrap(), b"APP1_RUNTIME");
+        assert!(!tmp.0.join("Restored/AppOne/Cache").exists());
+    }
+
+    #[test]
+    fn streaming_multipart_pack_splits_large_layers_verifies_and_restores_cleanly() {
+        let tmp = TempDirGuard::new("streaming_multipart");
+        let rt_dir = tmp.0.join("BigGame/Install");
+        let mem_dir = tmp.0.join("BigGame/Saves");
+        let cache_dir = tmp.0.join("BigGame/Shaders");
+        let out_dir = tmp.0.join("Output");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        // Write 4 files per layer (> 16 KB each) so 32 KB limit produces >= 3 parts per layer
+        let mut expected_rt = Vec::new();
+        let mut expected_mem = Vec::new();
+        let mut expected_cache = Vec::new();
+        for i in 0..4u8 {
+            let rt_bytes = vec![0x10 + i; 20 * 1024];
+            let mem_bytes = vec![0x40 + i; 20 * 1024];
+            let cache_bytes = vec![0x80 + i; 20 * 1024];
+            fs::write(rt_dir.join(format!("pak_{}.bin", i)), &rt_bytes).unwrap();
+            fs::write(mem_dir.join(format!("slot_{}.sav", i)), &mem_bytes).unwrap();
+            fs::write(cache_dir.join(format!("dx_{}.cache", i)), &cache_bytes).unwrap();
+            expected_rt.push((format!("pak_{}.bin", i), rt_bytes));
+            expected_mem.push((format!("slot_{}.sav", i), mem_bytes));
+            expected_cache.push((format!("dx_{}.cache", i), cache_bytes));
+        }
+
+        let fp = AppFootprint {
+            app_id: "big_game".to_string(),
+            app_name: "Big Game".to_string(),
+            version: Some("1.0".to_string()),
+            icon_base64: None,
+            install_location: Some(rt_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 80 * 1024,
+            memory_items: vec![MemorySubItem {
+                subkey: "Saves".to_string(),
+                label: "Saves".to_string(),
+                path: mem_dir.to_string_lossy().to_string(),
+                size_bytes: 80 * 1024,
+                selected_by_default: true,
+            }],
+            cache_paths: vec![HeavyDirInfo {
+                id: "shaders".to_string(),
+                label: "Shaders".to_string(),
+                path: cache_dir.to_string_lossy().to_string(),
+                size_bytes: 80 * 1024,
+                safety: RelocationSafety::Relocatable,
+                env_var_name: None,
+                description: None,
+            }],
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 240 * 1024,
+            relocation_items: Vec::new(),
+        };
+
+        let pkg_path = out_dir.join("multipart.clonebox");
+        let pack_cfg = PackConfig {
+            package_name: "MultiPartBundle".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["big_game".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: true,
+            include_linked_components: false,
+            compression_level: 6,
+            password: Some("StreamPart#2026".to_string()),
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+        };
+
+        let res = packer::pack_bundle_with_options(
+            &pack_cfg,
+            &[fp],
+            None,
+            None,
+            "test-multipart",
+            32 * 1024, // force splitting every ~32 KiB
+            None,
+        )
+        .expect("multipart encrypted streaming pack succeeds");
+
+        // Zero leftover .tmp files in output directory
+        for entry in fs::read_dir(&out_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp."), "unexpected leftover temp file: {}", name);
+        }
+
+        let insp = inspect_package_sync(&res.package_path, Some("StreamPart#2026")).expect("inspect");
+        let rt_parts: Vec<_> = insp
+            .blocks
+            .iter()
+            .filter(|b| b.app_id == "big_game" && b.layer == "runtime")
+            .collect();
+        let mem_parts: Vec<_> = insp
+            .blocks
+            .iter()
+            .filter(|b| b.app_id == "big_game" && b.layer == "memory")
+            .collect();
+        let cache_parts: Vec<_> = insp
+            .blocks
+            .iter()
+            .filter(|b| b.app_id == "big_game" && b.layer == "cache")
+            .collect();
+        assert!(rt_parts.len() >= 3, "expected >=3 runtime parts, got {}", rt_parts.len());
+        assert!(mem_parts.len() >= 3, "expected >=3 memory parts, got {}", mem_parts.len());
+        assert!(cache_parts.len() >= 3, "expected >=3 cache parts, got {}", cache_parts.len());
+        assert!(mem_parts.iter().all(|b| b.subkey.as_deref() == Some("Saves")));
+
+        let verify_res = verify_package_integrity_sync(&res.package_path, Some("StreamPart#2026"), None, None)
+            .expect("verify multipart");
+        assert!(verify_res.valid);
+        assert!(verify_res.failed_blocks.is_empty());
+
+        // Restore in MemoryOnly mode first (verify memory parts restore cleanly to override path)
+        let dst_mem_only = tmp.0.join("RestoreMemOnly");
+        let mut mem_ov_only = HashMap::new();
+        mem_ov_only.insert(
+            "big_game.Saves".to_string(),
+            dst_mem_only.to_string_lossy().to_string(),
+        );
+        let mem_res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: res.package_path.clone(),
+                password: Some("StreamPart#2026".to_string()),
+                mode: RestoreMode::MemoryOnly,
+                selected_app_ids: vec!["big_game".to_string()],
+                include_runtime: false,
+                selected_memory_subkeys: HashMap::new(),
+                include_cache: false,
+                heavy_dir_overrides: HashMap::new(),
+                install_root_overrides: HashMap::new(),
+                memory_dir_overrides: mem_ov_only,
+                link_relocated_paths: false,
+                conflict_policy: ConflictPolicy::OverwriteWithBackup,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+            },
+            None,
+            None,
+        )
+        .expect("memory_only multipart restore");
+        assert!(mem_res.success);
+        for (name, bytes) in &expected_mem {
+            assert_eq!(fs::read(dst_mem_only.join(name)).unwrap(), *bytes);
+        }
+
+        // Restore in Full mode (all runtime + memory + cache parts)
+        let dst_rt = tmp.0.join("RestoreFull/Install");
+        let dst_mem = tmp.0.join("RestoreFull/Saves");
+        let dst_cache = tmp.0.join("RestoreFull/Shaders");
+        let mut install_ov = HashMap::new();
+        install_ov.insert("big_game".to_string(), dst_rt.to_string_lossy().to_string());
+        let mut mem_ov = HashMap::new();
+        mem_ov.insert("big_game.Saves".to_string(), dst_mem.to_string_lossy().to_string());
+        let mut heavy_ov = HashMap::new();
+        heavy_ov.insert("shaders".to_string(), dst_cache.to_string_lossy().to_string());
+
+        let full_res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: res.package_path,
+                password: Some("StreamPart#2026".to_string()),
+                mode: RestoreMode::Full,
+                selected_app_ids: vec!["big_game".to_string()],
+                include_runtime: true,
+                selected_memory_subkeys: HashMap::new(),
+                include_cache: true,
+                heavy_dir_overrides: heavy_ov,
+                install_root_overrides: install_ov,
+                memory_dir_overrides: mem_ov,
+                link_relocated_paths: false,
+                conflict_policy: ConflictPolicy::OverwriteWithBackup,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+            },
+            None,
+            None,
+        )
+        .expect("full multipart restore");
+        assert!(full_res.success);
+        for (name, bytes) in &expected_rt {
+            assert_eq!(fs::read(dst_rt.join(name)).unwrap(), *bytes);
+        }
+        for (name, bytes) in &expected_mem {
+            assert_eq!(fs::read(dst_mem.join(name)).unwrap(), *bytes);
+        }
+        for (name, bytes) in &expected_cache {
+            assert_eq!(fs::read(dst_cache.join(name)).unwrap(), *bytes);
+        }
+    }
+
+    #[test]
+    fn pre_pack_drive_free_space_guard_aborts_before_creating_temp_files() {
+        let tmp = TempDirGuard::new("disk_guard");
+        let src_dir = tmp.0.join("src");
+        let out_dir = tmp.0.join("out_never_created");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("game.bin"), vec![0xAB; 512 * 1024]).unwrap();
+
+        let fp = AppFootprint {
+            app_id: "huge_game".to_string(),
+            app_name: "Huge Game".to_string(),
+            version: None,
+            icon_base64: None,
+            install_location: Some(src_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 512 * 1024,
+            memory_items: Vec::new(),
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 512 * 1024,
+            relocation_items: Vec::new(),
+        };
+
+        let pkg_path = out_dir.join("huge.clonebox");
+        let pack_cfg = PackConfig {
+            package_name: "HugeGuard".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["huge_game".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 6,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::Both),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+        };
+
+        let err = packer::pack_bundle_with_options(
+            &pack_cfg,
+            &[fp],
+            None,
+            None,
+            "test-guard",
+            packer::DEFAULT_STREAMING_PART_RAW_LIMIT,
+            Some(("D:", 1024)), // simulate 1 KB free space
+        )
+        .expect_err("must abort when free disk space is insufficient");
+
+        assert!(
+            err.starts_with("[INSUFFICIENT_DISK_SPACE]"),
+            "expected [INSUFFICIENT_DISK_SPACE] error, got: {}",
+            err
+        );
+        assert!(err.contains("D:"));
+        assert!(
+            !out_dir.exists(),
+            "output directory and .tmp files must NOT be created when disk guard aborts"
+        );
+        assert!(!pkg_path.exists());
     }
 }

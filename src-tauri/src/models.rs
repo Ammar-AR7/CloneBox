@@ -69,6 +69,69 @@ pub struct InstalledApp {
     pub app_group: String,
     #[serde(default)]
     pub is_running: bool,
+    #[serde(default)]
+    pub is_custom: bool,
+    #[serde(default)]
+    pub executable_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomLayerPath {
+    #[serde(default)]
+    pub subkey: Option<String>,
+    pub label: String,
+    pub path: String,
+    pub kind: String, // "memory" | "cache"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAppEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub executable_path: Option<String>,
+    pub install_location: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default = "default_app_group")]
+    pub app_group: String,
+    #[serde(default)]
+    pub steam_app_id: Option<String>,
+    #[serde(default)]
+    pub engine_hint: Option<String>,
+    #[serde(default)]
+    pub icon_base64: Option<String>,
+    #[serde(default)]
+    pub custom_memory_paths: Vec<CustomLayerPath>,
+    #[serde(default)]
+    pub excluded_auto_paths: Vec<String>,
+    #[serde(default)]
+    pub extra_registry_keys: Vec<String>,
+    #[serde(default)]
+    pub extra_env_vars: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomAppProbeResult {
+    pub suggested_app: CustomAppEntry,
+    pub detected_exes: Vec<String>,
+    pub preview_footprint: AppFootprint,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppFootprintOverride {
+    #[serde(default)]
+    pub memory_path_edits: HashMap<String, String>,
+    #[serde(default)]
+    pub custom_paths: Vec<CustomLayerPath>,
+    #[serde(default)]
+    pub excluded_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +250,25 @@ pub enum PackOutputMode {
     Both,
 }
 
+fn default_true_val() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppLayerSelection {
+    #[serde(default = "default_true_val")]
+    pub include_runtime: bool,
+    #[serde(default = "default_true_val")]
+    pub include_cache: bool,
+    #[serde(default = "default_true_val")]
+    pub include_registry: bool,
+    #[serde(default = "default_true_val")]
+    pub include_shortcuts: bool,
+    #[serde(default)]
+    pub selected_memory_subkeys: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackConfig {
@@ -207,6 +289,10 @@ pub struct PackConfig {
     pub output_mode: Option<PackOutputMode>,
     pub exclusion_globs: Vec<String>,
     pub include_runtime_snapshot: bool,
+    #[serde(default)]
+    pub footprint_overrides: HashMap<String, AppFootprintOverride>,
+    #[serde(default)]
+    pub app_layer_selections: HashMap<String, AppLayerSelection>,
 }
 
 impl PackConfig {
@@ -413,6 +499,8 @@ pub struct RestoreConfig {
     pub update_env: bool,
     pub rebuild_shortcuts: bool,
     pub run_health_checks: bool,
+    #[serde(default)]
+    pub app_layer_selections: HashMap<String, AppLayerSelection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -570,6 +658,10 @@ pub struct AppSettings {
     pub custom_exclusion_globs: Vec<String>,
     #[serde(default)]
     pub custom_dev_stacks: Vec<CustomDevStack>,
+    #[serde(default)]
+    pub custom_apps: Vec<CustomAppEntry>,
+    #[serde(default)]
+    pub app_path_overrides: HashMap<String, AppFootprintOverride>,
 }
 
 impl Default for AppSettings {
@@ -595,6 +687,8 @@ impl Default for AppSettings {
                 "CrashDumps/**".to_string(),
             ],
             custom_dev_stacks: Vec::new(),
+            custom_apps: Vec::new(),
+            app_path_overrides: HashMap::new(),
         }
     }
 }

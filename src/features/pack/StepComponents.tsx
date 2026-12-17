@@ -18,8 +18,9 @@ import { Badge, Button, Card, EmptyState, Input, Modal, Switch } from '@/shared/
 import { isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
-import type { DevStack, InstalledApp } from '@/types/clonebox';
+import type { CustomAppEntry, DevStack, InstalledApp } from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
+import { CustomAppModal } from '@/features/explorer/CustomAppModal';
 import { getPackCopy, normalizeIconSrc } from './utils';
 
 export interface CatalogItem {
@@ -48,6 +49,8 @@ interface StepComponentsProps {
   installedApps: InstalledApp[];
   devStacks: DevStack[];
   isLoadingCatalog: boolean;
+  onAddCustomApp?: (app: CustomAppEntry) => Promise<void>;
+  isAddingCustomApp?: boolean;
 }
 
 export const StepComponents: React.FC<StepComponentsProps> = ({
@@ -65,12 +68,15 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
   installedApps,
   devStacks,
   isLoadingCatalog,
+  onAddCustomApp,
+  isAddingCustomApp = false,
 }) => {
   const language = useUIStore((s) => s.language);
   const addToast = useJobStore((s) => s.addToast);
   const copy = getPackCopy(language);
 
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [customAppOpen, setCustomAppOpen] = useState(false);
   const [pickerTab, setPickerTab] = useState<'apps' | 'stacks'>('apps');
   const [pickerSearch, setPickerSearch] = useState('');
 
@@ -193,10 +199,18 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
               {copy.step1.selectedAppsTitle} ({selectedAppIds.length})
             </h2>
           </div>
-          <Button variant="primary" size="sm" onClick={() => setPickerOpen(true)}>
-            <Plus className="w-3.5 h-3.5" />
-            <span>{copy.step1.addAppsBtn}</span>
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onAddCustomApp && (
+              <Button variant="outline" size="sm" onClick={() => setCustomAppOpen(true)}>
+                <Plus className="w-3.5 h-3.5" />
+                <span>{copy.step1.addCustomAppBtn}</span>
+              </Button>
+            )}
+            <Button variant="primary" size="sm" onClick={() => setPickerOpen(true)}>
+              <Plus className="w-3.5 h-3.5" />
+              <span>{copy.step1.addAppsBtn}</span>
+            </Button>
+          </div>
         </div>
 
         {selectedAppIds.length === 0 ? (
@@ -205,10 +219,18 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
             title={copy.step1.noSelectedTitle}
             description={copy.step1.noSelectedDesc}
             action={
-              <Button variant="outline" size="sm" onClick={() => setPickerOpen(true)}>
-                <Plus className="w-3.5 h-3.5" />
-                <span>{copy.step1.addAppsBtn}</span>
-              </Button>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => setPickerOpen(true)}>
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{copy.step1.addAppsBtn}</span>
+                </Button>
+                {onAddCustomApp && (
+                  <Button variant="primary" size="sm" onClick={() => setCustomAppOpen(true)}>
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{copy.step1.addCustomAppBtn}</span>
+                  </Button>
+                )}
+              </div>
             }
           />
         ) : (
@@ -604,6 +626,15 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
           )}
         </div>
       </Modal>
+
+      {onAddCustomApp && (
+        <CustomAppModal
+          openModal={customAppOpen}
+          onClose={() => setCustomAppOpen(false)}
+          onSave={onAddCustomApp}
+          isSaving={isAddingCustomApp}
+        />
+      )}
     </div>
   );
 };

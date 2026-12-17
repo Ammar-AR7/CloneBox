@@ -3,8 +3,11 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   ActivityLogEntry,
   AppFootprint,
+  AppFootprintOverride,
   AppSettings,
   CompressionEstimateReport,
+  CustomAppEntry,
+  CustomAppProbeResult,
   CustomDevStack,
   DevStack,
   DriveInfo,
@@ -86,6 +89,24 @@ export const cloneboxApi = {
 
   removeCustomDevStack: (params: { id: string }): Promise<DevStack[]> =>
     safeInvoke<DevStack[]>('remove_custom_dev_stack', params),
+
+  probeCustomAppSource: (params: { path: string }): Promise<CustomAppProbeResult> =>
+    safeInvoke<CustomAppProbeResult>('probe_custom_app_source', params),
+
+  addCustomApp: (params: { app: CustomAppEntry }): Promise<InstalledApp[]> =>
+    safeInvoke<InstalledApp[]>('add_custom_app', params),
+
+  removeCustomApp: (params: { id: string }): Promise<InstalledApp[]> =>
+    safeInvoke<InstalledApp[]>('remove_custom_app', params),
+
+  saveAppPathOverride: (params: {
+    appId: string;
+    overrideConfig: AppFootprintOverride;
+  }): Promise<AppFootprint> =>
+    safeInvoke<AppFootprint>('save_app_path_override', params),
+
+  measurePathSize: (params: { path: string }): Promise<number> =>
+    safeInvoke<number>('measure_path_size', params),
 
   // Packaging & Verification
   packBundle: (params: { config: PackConfig }): Promise<PackResult> =>

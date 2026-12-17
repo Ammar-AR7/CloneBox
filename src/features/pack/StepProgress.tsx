@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import {
   AlertTriangle,
@@ -25,7 +25,7 @@ import { useJobStore } from '@/core/store/useJobStore';
 import { BidiBytes, BidiDuration, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
 import type { JobProgressEvent, PackResult } from '@/types/clonebox';
 import {
-  formatEta,
+  formatDigitalClock,
   getPackCopy,
 } from './utils';
 
@@ -54,6 +54,8 @@ export const StepProgress: React.FC<StepProgressProps> = ({
 }) => {
   const language = useUIStore((s) => s.language);
   const addToast = useJobStore((s) => s.addToast);
+  const packSession = useJobStore((s) => s.packSession ?? null);
+  const jobStartedAtMs = useJobStore((s) => s.jobStartedAtMs ?? {});
   const cancellingJobId = useJobStore((s) => s.cancellingJobId);
   const setCancellingJobId = useJobStore((s) => s.setCancellingJobId);
   const navigate = useNavigate();
@@ -61,6 +63,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
   const [cancelling, setCancelling] = useState(false);
   const [showSkippedFiles, setShowSkippedFiles] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const fallbackStartRef = useRef<number | null>(null);
 
   const isCancelled = Boolean(liveProgress?.cancelled);
   const effectiveError = packError || liveProgress?.error || null;
@@ -73,18 +76,26 @@ export const StepProgress: React.FC<StepProgressProps> = ({
         !liveProgress.error
     );
 
+  const storeStartedAtMs =
+    packSession?.startedAtMs ??
+    (liveProgress?.jobId ? jobStartedAtMs[liveProgress.jobId] : undefined);
+
   useEffect(() => {
     if (!isRunning) {
+      fallbackStartRef.current = null;
       setElapsedSeconds(0);
       return;
     }
-    const startMs = Date.now();
-    setElapsedSeconds(0);
+    const originMs = storeStartedAtMs ?? fallbackStartRef.current ?? Date.now();
+    if (storeStartedAtMs === undefined && fallbackStartRef.current === null) {
+      fallbackStartRef.current = originMs;
+    }
+    setElapsedSeconds(Math.max(0, Math.floor((Date.now() - originMs) / 1000)));
     const id = window.setInterval(() => {
-      setElapsedSeconds(Math.floor((Date.now() - startMs) / 1000));
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - originMs) / 1000)));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [isRunning, liveProgress?.jobId]);
+  }, [isRunning, storeStartedAtMs]);
   const isCancelling =
     cancelling || Boolean(liveProgress?.jobId && cancellingJobId === liveProgress.jobId);
 
@@ -461,9 +472,21 @@ export const StepProgress: React.FC<StepProgressProps> = ({
               style={{ direction: language === 'ar' ? 'rtl' : 'ltr', unicodeBidi: 'isolate' }}
               className="inline-flex items-center gap-1.5 [unicode-bidi:isolate] tabular-nums whitespace-nowrap"
             >
-              <BidiValue>{formatEta(liveProgress?.etaSeconds)}</BidiValue>
+              <span
+                dir="ltr"
+                style={{ direction: 'ltr', unicodeBidi: 'isolate' }}
+                className="inline-block [unicode-bidi:isolate] tabular-nums"
+              >
+                {formatDigitalClock(liveProgress?.etaSeconds)}
+              </span>
               <span aria-hidden="true">•</span>
-              <BidiDuration seconds={elapsedSeconds} lang={language} />
+              <span
+                dir="ltr"
+                style={{ direction: 'ltr', unicodeBidi: 'isolate' }}
+                className="inline-block [unicode-bidi:isolate] tabular-nums"
+              >
+                {formatDigitalClock(elapsedSeconds)}
+              </span>
             </span>
           }
         />
