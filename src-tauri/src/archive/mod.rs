@@ -437,18 +437,18 @@ fn estimate_tier_for_level(
         (bench.ultra_mbps_1c * (1.0 - extra * 0.12)).max(0.3)
     };
 
-    // Scale conservatively by up to 4 cores * 0.72 and cap for real Windows SSD read + lock overhead
+    // Parallel streaming scales cleanly across all CPU logical cores with bounded RAM (~24 MB parts)
     let parallel_scale = if bench.logical_cores <= 1 {
-        0.85
+        0.9
     } else {
-        ((bench.logical_cores.min(4) as f64) * 0.72).max(1.0)
+        ((bench.logical_cores as f64) * 0.78).max(1.0)
     };
     let io_cap_mbps = if lvl <= 5 {
-        180.0
+        420.0
     } else if lvl <= 12 {
-        110.0
+        300.0
     } else {
-        40.0
+        160.0
     };
     let mut throughput_mbps = (single_core_mbps * parallel_scale)
         .min(io_cap_mbps)
@@ -693,6 +693,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         let pack_res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack succeeds");
@@ -745,6 +746,7 @@ mod tests {
             rebuild_shortcuts: false,
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         // Mutate original settings.json so we prove restore actually overwrote & remapped it from archive
@@ -789,6 +791,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).unwrap();
 
@@ -819,6 +822,7 @@ mod tests {
             rebuild_shortcuts: false,
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         let res = restore_bundle_sync(&restore_cfg, None, None).unwrap();
@@ -860,6 +864,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).unwrap();
 
@@ -889,6 +894,7 @@ mod tests {
             rebuild_shortcuts: false,
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         let hook = || Err("Simulated mid-restore failure".to_string());
@@ -938,6 +944,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
         pack_bundle_sync(&pack_cfg, &[], None, None).unwrap();
 
@@ -988,6 +995,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
         pack_bundle_sync(&pack_cfg, &[], None, None).unwrap();
 
@@ -1009,6 +1017,7 @@ mod tests {
             rebuild_shortcuts: false,
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         })
         .expect("preflight ok");
         assert!(preflight.arch_compatible);
@@ -1156,6 +1165,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         let res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("exe-only pack succeeds");
@@ -1255,6 +1265,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack reloc bundle");
 
@@ -1291,6 +1302,7 @@ mod tests {
             rebuild_shortcuts: false,
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         let res = restore_bundle_sync(&restore_cfg, None, None).expect("reloc restore ok");
@@ -1380,6 +1392,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack fdm bundle");
 
@@ -1407,6 +1420,7 @@ mod tests {
             rebuild_shortcuts: false,
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
         let res = restore_bundle_sync(&restore_no_cache, None, None).expect("restore without cache");
         assert!(res.success, "restore failed: {:?}", res.error);
@@ -1533,6 +1547,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: overrides,
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack game with overrides");
@@ -1611,6 +1626,7 @@ mod tests {
                 rebuild_shortcuts: false,
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
+                turbo_mode: true,
             },
             None,
             None,
@@ -1651,6 +1667,7 @@ mod tests {
                 rebuild_shortcuts: false,
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
+                turbo_mode: true,
             },
             None,
             None,
@@ -1698,6 +1715,7 @@ mod tests {
                 rebuild_shortcuts: false,
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
+                turbo_mode: true,
             },
             None,
             None,
@@ -1735,6 +1753,7 @@ mod tests {
                 rebuild_shortcuts: false,
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
+                turbo_mode: true,
             },
             None,
             None,
@@ -1853,6 +1872,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack sg/docs bundle");
 
@@ -1947,6 +1967,7 @@ mod tests {
                 rebuild_shortcuts: false,
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
+                turbo_mode: true,
             },
             None,
             None,
@@ -2000,6 +2021,7 @@ mod tests {
                 rebuild_shortcuts: false,
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
+                turbo_mode: true,
             },
             None,
             None,
@@ -2178,6 +2200,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: pack_layers,
+            turbo_mode: true,
         };
         pack_bundle_sync(&pack_cfg, &[fp1, fp2], None, None).expect("pack mixed bundle");
 
@@ -2264,6 +2287,7 @@ mod tests {
             rebuild_shortcuts: false,
             run_health_checks: false,
             app_layer_selections: restore_layers.clone(),
+            turbo_mode: true,
         };
 
         // Preflight must NOT require Admin for Program Files when app_one runtime is disabled!
@@ -2300,6 +2324,7 @@ mod tests {
         let runtime_only_cfg = RestoreConfig {
             selected_app_ids: vec!["app_one".to_string()],
             app_layer_selections: restore_layers,
+            turbo_mode: true,
             memory_dir_overrides: HashMap::new(),
             ..mem_only_custom_cfg
         };
@@ -2390,6 +2415,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         let res = packer::pack_bundle_with_options(
@@ -2460,6 +2486,7 @@ mod tests {
                 rebuild_shortcuts: false,
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
+                turbo_mode: true,
             },
             None,
             None,
@@ -2499,6 +2526,7 @@ mod tests {
                 rebuild_shortcuts: false,
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
+                turbo_mode: true,
             },
             None,
             None,
@@ -2561,6 +2589,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         let err = packer::pack_bundle_with_options(
@@ -2585,5 +2614,150 @@ mod tests {
             "output directory and .tmp files must NOT be created when disk guard aborts"
         );
         assert!(!pkg_path.exists());
+    }
+
+    #[test]
+    fn turbo_parallel_pack_and_restore_preserves_integrity_and_enforces_restore_disk_guard() {
+        let tmp = TempDirGuard::new("turbo_parallel");
+        let src_dir = tmp.0.join("src_app");
+        let out_dir = tmp.0.join("pkg_out");
+        let restore_dir = tmp.0.join("restored_app");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let text_payload = b"CloneBox parallel engine line 1234567890!\n".repeat(4_000);
+        fs::write(src_dir.join("readme.txt"), &text_payload).unwrap();
+
+        // High-entropy random buffer exercises CODEC_RAW incompressible skip across worker pool
+        let mut rand_payload = Vec::with_capacity(320 * 1024);
+        let mut st: u64 = 0xCAFE_BABE_1234_5678;
+        for _ in 0..(320 * 1024) {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rand_payload.push((st >> 32) as u8);
+        }
+        fs::write(src_dir.join("assets.pak"), &rand_payload).unwrap();
+
+        let fp = AppFootprint {
+            app_id: "turbo_app".to_string(),
+            app_name: "Turbo App".to_string(),
+            version: None,
+            icon_base64: None,
+            install_location: Some(src_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: (text_payload.len() + rand_payload.len()) as u64,
+            memory_items: Vec::new(),
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: (text_payload.len() + rand_payload.len()) as u64,
+            relocation_items: Vec::new(),
+        };
+
+        let pkg_path = out_dir.join("turbo.clonebox");
+        let pack_cfg = PackConfig {
+            package_name: "TurboApp".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["turbo_app".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 15,
+            password: Some("TurboPass!123".to_string()),
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            turbo_mode: true,
+        };
+
+        let pack_res = packer::pack_bundle_with_options(
+            &pack_cfg,
+            &[fp],
+            None,
+            None,
+            "test-turbo-pack",
+            96 * 1024, // force multiple parallel compressed parts
+            None,
+        )
+        .expect("parallel pack succeeds");
+        assert!(pack_res.block_count >= 3);
+        assert!(pkg_path.exists());
+
+        let mut install_ov = HashMap::new();
+        install_ov.insert(
+            "turbo_app".to_string(),
+            restore_dir.to_string_lossy().to_string(),
+        );
+        let target_drv = format!(
+            "{}:",
+            restore_dir
+                .to_string_lossy()
+                .chars()
+                .next()
+                .unwrap_or('C')
+                .to_ascii_uppercase()
+        );
+
+        let restore_cfg = RestoreConfig {
+            package_path: pkg_path.to_string_lossy().to_string(),
+            password: Some("TurboPass!123".to_string()),
+            mode: RestoreMode::Full,
+            conflict_policy: ConflictPolicy::OverwriteWithBackup,
+            selected_app_ids: vec!["turbo_app".to_string()],
+            selected_memory_subkeys: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            include_runtime: true,
+            include_cache: false,
+            heavy_dir_overrides: HashMap::new(),
+            install_root_overrides: install_ov,
+            memory_dir_overrides: HashMap::new(),
+            link_relocated_paths: false,
+            update_env: false,
+            rebuild_shortcuts: false,
+            run_health_checks: false,
+            turbo_mode: true,
+        };
+
+        // 1) Insufficient disk space must abort BEFORE creating target directory or restoring files
+        let guard_err = restorer::restore_bundle_with_options(
+            &restore_cfg,
+            None,
+            None,
+            "test-restore-guard",
+            None,
+            Some((target_drv.as_str(), 1024)),
+        )
+        .expect_err("restore must reject insufficient free space");
+        assert!(
+            guard_err.starts_with("[INSUFFICIENT_DISK_SPACE]"),
+            "expected [INSUFFICIENT_DISK_SPACE], got: {}",
+            guard_err
+        );
+        assert!(
+            !restore_dir.exists(),
+            "restore target directory must not be created when disk guard fails"
+        );
+
+        // 2) Full parallel restore verifies integrity across all parts
+        let restore_res = restorer::restore_bundle_with_options(
+            &restore_cfg,
+            None,
+            None,
+            "test-turbo-restore",
+            None,
+            None,
+        )
+        .expect("parallel restore succeeds");
+        assert!(restore_res.success);
+        assert_eq!(restore_res.restored_files_count, 2);
+        assert_eq!(fs::read(restore_dir.join("readme.txt")).unwrap(), text_payload);
+        assert_eq!(fs::read(restore_dir.join("assets.pak")).unwrap(), rand_payload);
     }
 }

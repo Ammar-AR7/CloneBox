@@ -177,6 +177,7 @@ export interface PackConfig {
   includeRuntimeSnapshot: boolean;
   footprintOverrides?: Record<string, AppFootprintOverride>;
   appLayerSelections?: Record<string, AppLayerSelection>;
+  turboMode?: boolean;
 }
 
 export interface PackResult {
@@ -322,6 +323,7 @@ export interface RestoreConfig {
   rebuildShortcuts: boolean;
   runHealthChecks: boolean;
   appLayerSelections?: Record<string, AppLayerSelection>;
+  turboMode?: boolean;
 }
 
 export interface HealthCheckItem {

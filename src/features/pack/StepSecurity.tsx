@@ -60,6 +60,8 @@ interface StepSecurityProps {
   targetPathsForGuard: string[];
   uncompressedBreakdown?: UncompressedBreakdown;
   drives?: DriveInfo[];
+  turboMode?: boolean;
+  onToggleTurboMode?: (enabled: boolean) => void;
 }
 
 export const StepSecurity: React.FC<StepSecurityProps> = ({
@@ -80,6 +82,8 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   targetPathsForGuard,
   uncompressedBreakdown,
   drives: drivesProp,
+  turboMode = true,
+  onToggleTurboMode,
 }) => {
   const exportSfxExe = outputMode === 'exe_only' || outputMode === 'both';
   const language = useUIStore((s) => s.language);
@@ -513,6 +517,24 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                 </p>
               </div>
             </div>
+          </div>
+
+          <div className="pt-1 border-t border-[var(--surface-border,#DDE7F3)]">
+            <Switch
+              checked={turboMode}
+              onChange={(checked) => onToggleTurboMode?.(checked)}
+              label={
+                language === 'ar'
+                  ? `الوضع التوربيني (100% من المعالج — ${estimate.logicalCores} خيوط)`
+                  : `Turbo CPU Boost (100% All Cores — ${estimate.logicalCores} Threads)`
+              }
+              description={
+                language === 'ar'
+                  ? 'يضغط ويُشفّر الأجزاء 16 م.ب بالتوازي على كافة أنوية المعالج مع تجاوز تلقائي للملفات غير القابلة للضغط وذاكرة محدودة.'
+                  : 'Compresses & encrypts 16 MB chunks in parallel across all CPU cores, auto-skipping incompressible media with bounded RAM.'
+              }
+              className="w-full"
+            />
           </div>
 
           <p className="text-xs text-[var(--color-muted,#475E7A)] leading-relaxed">

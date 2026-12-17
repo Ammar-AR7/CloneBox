@@ -1,6 +1,7 @@
 use crate::archive::format::{
-    self, ArchiveEntry, BlockRootMeta, PreparedBlock, StreamingArchiveWriter, ENTRY_TYPE_DIR,
-    ENTRY_TYPE_FILE, ENTRY_TYPE_META, ROOTS_META_PATH,
+    self, ArchiveEntry, BlockRootMeta, ParallelBudgetPermit, ParallelByteBudget, ParallelWorkQueue,
+    PreparedBlock, StreamingArchiveWriter, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE, ENTRY_TYPE_META,
+    ROOTS_META_PATH,
 };
 use crate::archive::sfx;
 use crate::archive::tokens::{
@@ -15,16 +16,16 @@ use crate::models::{
     PackConfig, PackOutputMode, PackResult, PackageAppSummary, PackageManifest, ShortcutEntry,
 };
 use glob::Pattern;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
-pub const DEFAULT_STREAMING_PART_RAW_LIMIT: u64 = 192 * 1024 * 1024;
+pub const DEFAULT_STREAMING_PART_RAW_LIMIT: u64 = 16 * 1024 * 1024;
 
 struct TempFileGuard {
     path: PathBuf,
@@ -326,25 +327,69 @@ impl<'a> StreamingProgressCtx<'a> {
             self.compressed_out_bytes.fetch_add(add, Ordering::Relaxed);
         }
         if sub > 0 {
-            self.compressed_out_bytes.fetch_sub(sub, Ordering::Relaxed);
+            let _ = self.compressed_out_bytes.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(sub)),
+            );
         }
     }
 }
 
-struct StreamingPackSink<'a, W: Write + Seek> {
-    writer: StreamingArchiveWriter<W>,
-    compression_level: i32,
+struct PackTask {
+    seq: usize,
+    key: String,
+    app_id: String,
+    layer: String,
+    subkey: Option<String>,
+    raw_payload: Vec<u8>,
     encrypted: bool,
-    derived_key: Option<&'a [u8; 32]>,
-    base_nonce: Option<&'a [u8; format::NONCE_LEN]>,
-    cancel_flag: Option<&'a Arc<AtomicBool>>,
-    progress: &'a StreamingProgressCtx<'a>,
-    total_uncompressed_bytes: u64,
-    total_compressed_bytes: u64,
-    block_count: usize,
+    permit: ParallelBudgetPermit,
 }
 
-impl<'a, W: Write + Seek> StreamingPackSink<'a, W> {
+struct CompletedPackBlock {
+    seq: usize,
+    key: String,
+    raw_len: u64,
+    comp_len: u64,
+    prepared: PreparedBlock,
+    _permit: ParallelBudgetPermit,
+}
+
+fn record_pack_error(slot: &Mutex<Option<String>>, err: String) {
+    let mut guard = slot.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(err);
+    }
+}
+
+struct StreamingPackSink<'a> {
+    next_seq: usize,
+    encrypted: bool,
+    cancel_flag: Option<&'a Arc<AtomicBool>>,
+    progress: &'a StreamingProgressCtx<'a>,
+    budget: Arc<ParallelByteBudget>,
+    task_queue: Arc<ParallelWorkQueue<PackTask>>,
+    abort_flag: Arc<AtomicBool>,
+    first_error: Arc<Mutex<Option<String>>>,
+}
+
+impl<'a> StreamingPackSink<'a> {
+    fn check_abort_or_err(&self) -> Result<(), String> {
+        if let Some(err) = self.first_error.lock().unwrap().clone() {
+            return Err(err);
+        }
+        if self
+            .cancel_flag
+            .map(|f| f.load(Ordering::SeqCst))
+            .unwrap_or(false)
+            || self.abort_flag.load(Ordering::SeqCst)
+        {
+            return Err("Pack operation cancelled by user".to_string());
+        }
+        Ok(())
+    }
+
     fn write_block(
         &mut self,
         key: String,
@@ -354,86 +399,309 @@ impl<'a, W: Write + Seek> StreamingPackSink<'a, W> {
         raw_payload: Vec<u8>,
         count_as_non_file: bool,
     ) -> Result<(), String> {
-        if self
-            .cancel_flag
-            .map(|f| f.load(Ordering::SeqCst))
-            .unwrap_or(false)
-        {
-            return Err("Pack operation cancelled by user".to_string());
-        }
+        self.check_abort_or_err()?;
 
         let raw_len = raw_payload.len() as u64;
         if count_as_non_file {
             self.progress.on_non_file_payload(raw_len);
         }
-        let sha_hex = format::sha256_hex(&raw_payload);
-        let mut reported_comp: usize = 0;
-        let compressed = format::compress_payload_with_progress(
-            &raw_payload,
-            self.compression_level,
-            &|| {
-                self.cancel_flag
-                    .map(|f| f.load(Ordering::SeqCst))
-                    .unwrap_or(false)
-            },
-            |chunk_raw_len, comp_so_far| {
-                let delta = comp_so_far.saturating_sub(reported_comp);
-                reported_comp = comp_so_far;
-                self.progress
-                    .on_compress_chunk(&key, chunk_raw_len as u64, delta as u64);
-            },
-        )?;
-        drop(raw_payload);
 
-        let block_idx = self.writer.next_block_index();
-        let payload_on_disk = if let (Some(k), Some(bn)) = (self.derived_key, self.base_nonce) {
-            let ct = format::encrypt_block(k, bn, block_idx, &key, &compressed)?;
-            drop(compressed);
-            ct
-        } else {
-            compressed
+        let Some(permit) = self.budget.acquire(raw_len.max(4096)) else {
+            return Err(self
+                .first_error
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "Pack operation cancelled by user".to_string()));
         };
 
-        let comp_len = payload_on_disk.len() as u64;
-        let reported_u64 = reported_comp as u64;
-        if comp_len >= reported_u64 {
-            self.progress.adjust_compressed_out(comp_len - reported_u64, 0);
-        } else {
-            self.progress.adjust_compressed_out(0, reported_u64 - comp_len);
-        }
+        self.check_abort_or_err()?;
 
-        let prepared = PreparedBlock {
-            key: key.clone(),
+        let seq = self.next_seq;
+        self.next_seq += 1;
+
+        let task = PackTask {
+            seq,
+            key,
             app_id,
             layer,
             subkey,
-            uncompressed_size: raw_len,
-            sha256_hex: sha_hex,
-            payload_on_disk,
+            raw_payload,
             encrypted: self.encrypted,
+            permit,
         };
-        self.writer.write_prepared_block(&prepared)?;
-        drop(prepared);
-
-        self.total_uncompressed_bytes = self.total_uncompressed_bytes.saturating_add(raw_len);
-        self.total_compressed_bytes = self.total_compressed_bytes.saturating_add(comp_len);
-        self.block_count += 1;
-        self.progress.emit_throttled(
-            format!("Packed {}", key),
-            Some(key),
-            None,
-            false,
-        );
+        if !self.task_queue.push(task) {
+            return Err(self
+                .first_error
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| "Pack operation cancelled by user".to_string()));
+        }
         Ok(())
     }
+}
 
-    fn finish(self) -> Result<(W, format::ArchiveIndex, u64, u64, usize), String> {
-        let total_uncomp = self.total_uncompressed_bytes;
-        let total_comp = self.total_compressed_bytes;
-        let count = self.block_count;
-        let (writer, index) = self.writer.finish()?;
-        Ok((writer, index, total_uncomp, total_comp, count))
-    }
+fn run_parallel_pack_scope<'a, W, F>(
+    archive_writer: StreamingArchiveWriter<W>,
+    compression_level: i32,
+    turbo_mode: bool,
+    encrypted: bool,
+    derived_key: Option<&'a [u8; 32]>,
+    base_nonce: Option<&'a [u8; format::NONCE_LEN]>,
+    cancel_flag: Option<&'a Arc<AtomicBool>>,
+    progress: &'a StreamingProgressCtx<'a>,
+    produce: F,
+) -> Result<(W, format::ArchiveIndex, u64, u64, usize), String>
+where
+    W: Write + Seek + Send,
+    F: FnOnce(&mut StreamingPackSink<'a>) -> Result<(), String>,
+{
+    let worker_count = format::resolve_parallel_workers(turbo_mode);
+    let budget = ParallelByteBudget::new(worker_count);
+    let task_queue = ParallelWorkQueue::<PackTask>::new();
+    let done_queue = ParallelWorkQueue::<CompletedPackBlock>::new();
+    let abort_flag = Arc::new(AtomicBool::new(false));
+    let first_error = Arc::new(Mutex::new(None::<String>));
+    let remaining_workers = Arc::new(AtomicUsize::new(worker_count));
+
+    std::thread::scope(|scope| {
+        let mut worker_handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let tq = Arc::clone(&task_queue);
+            let dq = Arc::clone(&done_queue);
+            let bg = Arc::clone(&budget);
+            let af = Arc::clone(&abort_flag);
+            let fe = Arc::clone(&first_error);
+            let rem = Arc::clone(&remaining_workers);
+
+            let handle = scope.spawn(move || {
+                let fail_all = |msg: String| {
+                    record_pack_error(&fe, msg);
+                    af.store(true, Ordering::SeqCst);
+                    bg.abort();
+                    tq.abort();
+                    dq.abort();
+                };
+
+                while let Some(task) = tq.pop() {
+                    if af.load(Ordering::SeqCst)
+                        || cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false)
+                    {
+                        fail_all("Pack operation cancelled by user".to_string());
+                        break;
+                    }
+
+                    let raw_len = task.raw_payload.len() as u64;
+                    let sha_hex = format::sha256_hex(&task.raw_payload);
+                    let mut reported_comp: usize = 0;
+
+                    let comp_res = format::compress_payload_with_progress(
+                        &task.raw_payload,
+                        compression_level,
+                        &|| {
+                            af.load(Ordering::SeqCst)
+                                || cancel_flag
+                                    .map(|f| f.load(Ordering::SeqCst))
+                                    .unwrap_or(false)
+                        },
+                        |chunk_raw_len, comp_so_far| {
+                            let delta = comp_so_far.saturating_sub(reported_comp);
+                            reported_comp = comp_so_far;
+                            progress.on_compress_chunk(
+                                &task.key,
+                                chunk_raw_len as u64,
+                                delta as u64,
+                            );
+                        },
+                    );
+                    drop(task.raw_payload);
+
+                    let compressed = match comp_res {
+                        Ok(c) => c,
+                        Err(e) => {
+                            fail_all(e);
+                            break;
+                        }
+                    };
+
+                    let payload_on_disk = if let (Some(k), Some(bn)) = (derived_key, base_nonce) {
+                        match format::encrypt_block(k, bn, task.seq as u64, &task.key, &compressed) {
+                            Ok(ct) => {
+                                drop(compressed);
+                                ct
+                            }
+                            Err(e) => {
+                                fail_all(e);
+                                break;
+                            }
+                        }
+                    } else {
+                        compressed
+                    };
+
+                    let comp_len = payload_on_disk.len() as u64;
+                    let reported_u64 = reported_comp as u64;
+                    if comp_len >= reported_u64 {
+                        progress.adjust_compressed_out(comp_len - reported_u64, 0);
+                    } else {
+                        progress.adjust_compressed_out(0, reported_u64 - comp_len);
+                    }
+
+                    let prepared = PreparedBlock {
+                        key: task.key.clone(),
+                        app_id: task.app_id,
+                        layer: task.layer,
+                        subkey: task.subkey,
+                        uncompressed_size: raw_len,
+                        sha256_hex: sha_hex,
+                        payload_on_disk,
+                        encrypted: task.encrypted,
+                    };
+
+                    if !dq.push(CompletedPackBlock {
+                        seq: task.seq,
+                        key: task.key,
+                        raw_len,
+                        comp_len,
+                        prepared,
+                        _permit: task.permit,
+                    }) {
+                        break;
+                    }
+                }
+
+                if rem.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    dq.close();
+                }
+            });
+            worker_handles.push(handle);
+        }
+
+        let writer_handle = {
+            let dq = Arc::clone(&done_queue);
+            let bg = Arc::clone(&budget);
+            let af = Arc::clone(&abort_flag);
+            let fe = Arc::clone(&first_error);
+            let tq = Arc::clone(&task_queue);
+
+            scope.spawn(
+                move || -> Result<(W, format::ArchiveIndex, u64, u64, usize), String> {
+                    let mut writer = archive_writer;
+                    let mut next_write_seq: usize = 0;
+                    let mut pending: BTreeMap<usize, CompletedPackBlock> = BTreeMap::new();
+                    let mut total_uncomp: u64 = 0;
+                    let mut total_comp: u64 = 0;
+                    let mut block_count: usize = 0;
+
+                    while let Some(item) = dq.pop() {
+                        if af.load(Ordering::SeqCst) {
+                            return Err(fe
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| "Pack operation cancelled by user".to_string()));
+                        }
+                        pending.insert(item.seq, item);
+                        while let Some(ready) = pending.remove(&next_write_seq) {
+                            if let Err(e) = writer.write_prepared_block(&ready.prepared) {
+                                record_pack_error(&fe, e.clone());
+                                af.store(true, Ordering::SeqCst);
+                                bg.abort();
+                                tq.abort();
+                                dq.abort();
+                                return Err(e);
+                            }
+                            let key_label = ready.key.clone();
+                            total_uncomp = total_uncomp.saturating_add(ready.raw_len);
+                            total_comp = total_comp.saturating_add(ready.comp_len);
+                            block_count += 1;
+                            drop(ready);
+                            next_write_seq += 1;
+
+                            progress.emit_throttled(
+                                format!("Packed {}", key_label),
+                                Some(key_label),
+                                None,
+                                false,
+                            );
+                        }
+                    }
+
+                    if af.load(Ordering::SeqCst) {
+                        return Err(fe
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| "Pack operation cancelled by user".to_string()));
+                    }
+
+                    while let Some(ready) = pending.remove(&next_write_seq) {
+                        writer.write_prepared_block(&ready.prepared)?;
+                        total_uncomp = total_uncomp.saturating_add(ready.raw_len);
+                        total_comp = total_comp.saturating_add(ready.comp_len);
+                        block_count += 1;
+                        drop(ready);
+                        next_write_seq += 1;
+                    }
+
+                    if !pending.is_empty() {
+                        return Err("Parallel pack sequence mismatch while flushing blocks".to_string());
+                    }
+
+                    let (raw_writer, index) = writer.finish()?;
+                    Ok((raw_writer, index, total_uncomp, total_comp, block_count))
+                },
+            )
+        };
+
+        let mut sink = StreamingPackSink {
+            next_seq: 0,
+            encrypted,
+            cancel_flag,
+            progress,
+            budget: Arc::clone(&budget),
+            task_queue: Arc::clone(&task_queue),
+            abort_flag: Arc::clone(&abort_flag),
+            first_error: Arc::clone(&first_error),
+        };
+
+        let produce_res = produce(&mut sink);
+        if let Err(ref e) = produce_res {
+            record_pack_error(&first_error, e.clone());
+            abort_flag.store(true, Ordering::SeqCst);
+            budget.abort();
+            task_queue.abort();
+            done_queue.abort();
+        } else {
+            task_queue.close();
+        }
+
+        for h in worker_handles {
+            if h.join().is_err() {
+                record_pack_error(
+                    &first_error,
+                    "Compression worker thread panicked unexpectedly".to_string(),
+                );
+                abort_flag.store(true, Ordering::SeqCst);
+                budget.abort();
+                done_queue.abort();
+            }
+        }
+
+        let writer_res = match writer_handle.join() {
+            Ok(res) => res,
+            Err(_) => Err("Archive writer thread panicked unexpectedly".to_string()),
+        };
+
+        if let Err(e) = produce_res {
+            return Err(e);
+        }
+        if let Some(e) = first_error.lock().unwrap().clone() {
+            return Err(e);
+        }
+        writer_res
+    })
 }
 
 struct RootSource<'a> {
@@ -1188,7 +1456,7 @@ pub fn pack_bundle_with_options(
                 e
             )
         })?;
-        let mut buf_writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut buf_writer = BufWriter::with_capacity(1024 * 1024, file);
 
         let base_offset = if let Some(ref prepared_stub) = prepared_stub_opt {
             sfx::copy_stub_to_writer(prepared_stub.path(), &mut buf_writer, cancel_flag)?
@@ -1199,28 +1467,25 @@ pub fn pack_bundle_with_options(
         let archive_writer =
             StreamingArchiveWriter::begin(buf_writer, base_offset, encrypted, salt_nonce)?;
 
-        let mut sink = StreamingPackSink {
-            writer: archive_writer,
-            compression_level: config.compression_level,
+        let (mut writer, _index, total_uncomp, total_comp, block_count) = run_parallel_pack_scope(
+            archive_writer,
+            config.compression_level,
+            config.turbo_mode,
             encrypted,
-            derived_key: key_ref,
-            base_nonce: nonce_ref,
+            key_ref,
+            nonce_ref,
             cancel_flag,
-            progress: &progress,
-            total_uncompressed_bytes: 0,
-            total_compressed_bytes: 0,
-            block_count: 0,
-        };
+            &progress,
+            |sink| -> Result<(), String> {
+                let mut app_summaries: Vec<PackageAppSummary> = Vec::new();
+                let mut all_heavy_dirs: Vec<HeavyDirInfo> = Vec::new();
+                let mut seen_heavy_ids: HashSet<String> = HashSet::new();
+                let mut all_env_vars: Vec<EnvVarEntry> = Vec::new();
+                let mut seen_env_keys: HashSet<(String, String)> = HashSet::new();
+                let mut dep_graph: HashMap<String, Vec<String>> = HashMap::new();
+                let mut app_ids: Vec<String> = Vec::new();
 
-        let mut app_summaries: Vec<PackageAppSummary> = Vec::new();
-        let mut all_heavy_dirs: Vec<HeavyDirInfo> = Vec::new();
-        let mut seen_heavy_ids: HashSet<String> = HashSet::new();
-        let mut all_env_vars: Vec<EnvVarEntry> = Vec::new();
-        let mut seen_env_keys: HashSet<(String, String)> = HashSet::new();
-        let mut dep_graph: HashMap<String, Vec<String>> = HashMap::new();
-        let mut app_ids: Vec<String> = Vec::new();
-
-        let standard_ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
+                let standard_ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
 
         for fp in &effective_footprints {
             if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
@@ -1756,8 +2021,9 @@ pub fn pack_bundle_with_options(
             manifest_bytes,
             true,
         )?;
-
-        let (mut writer, _index, total_uncomp, total_comp, block_count) = sink.finish()?;
+        Ok(())
+            },
+        )?;
         if prepared_stub_opt.is_some() {
             sfx::write_sfx_trailer(&mut writer, base_offset)?;
         }

@@ -293,6 +293,8 @@ pub struct PackConfig {
     pub footprint_overrides: HashMap<String, AppFootprintOverride>,
     #[serde(default)]
     pub app_layer_selections: HashMap<String, AppLayerSelection>,
+    #[serde(default = "default_true_val")]
+    pub turbo_mode: bool,
 }
 
 impl PackConfig {
@@ -501,6 +503,8 @@ pub struct RestoreConfig {
     pub run_health_checks: bool,
     #[serde(default)]
     pub app_layer_selections: HashMap<String, AppLayerSelection>,
+    #[serde(default = "default_true_val")]
+    pub turbo_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

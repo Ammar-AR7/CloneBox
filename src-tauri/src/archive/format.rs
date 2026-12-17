@@ -4,8 +4,10 @@ use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
+use std::sync::{Arc, Condvar, Mutex};
 use zeroize::Zeroizing;
 
 pub const MAGIC: &[u8; 8] = b"CLONEBX1";
@@ -17,6 +19,7 @@ pub const NONCE_LEN: usize = 12;
 pub const ENCRYPTION_HEADER_SIZE: usize = SALT_LEN + NONCE_LEN;
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
 
+pub const CODEC_RAW: u8 = 0;
 pub const CODEC_FLATE2: u8 = 1;
 pub const CODEC_BROTLI: u8 = 2;
 
@@ -210,6 +213,30 @@ impl<'a> Write for TrackedVecWriter<'a> {
     }
 }
 
+fn raw_payload_block(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + data.len());
+    out.push(CODEC_RAW);
+    out.extend_from_slice(data);
+    out
+}
+
+/// Fast 64 KB probe to detect already-compressed payloads (e.g. `.pak`, `.mp4`, `.zip`, `.png`)
+/// so we don't burn CPU cycles on incompressible assets.
+fn is_likely_incompressible(data: &[u8]) -> bool {
+    const PROBE_THRESHOLD: usize = 256 * 1024;
+    const PROBE_SAMPLE: usize = 64 * 1024;
+    if data.len() < PROBE_THRESHOLD {
+        return false;
+    }
+    let sample = &data[..PROBE_SAMPLE.min(data.len())];
+    let mut probe_out = Vec::with_capacity(PROBE_SAMPLE + 64);
+    let mut encoder = flate2::write::DeflateEncoder::new(&mut probe_out, flate2::Compression::fast());
+    if encoder.write_all(sample).is_err() || encoder.finish().is_err() {
+        return false;
+    }
+    probe_out.len() >= (sample.len() * 98) / 100
+}
+
 pub fn compress_payload_with_progress<F>(
     data: &[u8],
     level: i32,
@@ -221,6 +248,16 @@ where
 {
     const CHUNK_SIZE: usize = 512 * 1024;
     let lvl = level.clamp(1, 19);
+
+    if is_likely_incompressible(data) {
+        if cancel_check() {
+            return Err("Job cancelled by user".to_string());
+        }
+        let out = raw_payload_block(data);
+        on_chunk(data.len(), out.len());
+        return Ok(out);
+    }
+
     let written = std::sync::atomic::AtomicUsize::new(1);
 
     if lvl <= 9 {
@@ -248,16 +285,28 @@ where
                 .finish()
                 .map_err(|e| format!("Flate2 compression finish failed: {}", e))?;
         }
+        if out.len() >= data.len() + 1 {
+            return Ok(raw_payload_block(data));
+        }
         Ok(out)
     } else {
-        let quality = (lvl - 6).clamp(4, 11) as u32;
+        // Balanced high-density Brotli quality mapping: L17 -> Q8 (high ratio & multi-core scalable), L18 -> Q9, L19 -> Q10
+        let quality: u32 = match lvl {
+            10 | 11 => 4,
+            12 | 13 => 5,
+            14 => 6,
+            15 | 16 => 7,
+            17 => 8,
+            18 => 9,
+            _ => 10,
+        };
         let mut out = vec![CODEC_BROTLI];
         {
             let tracked = TrackedVecWriter {
                 buf: &mut out,
                 written: &written,
             };
-            let mut writer = brotli::CompressorWriter::new(tracked, 4096, quality, 22);
+            let mut writer = brotli::CompressorWriter::new(tracked, 65536, quality, 22);
             for chunk in data.chunks(CHUNK_SIZE) {
                 if cancel_check() {
                     return Err("Job cancelled by user".to_string());
@@ -274,6 +323,9 @@ where
                 .flush()
                 .map_err(|e| format!("Brotli compression flush failed: {}", e))?;
         }
+        if out.len() >= data.len() + 1 {
+            return Ok(raw_payload_block(data));
+        }
         Ok(out)
     }
 }
@@ -287,6 +339,7 @@ pub fn decompress_payload(encoded: &[u8]) -> Result<Vec<u8>, String> {
         return Err("Empty compressed block payload".to_string());
     }
     match encoded[0] {
+        CODEC_RAW => Ok(encoded[1..].to_vec()),
         CODEC_FLATE2 => {
             let mut decoder = flate2::read::ZlibDecoder::new(&encoded[1..]);
             let mut out = Vec::new();
@@ -436,12 +489,9 @@ pub fn read_archive_metadata<R: Read + Seek>(
     Ok((header, index))
 }
 
-pub fn read_block_unchecked<R: Read + Seek>(
+pub fn read_block_raw<R: Read + Seek + ?Sized>(
     reader: &mut R,
-    header: &ArchiveHeader,
-    block_index: usize,
     block: &PackageBlockInfo,
-    key: Option<&[u8; 32]>,
 ) -> Result<Vec<u8>, String> {
     if block.compressed_size > 2 * 1024 * 1024 * 1024 {
         return Err(format!("Block '{}' size exceeds safety limit", block.key));
@@ -453,7 +503,17 @@ pub fn read_block_unchecked<R: Read + Seek>(
     reader
         .read_exact(&mut raw_bytes)
         .map_err(|e| format!("Failed to read block '{}': {}", block.key, e))?;
+    Ok(raw_bytes)
+}
 
+pub fn decode_and_verify_raw_block(
+    raw_bytes: Vec<u8>,
+    header: &ArchiveHeader,
+    block_index: usize,
+    block: &PackageBlockInfo,
+    key: Option<&[u8; 32]>,
+    verify_hash: bool,
+) -> Result<Vec<u8>, String> {
     let compressed = if header.is_encrypted() || block.encrypted {
         let k = key.ok_or_else(|| {
             format!(
@@ -470,7 +530,28 @@ pub fn read_block_unchecked<R: Read + Seek>(
         raw_bytes
     };
 
-    decompress_payload(&compressed)
+    let plain = decompress_payload(&compressed)?;
+    if verify_hash {
+        let actual = sha256_hex(&plain);
+        if actual != block.blake3 {
+            return Err(format!(
+                "Integrity check failed for block '{}': expected {}, got {}",
+                block.key, block.blake3, actual
+            ));
+        }
+    }
+    Ok(plain)
+}
+
+pub fn read_block_unchecked<R: Read + Seek>(
+    reader: &mut R,
+    header: &ArchiveHeader,
+    block_index: usize,
+    block: &PackageBlockInfo,
+    key: Option<&[u8; 32]>,
+) -> Result<Vec<u8>, String> {
+    let raw_bytes = read_block_raw(reader, block)?;
+    decode_and_verify_raw_block(raw_bytes, header, block_index, block, key, false)
 }
 
 pub fn read_block_verified<R: Read + Seek>(
@@ -480,15 +561,8 @@ pub fn read_block_verified<R: Read + Seek>(
     block: &PackageBlockInfo,
     key: Option<&[u8; 32]>,
 ) -> Result<Vec<u8>, String> {
-    let plain = read_block_unchecked(reader, header, block_index, block, key)?;
-    let actual = sha256_hex(&plain);
-    if actual != block.blake3 {
-        return Err(format!(
-            "Integrity check failed for block '{}': expected {}, got {}",
-            block.key, block.blake3, actual
-        ));
-    }
-    Ok(plain)
+    let raw_bytes = read_block_raw(reader, block)?;
+    decode_and_verify_raw_block(raw_bytes, header, block_index, block, key, true)
 }
 
 #[derive(Debug, Clone)]
@@ -745,6 +819,163 @@ pub fn write_archive_at_offset<W: Write + Seek>(
     Ok(index)
 }
 
+/// Computes the worker thread count based on hardware logical cores and Turbo CPU mode.
+pub fn resolve_parallel_workers(turbo_mode: bool) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    if turbo_mode {
+        cores.clamp(1, 32)
+    } else {
+        (cores / 2).max(1)
+    }
+}
+
+struct BudgetState {
+    in_flight_bytes: u64,
+    in_flight_count: usize,
+    aborted: bool,
+}
+
+/// Bounded in-flight RAM controller with fast wakeup on abort/cancellation.
+pub struct ParallelByteBudget {
+    max_bytes: u64,
+    max_slots: usize,
+    state: Mutex<BudgetState>,
+    cv: Condvar,
+}
+
+/// RAII permit releasing its reserved byte/slot quota back to [`ParallelByteBudget`].
+pub struct ParallelBudgetPermit {
+    budget: Arc<ParallelByteBudget>,
+    bytes: u64,
+}
+
+impl Drop for ParallelBudgetPermit {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
+impl ParallelByteBudget {
+    /// Creates a new in-flight memory budget scaled to CPU concurrency.
+    pub fn new(worker_count: usize) -> Arc<Self> {
+        let max_bytes = ((worker_count as u64) * 24 * 1024 * 1024)
+            .clamp(128 * 1024 * 1024, 512 * 1024 * 1024);
+        let max_slots = (worker_count.saturating_mul(2).max(4)).min(48);
+        Arc::new(Self {
+            max_bytes,
+            max_slots,
+            state: Mutex::new(BudgetState {
+                in_flight_bytes: 0,
+                in_flight_count: 0,
+                aborted: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Acquires capacity for an item of `bytes`; allows at least 1 large block at a time to avoid deadlock.
+    pub fn acquire(self: &Arc<Self>, bytes: u64) -> Option<ParallelBudgetPermit> {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            if st.aborted {
+                return None;
+            }
+            let fits_slots = st.in_flight_count < self.max_slots;
+            let fits_bytes = st.in_flight_bytes.saturating_add(bytes) <= self.max_bytes;
+            if st.in_flight_count == 0 || (fits_slots && fits_bytes) {
+                st.in_flight_bytes = st.in_flight_bytes.saturating_add(bytes);
+                st.in_flight_count += 1;
+                return Some(ParallelBudgetPermit {
+                    budget: Arc::clone(self),
+                    bytes,
+                });
+            }
+            st = self.cv.wait(st).unwrap();
+        }
+    }
+
+    /// Signals abort and wakes all blocked acquirers immediately.
+    pub fn abort(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.aborted = true;
+        self.cv.notify_all();
+    }
+
+    fn release(&self, bytes: u64) {
+        let mut st = self.state.lock().unwrap();
+        st.in_flight_bytes = st.in_flight_bytes.saturating_sub(bytes);
+        st.in_flight_count = st.in_flight_count.saturating_sub(1);
+        self.cv.notify_all();
+    }
+}
+
+struct QueueInner<T> {
+    items: VecDeque<T>,
+    closed: bool,
+    aborted: bool,
+}
+
+/// Multi-producer, multi-consumer thread-safe queue built purely on `std::sync`.
+pub struct ParallelWorkQueue<T> {
+    inner: Mutex<QueueInner<T>>,
+    cv: Condvar,
+}
+
+impl<T> ParallelWorkQueue<T> {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(QueueInner {
+                items: VecDeque::new(),
+                closed: false,
+                aborted: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub fn push(&self, item: T) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.closed || g.aborted {
+            return false;
+        }
+        g.items.push_back(item);
+        self.cv.notify_one();
+        true
+    }
+
+    pub fn pop(&self) -> Option<T> {
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            if g.aborted {
+                return None;
+            }
+            if let Some(item) = g.items.pop_front() {
+                return Some(item);
+            }
+            if g.closed {
+                return None;
+            }
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+
+    pub fn close(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
+        self.cv.notify_all();
+    }
+
+    pub fn abort(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.aborted = true;
+        g.closed = true;
+        g.items.clear();
+        self.cv.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,6 +1016,19 @@ mod tests {
             decompress_payload(&c_brotli).expect("brotli decompress"),
             sample
         );
+
+        // High-entropy random-like buffer must fast-skip into CODEC_RAW without expanding
+        let mut rng_buf = Vec::with_capacity(300 * 1024);
+        let mut state: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        for _ in 0..(300 * 1024) {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng_buf.push((state >> 32) as u8);
+        }
+        let c_raw = compress_payload(&rng_buf, 17).expect("incompressible raw fast-path");
+        assert_eq!(c_raw[0], CODEC_RAW);
+        assert_eq!(decompress_payload(&c_raw).expect("raw decompress"), rng_buf);
     }
 
     #[test]

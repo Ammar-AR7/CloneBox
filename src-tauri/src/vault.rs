@@ -712,6 +712,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
@@ -788,6 +789,7 @@ mod tests {
             include_runtime_snapshot: false,
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
 
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)

@@ -197,6 +197,7 @@ fn build_default_pack_config(
         include_runtime_snapshot: false,
         footprint_overrides: HashMap::new(),
         app_layer_selections: HashMap::new(),
+        turbo_mode: true,
     }
 }
 
@@ -360,6 +361,7 @@ fn sim_1_layered_pack_inspect_verify_and_tamper_detection() {
             rebuild_shortcuts: false,
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
+            turbo_mode: true,
         };
         let restore_res =
             restore_bundle_sync(&restore_cfg, None, None).expect("restore verify succeeds");
@@ -517,6 +519,7 @@ fn sim_2_cross_path_selective_restore_and_config_remapping() {
         rebuild_shortcuts: false,
         run_health_checks: false,
         app_layer_selections: HashMap::new(),
+        turbo_mode: true,
     };
 
     let res = restore_bundle_sync(&restore_cfg, None, None).expect("selective restore succeeds");
@@ -617,6 +620,7 @@ fn sim_3_smart_cache_merge_restores_missing_and_preserves_newer() {
         rebuild_shortcuts: false,
         run_health_checks: false,
         app_layer_selections: HashMap::new(),
+        turbo_mode: true,
     };
     let full_res = restore_bundle_sync(&full_cfg, None, None).expect("initial cache restore");
     assert!(full_res.success);
@@ -732,6 +736,7 @@ fn sim_4_encrypted_archive_password_enforcement_and_roundtrip() {
         rebuild_shortcuts: false,
         run_health_checks: false,
         app_layer_selections: HashMap::new(),
+        turbo_mode: true,
     };
     assert!(restore_bundle_sync(&wrong_restore_cfg, None, None).is_err());
     assert!(!target_dir.exists());
@@ -824,6 +829,7 @@ fn sim_5_transactional_rollback_restores_preexisting_files_on_failure() {
         rebuild_shortcuts: false,
         run_health_checks: false,
         app_layer_selections: HashMap::new(),
+        turbo_mode: true,
     };
 
     let rb_res = restore_bundle_with_hook(

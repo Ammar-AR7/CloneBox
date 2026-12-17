@@ -750,6 +750,7 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     expect(submittedConfig.exportSfxExe).toBe(true);
     expect(submittedConfig.includeRuntime).toBe(true);
     expect(submittedConfig.includeCache).toBe(true);
+    expect(submittedConfig.turboMode).toBe(true);
   });
 
   it('simulates Restore Next-Next & Smart Cache Merge with password unlock, ENV remap, UAC/Process Guard & Health Check', async () => {
@@ -892,19 +893,21 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
       expect(restore.container.textContent).toContain('1 Remapped');
     });
 
-    // Step 2 -> Step 3 (triggers preflightRestore)
+    // Step 2 -> Step 3 (triggers preflightRestore with canProceed: false)
     clickEl(findButtonByText(restore.container, 'Next'));
     await waitForCondition(() => {
       expect(restore.container.textContent).toContain('Administrator Privileges Required (UAC)');
       expect(restore.container.textContent).toContain('flutter.exe');
       expect(restore.container.textContent).toContain('PID: 4321');
     });
+    expect(findButtonByText(restore.container, 'Start Restore Execution').disabled).toBe(true);
 
     // Close locking process -> re-runs preflight -> ready
     clickEl(findButtonByText(restore.container, 'Safely Close Processes'));
     await waitForCondition(() => {
       expect(api.terminateProcesses).toHaveBeenCalledWith({ pids: [4321] });
       expect(restore.container.textContent).toContain('Ready to Restore');
+      expect(findButtonByText(restore.container, 'Start Restore Execution').disabled).toBe(false);
     });
 
     // Step 3 -> Step 4: Execute restoreBundle

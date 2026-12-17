@@ -110,6 +110,7 @@ export const PackPage: React.FC = () => {
   const [packageName, setPackageName] = useState<string>('clonebox-bundle');
   const [outputPath, setOutputPath] = useState<string>('clonebox-bundle.clonebox');
   const [compressionLevel, setCompressionLevel] = useState<number>(9);
+  const [turboMode, setTurboMode] = useState<boolean>(true);
   const [encryptWithPassword, setEncryptWithPassword] = useState<boolean>(false);
   const [password, setPassword] = useState<string>('');
   const [confirmPassword, setConfirmPassword] = useState<string>('');
@@ -670,6 +671,7 @@ export const PackPage: React.FC = () => {
       ...(Object.keys(resolvedAppLayerSelections).length > 0
         ? { appLayerSelections: resolvedAppLayerSelections }
         : {}),
+      turboMode,
     };
 
     setLocalProgress(null);
@@ -919,6 +921,8 @@ export const PackPage: React.FC = () => {
           targetPathsForGuard={targetPathsForGuard}
           uncompressedBreakdown={uncompressedBreakdown}
           drives={drives}
+          turboMode={turboMode}
+          onToggleTurboMode={setTurboMode}
         />
       )}
 

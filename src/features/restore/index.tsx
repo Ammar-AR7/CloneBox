@@ -650,6 +650,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       updateEnv,
       rebuildShortcuts,
       runHealthChecks: true,
+      turboMode: true,
       ...(resolvedAppLayerSelections
         ? { appLayerSelections: resolvedAppLayerSelections }
         : {}),
@@ -1064,6 +1065,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       setCurrentStep(3);
       void runPreflight();
     } else if (currentStep === 3) {
+      if (preflightReport && !preflightReport.canProceed) return;
       setCurrentStep(4);
       void executeRestore();
     }
@@ -1518,7 +1520,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
                 ) : (
                   <Button
                     variant="primary"
-                    disabled={preflightLoading}
+                    disabled={preflightLoading || Boolean(preflightReport && !preflightReport.canProceed)}
                     onClick={handleNextStep}
                   >
                     <Play className="w-4 h-4" />
