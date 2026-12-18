@@ -26,6 +26,7 @@ import { useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
 import type {
   AppCategory,
+  CatalogScanMeta,
   CustomAppEntry,
   CustomDevStack,
   DevStack,
@@ -37,7 +38,13 @@ import { FootprintInspectorModal, type InspectTarget } from './FootprintInspecto
 import { CustomDevStackModal } from './CustomDevStackModal';
 import { CustomAppModal } from './CustomAppModal';
 import {
+  CATALOG_META_QUERY_KEY,
+  CATALOG_STALE_TIME_MS,
+  DEV_STACKS_QUERY_KEY,
+  fetchInstalledAppsCatalog,
   getExplorerCopy,
+  INSTALLED_APPS_QUERY_KEY,
+  refreshInstalledAppsCatalog,
   resolveSmartAppGroup,
   writeMoverHandoff,
   writePackHandoff,
@@ -128,17 +135,29 @@ export const ExplorerPage: React.FC = () => {
   });
 
   const appsQuery = useQuery({
-    queryKey: ['explorer', 'installed-apps'],
-    queryFn: () => cloneboxApi.scanInstalledApps(),
+    queryKey: INSTALLED_APPS_QUERY_KEY,
+    queryFn: () => fetchInstalledAppsCatalog(queryClient, false),
+    staleTime: CATALOG_STALE_TIME_MS,
+  });
+
+  const catalogMetaQuery = useQuery<CatalogScanMeta | null>({
+    queryKey: CATALOG_META_QUERY_KEY,
+    queryFn: () =>
+      queryClient.getQueryData<CatalogScanMeta>(CATALOG_META_QUERY_KEY) ?? null,
+    enabled: false,
   });
 
   const stacksQuery = useQuery({
-    queryKey: ['explorer', 'dev-stacks'],
+    queryKey: DEV_STACKS_QUERY_KEY,
     queryFn: () => cloneboxApi.scanDevStacks(),
+    staleTime: CATALOG_STALE_TIME_MS,
   });
+
+  const [forceRefreshing, setForceRefreshing] = useState(false);
 
   const apps = appsQuery.data ?? [];
   const stacks = stacksQuery.data ?? [];
+  const catalogMeta = catalogMetaQuery.data;
 
   const appNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -291,16 +310,25 @@ export const ExplorerPage: React.FC = () => {
     void navigate({ to: '/mover' });
   };
 
-  const handleRefresh = () => {
+  const handleRefresh = async () => {
     if (activeTab === 'apps') {
-      void appsQuery.refetch();
+      setForceRefreshing(true);
+      try {
+        await refreshInstalledAppsCatalog(queryClient);
+      } catch {
+        void appsQuery.refetch();
+      } finally {
+        setForceRefreshing(false);
+      }
     } else {
       void stacksQuery.refetch();
     }
   };
 
   const isRefreshing =
-    activeTab === 'apps' ? appsQuery.isFetching : stacksQuery.isFetching;
+    activeTab === 'apps'
+      ? appsQuery.isFetching || forceRefreshing
+      : stacksQuery.isFetching;
 
   const selectedArray = useMemo(() => Array.from(selectedIds), [selectedIds]);
   const detectedStacksCount = useMemo(
@@ -446,12 +474,28 @@ export const ExplorerPage: React.FC = () => {
             <Button
               variant="secondary"
               size="sm"
-              onClick={handleRefresh}
+              onClick={() => void handleRefresh()}
               loading={isRefreshing}
             >
               {!isRefreshing && <RefreshCw className="w-3.5 h-3.5" />}
               <span>{copy.toolbar.refresh}</span>
             </Button>
+
+            {activeTab === 'apps' && catalogMeta && (
+              <Badge
+                variant={catalogMeta.fromCache ? 'neutral' : 'success'}
+                className="py-1 text-[10px] tabular-nums"
+                title={catalogMeta.scanTimestamp}
+              >
+                {catalogMeta.fromCache
+                  ? language === 'ar'
+                    ? `مخزن مؤقت • ${catalogMeta.lastScanMs}ms`
+                    : `Cached • ${catalogMeta.lastScanMs}ms`
+                  : language === 'ar'
+                    ? `محدّث • ${catalogMeta.lastScanMs}ms`
+                    : `Fresh • ${catalogMeta.lastScanMs}ms`}
+              </Badge>
+            )}
 
             <Badge variant="neutral" className="py-1">
               {activeTab === 'apps'

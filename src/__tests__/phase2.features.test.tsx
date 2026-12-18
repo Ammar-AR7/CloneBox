@@ -32,8 +32,11 @@ vi.mock('@/core/ipc/cloneboxApi', () => ({
   isTauriRuntime: () => false,
   cloneboxApi: {
     scanInstalledApps: vi.fn(),
+    scanInstalledAppsWithOptions: vi.fn(),
     scanDevStacks: vi.fn(),
     inspectAppFootprint: vi.fn(),
+    inspectAppFootprintWithOptions: vi.fn(),
+    invalidateDiscoveryCache: vi.fn(),
     addCustomDevStack: vi.fn(),
     removeCustomDevStack: vi.fn(),
     probeCustomAppSource: vi.fn(),
@@ -46,12 +49,14 @@ vi.mock('@/core/ipc/cloneboxApi', () => ({
     inspectPackage: vi.fn(),
     verifyPackageIntegrity: vi.fn(),
     exportSfxExe: vi.fn(),
+    editPackageBundle: vi.fn(),
     preflightRestore: vi.fn(),
     restoreBundle: vi.fn(),
     healthCheckStack: vi.fn(),
     cancelJob: vi.fn(),
     moveLocalApp: vi.fn(),
     purgeApp: vi.fn(),
+    purgeAppsBatch: vi.fn(),
     checkLockingProcesses: vi.fn(),
     terminateProcesses: vi.fn(),
     listVaultPackages: vi.fn(),
@@ -77,9 +82,12 @@ vi.mock('@/core/ipc/cloneboxApi', () => ({
 }));
 
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
+import { ExplorerPage } from '@/features/explorer';
+import { CleanPurgeTab } from '@/features/mover/components/CleanPurgeTab';
 import { PackPage } from '@/features/pack';
 import { StepProgress } from '@/features/pack/StepProgress';
 import { RestoreWizardView } from '@/features/restore';
+import { Step4Execution } from '@/features/restore/components/Step4Execution';
 import type {
   AppFootprint,
   AppSettings,
@@ -791,5 +799,367 @@ describe('Phase 2 Features: Digital Timer Persistence & Per-App Granular Pack/Re
       savedResume?.appLayerSelections
     );
     resumedWizard.unmount();
+  });
+
+  it('supports v1.1.0 cached catalog refresh, Confidence/Portability badges, SQLite WAL & Skipped warnings, Batch Purge (>60 apps), and DLL Diagnostics', async () => {
+    const api = vi.mocked(cloneboxApi);
+
+    // 1. Unified Cached Catalog + Force Refresh in Explorer
+    api.scanInstalledAppsWithOptions
+      .mockResolvedValueOnce({
+        apps: [
+          {
+            id: 'sqlitebrowser',
+            name: 'DB Browser for SQLite',
+            version: '3.13',
+            publisher: 'sqlitebrowser',
+            installLocation: 'C:\\Program Files\\DB Browser',
+            displayIcon: '',
+            estimatedSizeBytes: 85_000_000,
+            category: 'app',
+            linkedAppIds: [],
+            isRunning: true,
+          },
+        ],
+        meta: {
+          scanTimestamp: '2026-12-18T06:00:00Z',
+          lastScanMs: 8,
+          fromCache: true,
+          totalApps: 1,
+        },
+      })
+      .mockResolvedValue({
+        apps: [
+          {
+            id: 'sqlitebrowser',
+            name: 'DB Browser for SQLite',
+            version: '3.13',
+            publisher: 'sqlitebrowser',
+            installLocation: 'C:\\Program Files\\DB Browser',
+            displayIcon: '',
+            estimatedSizeBytes: 85_000_000,
+            category: 'app',
+            linkedAppIds: [],
+            isRunning: true,
+          },
+        ],
+        meta: {
+          scanTimestamp: '2026-12-18T06:01:00Z',
+          lastScanMs: 210,
+          fromCache: false,
+          totalApps: 1,
+        },
+      });
+    api.scanDevStacks.mockResolvedValue([]);
+    api.inspectAppFootprint.mockResolvedValue([
+      {
+        appId: 'sqlitebrowser',
+        appName: 'DB Browser for SQLite',
+        installLocation: 'C:\\Program Files\\DB Browser',
+        runtimeSizeBytes: 85_000_000,
+        memoryItems: [
+          {
+            subkey: 'cfg_confirmed',
+            label: 'SQLiteBrowser Config',
+            path: 'C:\\Users\\Dev\\AppData\\Roaming\\sqlitebrowser',
+            sizeBytes: 4_000_000,
+            selectedByDefault: true,
+            confidence: 'confirmed',
+            reason: 'Matched PE InternalName sqlitebrowser',
+          },
+          {
+            subkey: 'cfg_possible',
+            label: 'Legacy Temp Match',
+            path: 'C:\\Users\\Dev\\AppData\\Local\\sqlite-tmp',
+            sizeBytes: 500_000,
+            selectedByDefault: false,
+            confidence: 'possible',
+            reason: 'Fuzzy name match',
+          },
+        ],
+        cachePaths: [],
+        registryKeys: [],
+        shortcuts: [],
+        envVars: [],
+        linkedAppIds: [],
+        totalSizeBytes: 89_500_000,
+        relocationItems: [],
+        portability: {
+          warnings: [
+            {
+              code: 'DPAPI_TOKEN',
+              severity: 'warning',
+              message: 'Contains Windows DPAPI encrypted credentials tied to current machine.',
+            },
+          ],
+          requiresAdmin: true,
+          hasDpapi: true,
+          hasServices: false,
+          hasCom: false,
+          isUwp: false,
+          hasDrivers: false,
+        },
+      },
+    ]);
+
+    const explorer = mountEl(<ExplorerPage />);
+    await waitForCondition(() => {
+      expect(explorer.container.textContent).toContain('Cached • 8ms');
+      expect(explorer.container.textContent).toContain('DB Browser for SQLite');
+    });
+
+    // Click Refresh -> calls scanInstalledAppsWithOptions({ forceRefresh: true })
+    clickEl(findBtn(explorer.container, 'Refresh'));
+    await waitForCondition(() => {
+      expect(api.scanInstalledAppsWithOptions).toHaveBeenCalledWith({ forceRefresh: true });
+      expect(explorer.container.textContent).toContain('Fresh • 210ms');
+    });
+
+    // Open Footprint Inspector -> Confidence + Reason + Portability Health
+    clickEl(findBtn(explorer.container, 'Inspect Footprint'));
+    await waitForCondition(() => {
+      const dialog = explorer.container.querySelector('[role="dialog"]');
+      expect(dialog).not.toBeNull();
+      expect(dialog?.textContent).toContain('Confirmed');
+      expect(dialog?.textContent).toContain('Possible');
+      expect(dialog?.textContent).toContain('Matched PE InternalName sqlitebrowser');
+      expect(dialog?.textContent).toContain('DPAPI Machine-Bound');
+    });
+    explorer.unmount();
+
+    // 2. Pack Step 2 & Step 3 & Step 4: Confidence/Portability, Running SQLite WAL Warning, Skipped Locked Warning
+    api.getAppSettings.mockResolvedValue({
+      vaultDir: 'D:\\CloneBoxVault',
+      extraVaultDirs: [],
+      defaultCompressionLevel: 9,
+      closeToTray: false,
+      enableNotifications: true,
+      customExclusionGlobs: [],
+    });
+    api.packBundle.mockResolvedValue({
+      packagePath: 'D:\\CloneBoxVault\\sqlite.clonebox',
+      totalUncompressedBytes: 89_000_000,
+      totalCompressedBytes: 30_000_000,
+      compressionRatio: 0.66,
+      blockCount: 2,
+      durationMs: 500,
+      encrypted: false,
+      skippedLockedFiles: ['C:\\Users\\Dev\\AppData\\Roaming\\sqlitebrowser\\sessions.db-wal'],
+    });
+
+    sessionStorage.setItem(
+      'clonebox:pack-handoff',
+      JSON.stringify({ appIds: ['sqlitebrowser'], mode: 'full' })
+    );
+    const pack = mountEl(<PackPage />);
+    await waitForCondition(() => {
+      expect(pack.container.textContent).toContain('DB Browser for SQLite');
+    });
+    clickEl(findBtn(pack.container, 'Next'));
+    await waitForCondition(() => {
+      expect(pack.container.textContent).toContain('DPAPI Machine-Bound');
+      expect(pack.container.textContent).toContain('Confirmed');
+      expect(pack.container.textContent).toContain('Possible');
+    });
+
+    clickEl(findBtn(pack.container, 'Next'));
+    await waitForCondition(() => {
+      expect(pack.container.querySelector('[data-testid="pack-running-wal-warning"]')).not.toBeNull();
+      expect(pack.container.textContent).toContain('SQLite WAL');
+    });
+
+    clickEl(findBtn(pack.container, 'Start Packing Now'));
+    await waitForCondition(() => {
+      expect(pack.container.querySelector('[data-testid="pack-skipped-locked-warning"]')).not.toBeNull();
+      expect(pack.container.textContent).toContain('sessions.db-wal');
+    });
+    pack.unmount();
+
+    // 3. Clean Purge (>60 apps visible + Batch Multi-Select Purge with Vault Backup)
+    const manyApps: InstalledApp[] = Array.from({ length: 75 }, (_, i) => ({
+      id: `app-${i + 1}`,
+      name: `Sample App ${i + 1}`,
+      version: '1.0',
+      publisher: 'Vendor',
+      installLocation: `C:\\Apps\\App${i + 1}`,
+      displayIcon: '',
+      estimatedSizeBytes: 10_000_000,
+      category: 'app',
+      linkedAppIds: [],
+    }));
+    api.scanInstalledAppsWithOptions.mockResolvedValue({
+      apps: manyApps,
+      meta: { scanTimestamp: '2026-12-18T06:05:00Z', lastScanMs: 5, fromCache: true, totalApps: 75 },
+    });
+    api.inspectAppFootprint.mockImplementation(async ({ appIds }) =>
+      appIds.map((id) => ({
+        appId: id,
+        appName: id,
+        installLocation: `C:\\Apps\\${id}`,
+        runtimeSizeBytes: 10_000_000,
+        memoryItems: [],
+        cachePaths: [],
+        registryKeys: [],
+        shortcuts: [],
+        envVars: [],
+        linkedAppIds: [],
+        totalSizeBytes: 10_000_000,
+        relocationItems: [],
+      }))
+    );
+    api.purgeAppsBatch.mockResolvedValue({
+      success: true,
+      results: [
+        { appId: 'app-1', success: true, removedPaths: ['C:\\Apps\\App1'], removedRegistryKeys: [], freedBytes: 10_000_000 },
+        { appId: 'app-75', success: true, removedPaths: ['C:\\Apps\\App75'], removedRegistryKeys: [], freedBytes: 10_000_000 },
+      ],
+      totalFreedBytes: 20_000_000,
+      backupPath: 'D:\\CloneBoxVault\\batch_backup.clonebox',
+    });
+
+    const purge = mountEl(<CleanPurgeTab />);
+    await waitForCondition(() => {
+      // App #75 MUST render (previously capped at 60)
+      expect(purge.container.textContent).toContain('Sample App 75');
+    });
+
+    const cb1 = purge.container.querySelector(
+      'input[aria-label="Select Sample App 1 for batch purge"]'
+    ) as HTMLInputElement;
+    const cb75 = purge.container.querySelector(
+      'input[aria-label="Select Sample App 75 for batch purge"]'
+    ) as HTMLInputElement;
+    clickEl(cb1);
+    clickEl(cb75);
+
+    await waitForCondition(() => {
+      expect(purge.container.querySelector('[data-testid="batch-purge-panel"]')).not.toBeNull();
+    });
+    clickEl(findBtn(purge.container, 'Batch Clean Purge (2)'));
+    await waitForCondition(() => {
+      expect(document.body.textContent).toContain('Confirm Batch Clean Purge');
+    });
+    clickEl(findBtn(document.body, 'Confirm Batch Purge'));
+
+    await waitForCondition(() => {
+      expect(api.purgeAppsBatch).toHaveBeenCalledTimes(1);
+      expect(purge.container.querySelector('[data-testid="batch-purge-result"]')).not.toBeNull();
+      expect(purge.container.textContent).toContain('D:\\CloneBoxVault\\batch_backup.clonebox');
+    });
+    purge.unmount();
+
+    // 4. Restore Step 4 PE DLL Diagnostics
+    const dllExec = mountEl(
+      <Step4Execution
+        language="en"
+        running={false}
+        cancelling={false}
+        activeJob={null}
+        result={{
+          success: true,
+          restoredFilesCount: 12,
+          restoredRegistryCount: 1,
+          updatedEnvCount: 0,
+          rolledBack: false,
+          durationMs: 420,
+          healthChecks: [],
+          dllDiagnostics: [
+            {
+              appId: 'sqlitebrowser',
+              executablePath: 'D:\\Apps\\DB Browser\\DB Browser for SQLite.exe',
+              missingDlls: ['VCRUNTIME140.dll', 'MSVCP140.dll'],
+              suggestedRuntime: 'Microsoft Visual C++ 2015–2022 Redistributable (x64)',
+            },
+          ],
+        }}
+        error={null}
+        healthCheckResults={[]}
+        runningHealthChecks={false}
+        onSafeCancel={() => {}}
+        onRunHealthChecks={() => {}}
+        onRestoreAnother={() => {}}
+        onGoToVault={() => {}}
+      />
+    );
+    expect(dllExec.container.querySelector('[data-testid="restore-dll-diagnostics"]')).not.toBeNull();
+    expect(dllExec.container.textContent).toContain('VCRUNTIME140.dll');
+    expect(dllExec.container.textContent).toContain(
+      'Microsoft Visual C++ 2015–2022 Redistributable (x64)'
+    );
+    dllExec.unmount();
+
+    // 5. DevStacks Portability Guarantees: Visual Studio MSI-bound danger warning vs VS Code 100% Portable
+    const { DevStacksGrid } = await import('@/features/explorer/DevStacksGrid');
+    const stacksUi = mountEl(
+      <DevStacksGrid
+        stacks={[
+          {
+            id: 'visual_studio',
+            recipeId: 'visual_studio',
+            name: 'Visual Studio IDE & Build Tools',
+            description: 'Microsoft Visual Studio 2022 IDE & BuildTools',
+            detected: true,
+            rootPath: 'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools',
+            heavyDirs: [],
+            envVars: [],
+            linkedStackIds: ['dotnet'],
+            iconKey: 'visual_studio',
+            portability: {
+              warnings: [
+                {
+                  code: 'vs_msi_instance_bound',
+                  severity: 'danger',
+                  message: 'Visual Studio relies on MSI records and Windows Kits.',
+                },
+              ],
+              requiresAdmin: true,
+              hasDpapi: false,
+              hasServices: false,
+              hasCom: true,
+              isUwp: false,
+              hasDrivers: false,
+              isMsiBound: true,
+              portabilityTier: 'system_bound',
+            },
+          },
+          {
+            id: 'vscode',
+            recipeId: 'vscode',
+            name: 'Visual Studio Code',
+            description: 'VS Code settings & extensions',
+            detected: true,
+            heavyDirs: [],
+            envVars: [],
+            linkedStackIds: [],
+            iconKey: 'vscode',
+            portability: {
+              warnings: [],
+              requiresAdmin: false,
+              hasDpapi: false,
+              hasServices: false,
+              hasCom: false,
+              isUwp: false,
+              hasDrivers: false,
+              isMsiBound: false,
+              portabilityTier: 'portable',
+            },
+          },
+        ]}
+        isLoading={false}
+        isError={false}
+        error={null}
+        isDesktopRuntime={false}
+        onRetry={() => {}}
+        onPackStack={() => {}}
+        onInspectStack={() => {}}
+        onMoveStack={() => {}}
+        onOpenAddCustom={() => {}}
+        onRemoveCustomStack={() => {}}
+      />
+    );
+    expect(stacksUi.container.textContent).toContain('System / MSI-Bound');
+    expect(stacksUi.container.textContent).toContain('MSI / Installer-Bound');
+    expect(stacksUi.container.textContent).toContain('100% Portable');
+    stacksUi.unmount();
   });
 });

@@ -1,5 +1,6 @@
 use crate::models::{
-    CustomDevStack, DevStack, EnvVarEntry, HeavyDirInfo, RelocationSafety, RuntimeSnapshot,
+    ConfidenceLevel, CustomDevStack, DevStack, EnvVarEntry, HeavyDirInfo, PortabilityAssessment,
+    PortabilityWarning, RelocationSafety, RuntimeSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -292,7 +293,12 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                 "NPM_CONFIG_PREFIX".to_string(),
                 "PNPM_HOME".to_string(),
             ],
-            linked_stack_ids: vec!["vscode".to_string(), "dev_dotfiles".to_string()],
+            linked_stack_ids: vec![
+                "vscode".to_string(),
+                "dev_dotfiles".to_string(),
+                "cpp_toolchain".to_string(),
+                "visual_studio".to_string(),
+            ],
             app_match_keywords: vec![
                 "node.js".to_string(),
                 "nodejs".to_string(),
@@ -374,6 +380,7 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
             root_env_vars: vec!["PYTHONHOME".to_string(), "PYENV".to_string()],
             candidate_root_paths: vec![
                 r"%LOCALAPPDATA%\Programs\Python".to_string(),
+                r"C:\Python313".to_string(),
                 r"C:\Python312".to_string(),
                 r"C:\Python311".to_string(),
             ],
@@ -414,7 +421,12 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                 "VIRTUAL_ENV".to_string(),
                 "UV_CACHE_DIR".to_string(),
             ],
-            linked_stack_ids: vec!["vscode".to_string(), "dev_dotfiles".to_string()],
+            linked_stack_ids: vec![
+                "vscode".to_string(),
+                "dev_dotfiles".to_string(),
+                "cpp_toolchain".to_string(),
+                "visual_studio".to_string(),
+            ],
             app_match_keywords: vec![
                 "python".to_string(),
                 "anaconda".to_string(),
@@ -460,7 +472,12 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                 },
             ],
             env_var_names: vec!["CARGO_HOME".to_string(), "RUSTUP_HOME".to_string()],
-            linked_stack_ids: vec!["vscode".to_string(), "dev_dotfiles".to_string()],
+            linked_stack_ids: vec![
+                "vscode".to_string(),
+                "dev_dotfiles".to_string(),
+                "cpp_toolchain".to_string(),
+                "visual_studio".to_string(),
+            ],
             app_match_keywords: vec!["rust".to_string(), "cargo".to_string(), "rustup".to_string()],
         },
         DevStackRecipe {
@@ -745,7 +762,12 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                 "GOCACHE".to_string(),
                 "GOBIN".to_string(),
             ],
-            linked_stack_ids: vec!["vscode".to_string(), "dev_dotfiles".to_string()],
+            linked_stack_ids: vec![
+                "vscode".to_string(),
+                "dev_dotfiles".to_string(),
+                "cpp_toolchain".to_string(),
+                "visual_studio".to_string(),
+            ],
             app_match_keywords: vec!["go programming language".to_string(), "golang".to_string()],
         },
         DevStackRecipe {
@@ -853,6 +875,7 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                 r"C:\msys64".to_string(),
                 r"C:\vcpkg".to_string(),
                 r"%ProgramFiles%\CMake".to_string(),
+                r"%ProgramFiles%\LLVM".to_string(),
             ],
             heavy_dirs: vec![
                 HeavyDirRecipe {
@@ -900,28 +923,50 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
         },
         DevStackRecipe {
             id: "visual_studio".to_string(),
-            name: "Visual Studio IDE".to_string(),
-            description: "Microsoft Visual Studio 2022/2019 IDE, components cache, and local settings"
+            name: "Visual Studio IDE & Build Tools".to_string(),
+            description: "Microsoft Visual Studio 2022/2019 IDE & BuildTools, Windows Kits, MSI Packages _instances, and local cache"
                 .to_string(),
             icon_key: "visual_studio".to_string(),
-            executable_probes: vec!["devenv".to_string()],
+            executable_probes: vec![
+                "devenv".to_string(),
+                "vswhere".to_string(),
+                "cl".to_string(),
+            ],
             version_command: None,
             root_env_vars: vec!["VSINSTALLDIR".to_string(), "VCINSTALLDIR".to_string()],
             candidate_root_paths: vec![
                 r"%ProgramFiles%\Microsoft Visual Studio\2022".to_string(),
+                r"%ProgramFiles(x86)%\Microsoft Visual Studio\2022".to_string(),
+                r"%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools".to_string(),
                 r"%ProgramFiles%\Microsoft Visual Studio\2019".to_string(),
                 r"%ProgramFiles(x86)%\Microsoft Visual Studio\2019".to_string(),
             ],
-            heavy_dirs: vec![HeavyDirRecipe {
-                id: "vs_local_data".to_string(),
-                label: "Visual Studio Local Cache".to_string(),
-                path_template: r"%LOCALAPPDATA%\Microsoft\VisualStudio".to_string(),
-                env_var_name: None,
-                safety: RelocationSafety::Relocatable,
-                description: "Visual Studio extensions metadata and component cache".to_string(),
-                is_cache: true,
-            }],
-            env_var_names: vec!["VSINSTALLDIR".to_string(), "VCINSTALLDIR".to_string()],
+            heavy_dirs: vec![
+                HeavyDirRecipe {
+                    id: "vs_local_data".to_string(),
+                    label: "Visual Studio Local Cache".to_string(),
+                    path_template: r"%LOCALAPPDATA%\Microsoft\VisualStudio".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "Visual Studio extensions metadata and component cache".to_string(),
+                    is_cache: true,
+                },
+                HeavyDirRecipe {
+                    id: "vs_roaming_data".to_string(),
+                    label: "Visual Studio User Settings".to_string(),
+                    path_template: r"%APPDATA%\Microsoft\VisualStudio".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Relocatable,
+                    description: "Visual Studio user preferences and window layouts".to_string(),
+                    is_cache: false,
+                },
+            ],
+            env_var_names: vec![
+                "VSINSTALLDIR".to_string(),
+                "VCINSTALLDIR".to_string(),
+                "WindowsSdkDir".to_string(),
+                "VCToolsInstallDir".to_string(),
+            ],
             linked_stack_ids: vec!["dotnet".to_string(), "cpp_toolchain".to_string()],
             app_match_keywords: vec![
                 "visual studio 2022".to_string(),
@@ -929,6 +974,8 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                 "visual studio community".to_string(),
                 "visual studio professional".to_string(),
                 "visual studio enterprise".to_string(),
+                "visual studio build tools".to_string(),
+                "windows software development kit".to_string(),
             ],
         },
         DevStackRecipe {
@@ -1065,7 +1112,12 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                 },
             ],
             env_var_names: vec![],
-            linked_stack_ids: vec!["vscode".to_string(), "dev_dotfiles".to_string()],
+            linked_stack_ids: vec![
+                "vscode".to_string(),
+                "dev_dotfiles".to_string(),
+                "cpp_toolchain".to_string(),
+                "visual_studio".to_string(),
+            ],
             app_match_keywords: vec!["cursor".to_string()],
         },
         DevStackRecipe {
@@ -1237,6 +1289,12 @@ pub fn classify_relocation_safety(
         || lower.ends_with("_profile.ps1")
         || lower.contains(r"\.ssh")
         || lower.contains(r"\docker\wsl")
+        || lower.contains(r"\microsoft visual studio\")
+        || lower.contains(r"\microsoft\visualstudio\packages")
+        || lower.contains(r"\windows kits\")
+        || lower.contains(r"\postgresql\")
+        || lower.contains(r"\mysql\")
+        || lower.contains(r"\mongodb\")
     {
         return RelocationSafety::Pinned;
     }
@@ -1540,16 +1598,34 @@ fn is_valid_candidate_root(recipe_id: &str, path: &Path) -> bool {
                 })
                 .unwrap_or(false)
         }
-        "visual_studio" => std::fs::read_dir(path)
-            .map(|rd| {
-                rd.flatten().any(|e| {
-                    let p = e.path();
-                    p.is_dir()
-                        && (p.join("Common7").join("IDE").join("devenv.exe").is_file()
-                            || dir_has_real_content(&p))
+        "visual_studio" => {
+            if path.join("Common7").join("IDE").join("devenv.exe").is_file()
+                || dir_has_real_content(&path.join("VC").join("Tools").join("MSVC"))
+                || path
+                    .join("MSBuild")
+                    .join("Current")
+                    .join("Bin")
+                    .join("MSBuild.exe")
+                    .is_file()
+            {
+                return true;
+            }
+            std::fs::read_dir(path)
+                .map(|rd| {
+                    rd.flatten().any(|e| {
+                        let p = e.path();
+                        p.is_dir()
+                            && (p.join("Common7").join("IDE").join("devenv.exe").is_file()
+                                || dir_has_real_content(&p.join("VC").join("Tools").join("MSVC"))
+                                || p.join("MSBuild")
+                                    .join("Current")
+                                    .join("Bin")
+                                    .join("MSBuild.exe")
+                                    .is_file())
+                    })
                 })
-            })
-            .unwrap_or(false),
+                .unwrap_or(false)
+        }
         "jetbrains" => {
             // Toolbox dir must contain real apps/bin, not just an empty folder
             dir_has_real_content(&path.join("apps")) || dir_has_real_content(&path.join("bin"))
@@ -1646,6 +1722,8 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
             safety: hd.safety,
             env_var_name: hd.env_var_name.clone(),
             description: Some(hd.description.clone()),
+            confidence: Some(ConfidenceLevel::Confirmed),
+            reason: Some(format!("Built-in dev stack recipe ({})", recipe.id)),
         });
     }
 
@@ -1669,24 +1747,29 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
         None
     };
 
-    // 4. Match ENV vars
+    // 4. Match ENV vars (for PATH, keep only segments belonging to `root_path`)
     let matched_env_vars: Vec<EnvVarEntry> = all_env_vars
         .iter()
-        .filter(|ev| {
-            recipe
+        .filter_map(|ev| {
+            if recipe
                 .env_var_names
                 .iter()
                 .any(|n| n.eq_ignore_ascii_case(&ev.name))
-                || (ev.name.eq_ignore_ascii_case("PATH")
-                    && root_path.as_ref().is_some_and(|rp| {
-                        !rp.is_empty()
-                            && ev
-                                .value
-                                .to_ascii_lowercase()
-                                .contains(&rp.to_ascii_lowercase())
-                    }))
+            {
+                return Some(ev.clone());
+            }
+            if ev.name.eq_ignore_ascii_case("PATH") {
+                if let Some(ref rp) = root_path {
+                    let scoped = super::registry::filter_matching_path_segments(&ev.value, rp);
+                    if !scoped.is_empty() {
+                        let mut cloned = ev.clone();
+                        cloned.value = scoped;
+                        return Some(cloned);
+                    }
+                }
+            }
+            None
         })
-        .cloned()
         .collect();
 
     let mut stack = DevStack {
@@ -1702,9 +1785,16 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
         linked_stack_ids: recipe.linked_stack_ids.clone(),
         icon_key: recipe.icon_key.clone(),
         is_custom: false,
+        portability: None,
     };
 
     resolve_dynamic_stack_dirs(&mut stack, exe_found, root_found);
+    stack.portability = Some(assess_stack_portability(
+        &stack.recipe_id,
+        stack.root_path.as_deref(),
+        &stack.heavy_dirs,
+        stack.is_custom,
+    ));
     stack
 }
 
@@ -1736,6 +1826,8 @@ fn resolve_dynamic_stack_dirs(stack: &mut DevStack, exe_found: bool, root_found:
                                         safety: hd.safety,
                                         env_var_name: hd.env_var_name.clone(),
                                         description: hd.description.clone(),
+                                        confidence: Some(ConfidenceLevel::Confirmed),
+                                        reason: Some("Android Studio versioned directory".to_string()),
                                     });
                                     found_studio_dir = true;
                                 }
@@ -1779,6 +1871,8 @@ fn resolve_dynamic_stack_dirs(stack: &mut DevStack, exe_found: bool, root_found:
                                 safety: hd.safety,
                                 env_var_name: hd.env_var_name.clone(),
                                 description: hd.description.clone(),
+                                confidence: Some(ConfidenceLevel::Confirmed),
+                                reason: Some("JetBrains IDE directory".to_string()),
                             });
                             found_ide_dir = true;
                         }
@@ -1804,16 +1898,77 @@ fn resolve_dynamic_stack_dirs(stack: &mut DevStack, exe_found: bool, root_found:
                 let p = Path::new(&hd.path);
                 if p.is_dir() {
                     if let Ok(entries) = std::fs::read_dir(p) {
-                        has_real_vs_instance = entries.flatten().any(|e| {
+                        if entries.flatten().any(|e| {
                             let ep = e.path();
                             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
                             ep.is_dir()
                                 && (name.starts_with("17.") || name.starts_with("16.") || name.starts_with("15."))
                                 && dir_has_real_content(&ep)
+                        }) {
+                            has_real_vs_instance = true;
+                        }
+                    }
+                }
+            }
+
+            // Include critical system-bound VS dependencies if present on disk, explicitly marked Pinned.
+            let extra_vs_dirs: [(&str, &str, &str, &str); 4] = [
+                (
+                    "vs_packages_instances",
+                    "VS MSI Instance State (ProgramData)",
+                    r"%ProgramData%\Microsoft\VisualStudio\Packages\_instances",
+                    "Required by vswhere, MSBuild, and Visual Studio Installer (do not move freely)",
+                ),
+                (
+                    "vs_shared_components",
+                    "Visual Studio Shared Components",
+                    r"%ProgramFiles(x86)%\Microsoft Visual Studio\Shared",
+                    "Shared SDKs and NuGet fallback packages managed by VS Installer",
+                ),
+                (
+                    "vs_installer_meta",
+                    "Visual Studio Installer & vswhere",
+                    r"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer",
+                    "Contains vswhere.exe and workload manifests",
+                ),
+                (
+                    "vs_windows_kits_10",
+                    "Windows SDK / Kits 10",
+                    r"%ProgramFiles(x86)%\Windows Kits\10",
+                    "Core C/C++ CRT & Windows headers/libs (ucrt.lib, kernel32.lib) required by link.exe",
+                ),
+            ];
+            for (id, label, tmpl, desc) in extra_vs_dirs {
+                let expanded = expand_path_template(tmpl);
+                let p = Path::new(&expanded);
+                if !expanded.contains('%') && dir_has_real_content(p) {
+                    if id == "vs_packages_instances" {
+                        has_real_vs_instance = true;
+                    }
+                    if !stack
+                        .heavy_dirs
+                        .iter()
+                        .any(|d| d.path.eq_ignore_ascii_case(&expanded))
+                    {
+                        let size_bytes = super::footprint::dir_size_safe(p);
+                        stack.heavy_dirs.push(HeavyDirInfo {
+                            id: id.to_string(),
+                            label: label.to_string(),
+                            path: expanded,
+                            size_bytes,
+                            safety: RelocationSafety::Pinned,
+                            env_var_name: None,
+                            description: Some(desc.to_string()),
+                            confidence: Some(ConfidenceLevel::Confirmed),
+                            reason: Some(
+                                "Visual Studio system/MSI dependency (pinned for toolchain stability)"
+                                    .to_string(),
+                            ),
                         });
                     }
                 }
             }
+
             stack.detected = exe_found || root_found || has_real_vs_instance;
         }
         "databases" => {
@@ -1829,6 +1984,8 @@ fn resolve_dynamic_stack_dirs(stack: &mut DevStack, exe_found: bool, root_found:
                         safety: RelocationSafety::RelocatableWithRemap,
                         env_var_name: Some("PGDATA".to_string()),
                         description: Some("PostgreSQL database cluster directory".to_string()),
+                        confidence: Some(ConfidenceLevel::Confirmed),
+                        reason: Some("PGDATA environment variable".to_string()),
                     });
                     stack.detected = true;
                 }
@@ -1871,28 +2028,39 @@ pub fn probe_custom_stack(custom: &CustomDevStack, all_env_vars: &[EnvVarEntry])
                 safety: hd.safety,
                 env_var_name: hd.env_var_name.clone(),
                 description: hd.description.clone(),
+                confidence: hd.confidence.or(Some(ConfidenceLevel::Confirmed)),
+                reason: hd
+                    .reason
+                    .clone()
+                    .or_else(|| Some("Custom dev stack configuration".to_string())),
             }
         })
         .collect();
 
     let matched_env_vars: Vec<EnvVarEntry> = all_env_vars
         .iter()
-        .filter(|ev| {
-            custom
+        .filter_map(|ev| {
+            if custom
                 .env_var_names
                 .iter()
                 .any(|n| n.eq_ignore_ascii_case(&ev.name))
-                || (!expanded_root.is_empty()
-                    && ev.name.eq_ignore_ascii_case("PATH")
-                    && ev
-                        .value
-                        .to_ascii_lowercase()
-                        .contains(&expanded_root.to_ascii_lowercase()))
+            {
+                return Some(ev.clone());
+            }
+            if ev.name.eq_ignore_ascii_case("PATH") && !expanded_root.is_empty() {
+                let scoped =
+                    super::registry::filter_matching_path_segments(&ev.value, &expanded_root);
+                if !scoped.is_empty() {
+                    let mut cloned = ev.clone();
+                    cloned.value = scoped;
+                    return Some(cloned);
+                }
+            }
+            None
         })
-        .cloned()
         .collect();
 
-    DevStack {
+    let mut stack = DevStack {
         id: custom.id.clone(),
         recipe_id: custom.id.clone(),
         name: custom.name.clone(),
@@ -1909,15 +2077,222 @@ pub fn probe_custom_stack(custom: &CustomDevStack, all_env_vars: &[EnvVarEntry])
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "custom".to_string()),
         is_custom: true,
+        portability: None,
+    };
+    stack.portability = Some(assess_stack_portability(
+        &stack.recipe_id,
+        stack.root_path.as_deref(),
+        &stack.heavy_dirs,
+        true,
+    ));
+    stack
+}
+
+/// Evaluates real-world relocation and cross-PC portability guarantees for a DevStack.
+/// Prevents false confidence on MSI/Service/WSL-bound toolchains (e.g. Visual Studio, Docker,
+/// local DB servers) while documenting clear ENV/Junction guarantees for portable SDKs.
+pub fn assess_stack_portability(
+    recipe_id: &str,
+    root_path: Option<&str>,
+    heavy_dirs: &[HeavyDirInfo],
+    is_custom: bool,
+) -> PortabilityAssessment {
+    let mut warnings: Vec<PortabilityWarning> = Vec::new();
+    let mut requires_admin = false;
+    let mut has_services = false;
+    let mut has_com = false;
+    let mut is_msi_bound = false;
+    let mut has_dpapi = false;
+
+    let root_lower = root_path
+        .map(|s| s.replace('/', "\\").to_ascii_lowercase())
+        .unwrap_or_default();
+    if root_lower.contains(r"\program files\") || root_lower.contains(r"\program files (x86)\") {
+        requires_admin = true;
+    }
+
+    match recipe_id {
+        "visual_studio" => {
+            is_msi_bound = true;
+            has_com = true;
+            requires_admin = true;
+            warnings.push(PortabilityWarning {
+                code: "vs_msi_instance_bound".to_string(),
+                severity: "danger".to_string(),
+                message: "Visual Studio IDE/BuildTools and Windows Kits rely on MSI records, ProgramData\\_instances\\state.json, COM/SxS, and HKLM keys. Raw cloning across machines or arbitrary paths can break link.exe/MSBuild; use identical-path NTFS Junction (Admin) for disk moves, or Visual Studio Installer (.vsconfig) on a new PC.".to_string(),
+            });
+            return PortabilityAssessment {
+                warnings,
+                requires_admin,
+                has_dpapi,
+                has_services,
+                has_com,
+                is_uwp: false,
+                has_drivers: false,
+                is_msi_bound,
+                portability_tier: "system_bound".to_string(),
+            };
+        }
+        "docker" => {
+            has_services = true;
+            requires_admin = true;
+            warnings.push(PortabilityWarning {
+                code: "wsl_hyperv_bound".to_string(),
+                severity: "high".to_string(),
+                message: "Docker Desktop stores containers/images inside WSL2 virtual disks (LocalAppData\\Docker\\wsl\\*.vhdx) and relies on Hyper-V & com.docker.service. Run `wsl --shutdown` before moving via NTFS Junction, or use `wsl --export` for cross-PC migration.".to_string(),
+            });
+            return PortabilityAssessment {
+                warnings,
+                requires_admin,
+                has_dpapi,
+                has_services,
+                has_com,
+                is_uwp: false,
+                has_drivers: false,
+                is_msi_bound,
+                portability_tier: "system_bound".to_string(),
+            };
+        }
+        "databases" => {
+            let has_db_server = !root_lower.is_empty()
+                || heavy_dirs
+                    .iter()
+                    .any(|h| h.id == "pg_data_dir" && h.size_bytes > 0);
+            if has_db_server {
+                has_services = true;
+                requires_admin = true;
+                warnings.push(PortabilityWarning {
+                    code: "db_service_bound".to_string(),
+                    severity: "high".to_string(),
+                    message: "Local database servers (PostgreSQL/MySQL/MongoDB) run as Windows Services bound to exact binPaths and NTFS service ACLs on PGDATA. Stop the Windows service before NTFS Junction drive moves, or export SQL dumps for cross-PC migration (pgAdmin configs remain portable).".to_string(),
+                });
+                return PortabilityAssessment {
+                    warnings,
+                    requires_admin,
+                    has_dpapi,
+                    has_services,
+                    has_com,
+                    is_uwp: false,
+                    has_drivers: false,
+                    is_msi_bound,
+                    portability_tier: "system_bound".to_string(),
+                };
+            }
+        }
+        "python" => {
+            warnings.push(PortabilityWarning {
+                code: "python_venv_hardcoded".to_string(),
+                severity: "medium".to_string(),
+                message: "Existing project virtual environments (venv) embed Python's path in pyvenv.cfg and Scripts\\*.exe. Keep Python's path via NTFS Junction when moving drives, or use the captured pip freeze snapshot on a fresh machine.".to_string(),
+            });
+            return PortabilityAssessment {
+                warnings,
+                requires_admin,
+                has_dpapi,
+                has_services,
+                has_com,
+                is_uwp: false,
+                has_drivers: false,
+                is_msi_bound,
+                portability_tier: "relocatable_remap".to_string(),
+            };
+        }
+        "rust_cargo" => {
+            warnings.push(PortabilityWarning {
+                code: "msvc_linker_dependency".to_string(),
+                severity: "info".to_string(),
+                message: "Rust & Cargo toolchains relocate cleanly via CARGO_HOME/RUSTUP_HOME remapping. Note: Windows MSVC targets (x86_64-pc-windows-msvc) still require Visual C++ Build Tools + Windows SDK (link.exe) on the target PC.".to_string(),
+            });
+            return PortabilityAssessment {
+                warnings,
+                requires_admin,
+                has_dpapi,
+                has_services,
+                has_com,
+                is_uwp: false,
+                has_drivers: false,
+                is_msi_bound,
+                portability_tier: "relocatable_remap".to_string(),
+            };
+        }
+        "git_cli" | "dev_dotfiles" => {
+            has_dpapi = heavy_dirs
+                .iter()
+                .any(|h| h.path.to_ascii_lowercase().contains(".ssh"));
+            warnings.push(PortabilityWarning {
+                code: "ssh_device_trust".to_string(),
+                severity: "low".to_string(),
+                message: "Git credentials/SSH keys/keystore remain under %USERPROFILE% as pinned files for consistent repository signing and auth.".to_string(),
+            });
+            return PortabilityAssessment {
+                warnings,
+                requires_admin,
+                has_dpapi,
+                has_services,
+                has_com,
+                is_uwp: false,
+                has_drivers: false,
+                is_msi_bound,
+                portability_tier: "portable".to_string(),
+            };
+        }
+        "vscode" | "cursor_ide" | "jetbrains" => {
+            return PortabilityAssessment {
+                warnings,
+                requires_admin,
+                has_dpapi,
+                has_services,
+                has_com,
+                is_uwp: false,
+                has_drivers: false,
+                is_msi_bound,
+                portability_tier: "portable".to_string(),
+            };
+        }
+        _ => {}
+    }
+
+    let has_remap = is_custom
+        || heavy_dirs
+            .iter()
+            .any(|h| h.safety == RelocationSafety::RelocatableWithRemap);
+    let tier = if has_remap {
+        warnings.push(PortabilityWarning {
+            code: "env_path_remap".to_string(),
+            severity: "info".to_string(),
+            message: "Portable with CloneBox auto-remapping: SDK ENV variables, PATH entries, config tokens, and optional NTFS Junctions update automatically.".to_string(),
+        });
+        "relocatable_remap"
+    } else {
+        "portable"
+    };
+
+    PortabilityAssessment {
+        warnings,
+        requires_admin,
+        has_dpapi,
+        has_services,
+        has_com,
+        is_uwp: false,
+        has_drivers: false,
+        is_msi_bound,
+        portability_tier: tier.to_string(),
     }
 }
 
 /// Dynamically links Android Studio with Flutter & Android SDK only when Android Studio is detected
-/// on the machine; removes the link otherwise so users aren't prompted for an absent IDE.
+/// on the machine; removes the link otherwise (and likewise strips absent `visual_studio` links)
+/// so users aren't prompted for an absent IDE.
 pub fn apply_dynamic_android_studio_links(stacks: &mut [DevStack]) {
     let android_studio_detected = stacks
         .iter()
         .any(|s| s.recipe_id == "android_studio" && s.detected);
+    let vs_present_and_absent = stacks
+        .iter()
+        .any(|s| s.recipe_id == "visual_studio")
+        && !stacks
+            .iter()
+            .any(|s| s.recipe_id == "visual_studio" && s.detected);
 
     if android_studio_detected {
         let flutter_detected = stacks.iter().any(|s| s.recipe_id == "flutter" && s.detected);
@@ -1942,6 +2317,17 @@ pub fn apply_dynamic_android_studio_links(stacks: &mut [DevStack]) {
                 stack
                     .linked_stack_ids
                     .retain(|id| id != "android_studio");
+            }
+        }
+    }
+
+    if vs_present_and_absent {
+        for stack in stacks.iter_mut() {
+            if matches!(
+                stack.recipe_id.as_str(),
+                "dotnet" | "cpp_toolchain" | "rust_cargo" | "gamedev"
+            ) {
+                stack.linked_stack_ids.retain(|id| id != "visual_studio");
             }
         }
     }
@@ -2210,6 +2596,8 @@ mod tests {
                 safety: RelocationSafety::RelocatableWithRemap,
                 env_var_name: Some("GOMODCACHE".to_string()),
                 description: None,
+                confidence: None,
+                reason: None,
             }],
             env_var_names: vec!["GOPATH".to_string()],
             registry_keys: vec![],
@@ -2307,6 +2695,7 @@ mod tests {
             linked_stack_ids: linked.iter().map(|s| s.to_string()).collect(),
             icon_key: id.to_string(),
             is_custom: false,
+            portability: None,
         }
     }
 
@@ -2331,5 +2720,57 @@ mod tests {
         assert!(present[0].linked_stack_ids.contains(&"android_studio".to_string()));
         assert!(present[1].linked_stack_ids.contains(&"android_studio".to_string()));
         assert!(present[2].linked_stack_ids.contains(&"flutter".to_string()));
+    }
+
+    #[test]
+    fn stack_portability_classifies_msi_wsl_db_and_portable_stacks() {
+        let vs = assess_stack_portability(
+            "visual_studio",
+            Some(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"),
+            &[],
+            false,
+        );
+        assert_eq!(vs.portability_tier, "system_bound");
+        assert!(vs.is_msi_bound);
+        assert!(vs.requires_admin);
+        assert!(vs.warnings.iter().any(|w| w.code == "vs_msi_instance_bound"));
+
+        let docker = assess_stack_portability("docker", None, &[], false);
+        assert_eq!(docker.portability_tier, "system_bound");
+        assert!(docker.has_services);
+        assert!(docker.warnings.iter().any(|w| w.code == "wsl_hyperv_bound"));
+
+        let db = assess_stack_portability("databases", Some(r"C:\Program Files\PostgreSQL\16"), &[], false);
+        assert_eq!(db.portability_tier, "system_bound");
+        assert!(db.has_services);
+        assert!(db.warnings.iter().any(|w| w.code == "db_service_bound"));
+
+        let vs_code = assess_stack_portability("vscode", None, &[], false);
+        assert_eq!(vs_code.portability_tier, "portable");
+        assert!(!vs_code.is_msi_bound);
+
+        let flutter_hd = HeavyDirInfo {
+            id: "flutter_pub_cache".to_string(),
+            label: "Pub Cache".to_string(),
+            path: r"C:\Users\Amr\AppData\Local\Pub\Cache".to_string(),
+            size_bytes: 100,
+            safety: RelocationSafety::RelocatableWithRemap,
+            env_var_name: Some("PUB_CACHE".to_string()),
+            description: None,
+            confidence: None,
+            reason: None,
+        };
+        let flutter = assess_stack_portability("flutter", Some(r"C:\src\flutter"), &[flutter_hd], false);
+        assert_eq!(flutter.portability_tier, "relocatable_remap");
+        assert!(flutter.warnings.iter().any(|w| w.code == "env_path_remap"));
+
+        assert_eq!(
+            classify_relocation_safety(r"C:\Program Files (x86)\Windows Kits\10", None, false),
+            RelocationSafety::Pinned
+        );
+        assert_eq!(
+            classify_relocation_safety(r"C:\ProgramData\Microsoft\VisualStudio\Packages\_instances", None, false),
+            RelocationSafety::Pinned
+        );
     }
 }

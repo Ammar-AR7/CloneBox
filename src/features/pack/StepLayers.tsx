@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
+  AlertTriangle,
   Check,
   Database,
   Filter,
@@ -24,6 +25,11 @@ import type {
   CustomLayerPath,
 } from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
+import {
+  getConfidenceMeta,
+  getPortabilityFlags,
+  getPortabilityTierMeta,
+} from '@/features/explorer/utils';
 import { buildFallbackCompressionEstimate, getPackCopy, getSafetyMeta } from './utils';
 
 interface StepLayersProps {
@@ -569,6 +575,70 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                     </div>
                   )}
 
+                  {/* Portability Warnings (DPAPI / Services / COM / UWP / Drivers / MSI) */}
+                  {(() => {
+                    const portFlags = getPortabilityFlags(fp.portability, language);
+                    const tierMeta = getPortabilityTierMeta(fp.portability, language);
+                    const portWarnings = fp.portability?.warnings ?? [];
+                    const isSystemBound = tierMeta?.tier === 'system_bound' || Boolean(fp.portability?.isMsiBound);
+                    if (portFlags.length === 0 && portWarnings.length === 0 && !tierMeta) return null;
+                    return (
+                      <div
+                        className={`rounded-xl border p-2.5 space-y-1.5 ${
+                          isSystemBound
+                            ? 'border-rose-500/40 bg-rose-500/10'
+                            : tierMeta?.tier === 'portable' && portWarnings.length === 0
+                              ? 'border-emerald-500/30 bg-emerald-500/5'
+                              : 'border-amber-500/35 bg-amber-500/10'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {isSystemBound ? (
+                            <AlertTriangle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                          )}
+                          <span
+                            className={`text-[11px] font-bold ${
+                              isSystemBound
+                                ? 'text-rose-800 dark:text-rose-200'
+                                : 'text-amber-800 dark:text-amber-200'
+                            }`}
+                          >
+                            {language === 'ar'
+                              ? 'تنبيهات وضمان القابلية للنقل:'
+                              : 'Portability & Guarantee:'}
+                          </span>
+                          {tierMeta && (
+                            <Badge variant={tierMeta.variant} className="text-[10px]">
+                              {tierMeta.label}
+                            </Badge>
+                          )}
+                          {portFlags.map((flag) => (
+                            <Badge key={flag.key} variant={flag.variant} className="text-[10px]">
+                              {flag.label}
+                            </Badge>
+                          ))}
+                        </div>
+                        {portWarnings.length > 0 && (
+                          <div
+                            className={`space-y-0.5 text-[10px] ${
+                              isSystemBound
+                                ? 'text-rose-900 dark:text-rose-100'
+                                : 'text-amber-900 dark:text-amber-100'
+                            }`}
+                          >
+                            {portWarnings.slice(0, 3).map((w, idx) => (
+                              <p key={`${w.code}-${idx}`}>
+                                <span className="font-mono font-bold">[{w.code}]</span> {w.message}
+                              </p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   {/* Memory Items */}
                   {fp.memoryItems.length === 0 ? (
                     <p className="text-xs text-[var(--color-muted,#475E7A)]">
@@ -610,6 +680,14 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                                     <Badge variant="neutral" className="text-[10px]">
                                       {item.subkey}
                                     </Badge>
+                                    {(() => {
+                                      const conf = getConfidenceMeta(item.confidence, language);
+                                      return conf ? (
+                                        <Badge variant={conf.variant} className="text-[10px]">
+                                          {conf.label}
+                                        </Badge>
+                                      ) : null;
+                                    })()}
                                     {isCustom && (
                                       <Badge variant="primary" className="text-[10px]">
                                         {copy.step2.customBadge}
@@ -628,6 +706,11 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                                   >
                                     {item.path}
                                   </p>
+                                  {item.reason && (
+                                    <p className="text-[10px] text-[var(--color-muted,#475E7A)] truncate mt-0.5">
+                                      {item.reason}
+                                    </p>
+                                  )}
                                 </div>
                               </label>
 
@@ -739,6 +822,14 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                                   <Badge variant={safety.variant} className="text-[10px]">
                                     {safety.label}
                                   </Badge>
+                                  {(() => {
+                                    const conf = getConfidenceMeta(c.confidence, language);
+                                    return conf ? (
+                                      <Badge variant={conf.variant} className="text-[10px]">
+                                        {conf.label}
+                                      </Badge>
+                                    ) : null;
+                                  })()}
                                 </div>
                                 <p
                                   dir="ltr"
@@ -747,6 +838,11 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                                 >
                                   {c.path}
                                 </p>
+                                {c.reason && (
+                                  <p className="text-[10px] text-[var(--color-muted,#475E7A)] truncate">
+                                    {c.reason}
+                                  </p>
+                                )}
                               </div>
                               <div className="flex items-center gap-1 shrink-0">
                                 <Badge variant="neutral" className="tabular-nums text-[10px]">

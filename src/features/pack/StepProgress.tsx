@@ -162,12 +162,24 @@ export const StepProgress: React.FC<StepProgressProps> = ({
             </div>
           </div>
 
-          {packResult.encrypted && (
-            <Badge variant="primary" className="self-start sm:self-center">
-              <Lock className="w-3 h-3" />
-              <span>{copy.step4.encryptedBadge}</span>
-            </Badge>
-          )}
+            <div className="flex flex-wrap items-center gap-2">
+              {(packResult.skippedLockedFiles?.length ?? 0) > 0 && (
+                <Badge variant="warning" className="self-start sm:self-center">
+                  <AlertTriangle className="w-3 h-3" />
+                  <span>
+                    {language === 'ar'
+                      ? `${packResult.skippedLockedFiles!.length} ملف متخطى`
+                      : `${packResult.skippedLockedFiles!.length} skipped`}
+                  </span>
+                </Badge>
+              )}
+              {packResult.encrypted && (
+                <Badge variant="primary" className="self-start sm:self-center">
+                  <Lock className="w-3 h-3" />
+                  <span>{copy.step4.encryptedBadge}</span>
+                </Badge>
+              )}
+            </div>
         </div>
 
         {/* Metrics Grid */}
@@ -238,27 +250,30 @@ export const StepProgress: React.FC<StepProgressProps> = ({
         )}
 
         {skippedLockedFiles.length > 0 && (
-          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 space-y-2">
+          <div
+            data-testid="pack-skipped-locked-warning"
+            className="rounded-xl border-2 border-amber-500/45 bg-amber-500/12 p-3.5 space-y-2"
+          >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="flex items-start gap-2.5 min-w-0 flex-1">
                 <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
                 <div className="min-w-0 space-y-0.5">
-                  <p className="text-xs font-bold text-amber-800 dark:text-amber-200">
+                  <p className="text-xs font-extrabold text-amber-900 dark:text-amber-200">
                     {language === 'ar'
-                      ? `تم تخطي ${skippedLockedFiles.length} ملفاً مقفولاً من النظام بأمان دون إفساد الحزمة`
-                      : `Safely skipped ${skippedLockedFiles.length} system-locked live file(s) without corrupting the archive`}
+                      ? `تنبيه سلامة الحزمة: تم تخطي ${skippedLockedFiles.length} ملفاً مقفولاً من النظام أثناء التغليف`
+                      : `Safety Notice: ${skippedLockedFiles.length} locked/unreadable file(s) were skipped during packing`}
                   </p>
-                  <p className="text-[11px] text-amber-700/90 dark:text-amber-300/90 leading-relaxed">
+                  <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
                     {language === 'ar'
-                      ? 'هذه الملفات كانت مقفولة حصرياً بواسطة النظام أو برنامج محمي أثناء التشغيل، والحزمة سليمة ومكتملة لباقي الملفات.'
-                      : 'These files held exclusive OS/antivirus locks during live copy; the rest of the bundle is intact and verified.'}
+                      ? 'هذه الملفات كانت مقفولة حصرياً بواسطة النظام أو برنامج شغال (مثل قواعد بيانات SQLite). الحزمة صالحة لباقي الملفات، ولنقل مطابق 100% أغلق البرنامج ثم أعد التغليف.'
+                      : 'These files held exclusive locks by the OS or a running process (such as open SQLite/browser files). The rest of the archive is intact; close the app and re-pack if these files are required.'}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setShowSkippedFiles((v) => !v)}
-                className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 dark:text-amber-300 hover:underline shrink-0"
+                className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 dark:text-amber-200 hover:underline shrink-0"
               >
                 <span>
                   {showSkippedFiles
@@ -276,7 +291,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
                 )}
               </button>
             </div>
-            {showSkippedFiles && (
+            {(showSkippedFiles || skippedLockedFiles.length <= 5) && (
               <div
                 dir="ltr"
                 className="max-h-36 overflow-y-auto rounded-lg border border-amber-500/25 bg-[var(--surface-card,#FFFFFF)]/80 p-2 space-y-1 text-[11px] font-mono text-[var(--color-muted,#475E7A)] selectable-text"

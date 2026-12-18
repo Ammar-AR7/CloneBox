@@ -1,4 +1,5 @@
-use crate::models::{AppCategory, EnvVarEntry, InstalledApp, RegistryEntry};
+use crate::discovery::cache::UninstallHiveSnapshot;
+use crate::models::{AppCategory, ConfidenceLevel, EnvVarEntry, InstalledApp, RegistryEntry};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -139,6 +140,7 @@ fn is_protected_registry_path(hive: &str, key_path: &str) -> bool {
         "system\\currentcontrolset\\control",
         "system\\currentcontrolset\\control\\session manager",
         "system\\currentcontrolset\\control\\session manager\\environment",
+        "system\\currentcontrolset\\services",
         "environment",
     ];
     if protected.contains(&norm.as_str()) {
@@ -532,10 +534,150 @@ pub fn read_env_vars() -> Vec<EnvVarEntry> {
     entries
 }
 
+pub fn is_protected_env_var(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "PATHEXT"
+            | "COMSPEC"
+            | "SYSTEMROOT"
+            | "SYSTEMDRIVE"
+            | "WINDIR"
+            | "OS"
+            | "TEMP"
+            | "TMP"
+            | "USERPROFILE"
+            | "USERNAME"
+            | "USERDOMAIN"
+            | "HOMEDRIVE"
+            | "HOMEPATH"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "PROGRAMDATA"
+            | "PROGRAMFILES"
+            | "PROGRAMFILES(X86)"
+            | "PROGRAMW6432"
+            | "COMMONPROGRAMFILES"
+            | "COMMONPROGRAMFILES(X86)"
+            | "PUBLIC"
+            | "ALLUSERSPROFILE"
+            | "PSMODULEPATH"
+            | "NUMBER_OF_PROCESSORS"
+            | "PROCESSOR_ARCHITECTURE"
+    )
+}
+
+pub fn is_path_list_env_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    matches!(upper.as_str(), "PATH" | "PATHEXT" | "PSMODULEPATH")
+}
+
+fn norm_path_segment_key(seg: &str) -> String {
+    let mut s = seg.trim().trim_matches('"').replace('/', "\\");
+    while s.ends_with('\\') && s.len() > 3 {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+/// Extracts only the `;`-separated segments of `path_list` that fall inside `dir_root`.
+pub fn filter_matching_path_segments(path_list: &str, dir_root: &str) -> String {
+    let norm_root = norm_path_segment_key(dir_root);
+    if norm_root.len() <= 3 {
+        return String::new();
+    }
+    let root_prefix = format!("{}\\", norm_root);
+    let mut kept = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_seg in path_list.split(';') {
+        let trimmed = raw_seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let seg_key = norm_path_segment_key(trimmed);
+        if (seg_key == norm_root || seg_key.starts_with(&root_prefix)) && seen.insert(seg_key) {
+            kept.push(trimmed.to_string());
+        }
+    }
+    kept.join(";")
+}
+
+/// Safely appends missing `;`-separated segments from `additions` into `existing`
+/// while preserving all existing segments in order.
+pub fn merge_semicolon_path_list(existing: &str, additions: &str) -> (String, bool) {
+    let mut result: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for seg in existing.split(';') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = norm_path_segment_key(trimmed);
+        if seen.insert(key) {
+            result.push(trimmed.to_string());
+        }
+    }
+    let mut changed = false;
+    for seg in additions.split(';') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = norm_path_segment_key(trimmed);
+        if !key.is_empty() && seen.insert(key) {
+            result.push(trimmed.to_string());
+            changed = true;
+        }
+    }
+    (result.join(";"), changed)
+}
+
+/// Removes ONLY `;`-separated segments from `existing` that belong to `removed_roots`,
+/// preserving every other Windows/user PATH entry untouched.
+pub fn filter_out_path_segments(existing: &str, removed_roots: &[String]) -> (String, bool) {
+    let norm_roots: Vec<String> = removed_roots
+        .iter()
+        .map(|r| norm_path_segment_key(r))
+        .filter(|r| r.len() > 3)
+        .collect();
+    if norm_roots.is_empty() {
+        return (existing.to_string(), false);
+    }
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut changed = false;
+    for seg in existing.split(';') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let seg_key = norm_path_segment_key(trimmed);
+        let matches_removed = norm_roots.iter().any(|root| {
+            seg_key == *root || seg_key.starts_with(&format!("{}\\", root))
+        });
+        if matches_removed {
+            changed = true;
+        } else {
+            kept.push(trimmed.to_string());
+        }
+    }
+    if !changed {
+        return (existing.to_string(), false);
+    }
+    (kept.join(";"), true)
+}
+
 pub fn write_env_var(scope: &str, name: &str, value: &str) -> Result<(), String> {
     let clean_name = name.trim();
     if clean_name.is_empty() {
         return Err("Environment variable name cannot be empty".to_string());
+    }
+    if is_path_list_env_name(clean_name) && value.trim().is_empty() {
+        return Err(format!(
+            "Refusing to overwrite protected list variable '{}' with an empty value",
+            clean_name
+        ));
     }
 
     #[cfg(target_os = "windows")]
@@ -555,7 +697,12 @@ pub fn write_env_var(scope: &str, name: &str, value: &str) -> Result<(), String>
             .create_subkey(subkey)
             .map_err(|e| format_reg_io_err(&format!("Failed to open {} environment key", scope), e))?;
 
-        let vtype = if value.contains('%') {
+        let existing_is_expand = key
+            .get_raw_value(clean_name)
+            .map(|rv| rv.vtype == RegType::REG_EXPAND_SZ)
+            .unwrap_or(false);
+
+        let vtype = if existing_is_expand || value.contains('%') || is_path_list_env_name(clean_name) {
             RegType::REG_EXPAND_SZ
         } else {
             RegType::REG_SZ
@@ -578,10 +725,58 @@ pub fn write_env_var(scope: &str, name: &str, value: &str) -> Result<(), String>
     }
 }
 
+pub fn merge_path_env_segments(scope: &str, name: &str, additions: &str) -> Result<bool, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() || additions.trim().is_empty() {
+        return Ok(false);
+    }
+    let current = read_env_vars()
+        .into_iter()
+        .find(|e| e.scope.eq_ignore_ascii_case(scope) && e.name.eq_ignore_ascii_case(clean_name))
+        .map(|e| e.value)
+        .unwrap_or_default();
+    let (merged, changed) = merge_semicolon_path_list(&current, additions);
+    if !changed || merged.trim().is_empty() {
+        return Ok(false);
+    }
+    write_env_var(scope, clean_name, &merged)?;
+    Ok(true)
+}
+
+pub fn remove_path_env_segments(
+    scope: &str,
+    name: &str,
+    removed_roots: &[String],
+) -> Result<bool, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() || removed_roots.is_empty() {
+        return Ok(false);
+    }
+    let Some(current) = read_env_vars()
+        .into_iter()
+        .find(|e| e.scope.eq_ignore_ascii_case(scope) && e.name.eq_ignore_ascii_case(clean_name))
+        .map(|e| e.value)
+    else {
+        return Ok(false);
+    };
+    let (filtered, changed) = filter_out_path_segments(&current, removed_roots);
+    if !changed || filtered.trim().is_empty() {
+        return Ok(false);
+    }
+    write_env_var(scope, clean_name, &filtered)?;
+    Ok(true)
+}
+
 pub fn remove_env_var(scope: &str, name: &str) -> Result<(), String> {
     let clean_name = name.trim();
     if clean_name.is_empty() {
         return Err("Environment variable name cannot be empty".to_string());
+    }
+    if is_protected_env_var(clean_name) {
+        return Err(format!(
+            "Refusing to delete protected Windows system environment variable '{}'",
+            clean_name
+        ));
     }
 
     #[cfg(target_os = "windows")]
@@ -1117,15 +1312,160 @@ fn clean_install_location(raw: &str, display_icon: &str) -> String {
     trimmed.to_string()
 }
 
-/// Scan Windows Uninstall registry hives for installed desktop applications.
-pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
+#[cfg(target_os = "windows")]
+const HKEY_LM_RAW: isize = 0x8000_0002u32 as i32 as isize;
+#[cfg(target_os = "windows")]
+const HKEY_CU_RAW: isize = 0x8000_0001u32 as i32 as isize;
+
+#[cfg(target_os = "windows")]
+const UNINSTALL_HIVE_DEFS: [(&str, isize, &str); 4] = [
+    (
+        "HKLM",
+        HKEY_LM_RAW,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        "HKLM",
+        HKEY_LM_RAW,
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        "HKCU",
+        HKEY_CU_RAW,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        "HKCU",
+        HKEY_CU_RAW,
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+];
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct FileTimeRaw {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(
+        h_key: isize,
+        lp_sub_key: *const u16,
+        ul_options: u32,
+        sam_desired: u32,
+        phk_result: *mut isize,
+    ) -> i32;
+    fn RegQueryInfoKeyW(
+        h_key: isize,
+        lp_class: *mut u16,
+        lpcch_class: *mut u32,
+        lp_reserved: *mut u32,
+        lpc_sub_keys: *mut u32,
+        lpcb_max_sub_key_len: *mut u32,
+        lpcb_max_class_len: *mut u32,
+        lpc_values: *mut u32,
+        lpcb_max_value_name_len: *mut u32,
+        lpcb_max_value_len: *mut u32,
+        lpcb_security_descriptor: *mut u32,
+        lpft_last_write_time: *mut FileTimeRaw,
+    ) -> i32;
+    fn RegCloseKey(h_key: isize) -> i32;
+}
+
+/// Fast (<0.2ms) snapshot of the 4 Windows Uninstall hives (subkey counts + last write times)
+/// used to validate the persistent catalog cache without enumerating subkeys.
+pub fn collect_uninstall_hive_snapshots() -> Vec<UninstallHiveSnapshot> {
+    let mut snapshots = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::KEY_READ;
+        for (hive_label, raw_predef, base_path) in UNINSTALL_HIVE_DEFS {
+            let full = format!("{}\\{}", hive_label, base_path);
+            let wide: Vec<u16> = base_path.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut handle: isize = 0;
+            let mut subkey_count: u32 = 0;
+            let mut ft = FileTimeRaw { low: 0, high: 0 };
+            unsafe {
+                if RegOpenKeyExW(raw_predef, wide.as_ptr(), 0, KEY_READ, &mut handle) == 0 {
+                    let status = RegQueryInfoKeyW(
+                        handle,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut subkey_count,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut ft,
+                    );
+                    let _ = RegCloseKey(handle);
+                    if status == 0 {
+                        let ts = ((ft.high as u64) << 32) | (ft.low as u64);
+                        snapshots.push(UninstallHiveSnapshot {
+                            key_path: full,
+                            subkey_count,
+                            last_write_time_100ns: ts,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    snapshots
+}
+
+/// Updates `is_running` on a cached app slice using a fresh process snapshot.
+pub fn overlay_running_status(apps: &mut [InstalledApp]) {
+    let (running_paths, running_names) = collect_running_process_snapshot();
+    for app in apps.iter_mut() {
+        let exe_or_icon = app
+            .executable_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(app.display_icon.as_str());
+        app.is_running = is_app_running(
+            &app.install_location,
+            exe_or_icon,
+            &running_paths,
+            &running_names,
+        );
+    }
+}
+
+/// Scan Windows Uninstall registry hives incrementally: unchanged registry entries reuse
+/// cached `InstalledApp` records (including extracted Base64 icons), only parsing/extracting
+/// icons for newly added or modified entries.
+pub fn scan_uninstall_apps_incremental(cached_apps: &[InstalledApp]) -> Vec<InstalledApp> {
     let mut apps: Vec<InstalledApp> = Vec::new();
 
     #[cfg(target_os = "windows")]
     {
+        use std::collections::HashMap;
         use winreg::enums::*;
 
-        let hives = [
+        let cached_by_reg: HashMap<String, &InstalledApp> = cached_apps
+            .iter()
+            .filter(|a| !a.is_custom)
+            .filter_map(|a| {
+                a.registry_key
+                    .as_ref()
+                    .map(|rk| (rk.to_ascii_lowercase(), a))
+            })
+            .collect();
+
+        let (running_paths, running_names) = collect_running_process_snapshot();
+
+        let mut seen_dedup: HashSet<String> = HashSet::new();
+        let mut used_ids: HashSet<String> = HashSet::new();
+        let mut new_icon_indices: Vec<usize> = Vec::new();
+
+        let uninstall_hives = [
             (
                 "HKLM",
                 HKEY_LOCAL_MACHINE,
@@ -1148,12 +1488,7 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
             ),
         ];
 
-        let (running_paths, running_names) = collect_running_process_snapshot();
-
-        let mut seen_dedup: HashSet<String> = HashSet::new();
-        let mut used_ids: HashSet<String> = HashSet::new();
-
-        for (hive_label, predef, base_path) in hives {
+        for (hive_label, predef, base_path) in uninstall_hives {
             let root = winreg::RegKey::predef(predef);
             let Ok(uninstall_key) = root.open_subkey_with_flags(base_path, KEY_READ) else {
                 continue;
@@ -1211,6 +1546,47 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
                     .unwrap_or_default();
                 let install_location = clean_install_location(&raw_install_loc, &display_icon);
 
+                let dedup_key = format!(
+                    "{}|{}",
+                    name.to_ascii_lowercase(),
+                    install_location.to_ascii_lowercase()
+                );
+                if !seen_dedup.insert(dedup_key) {
+                    continue;
+                }
+
+                let full_reg_key = format!("{}\\{}\\{}", hive_label, base_path, sub_name);
+                let full_reg_lower = full_reg_key.to_ascii_lowercase();
+
+                if let Some(prev) = cached_by_reg.get(&full_reg_lower) {
+                    if prev.name == name
+                        && prev.version == version
+                        && prev.install_location == install_location
+                        && prev.display_icon == display_icon
+                    {
+                        let mut reused = (*prev).clone();
+                        if !used_ids.insert(reused.id.clone()) {
+                            let mut id = make_app_id(&name);
+                            if !used_ids.insert(id.clone()) {
+                                id = format!("{}-{}", id, make_app_id(&sub_name));
+                                if !used_ids.insert(id.clone()) {
+                                    id = format!("{}-{}", id, apps.len() + 1);
+                                    used_ids.insert(id.clone());
+                                }
+                            }
+                            reused.id = id;
+                        }
+                        reused.is_running = is_app_running(
+                            &reused.install_location,
+                            &reused.display_icon,
+                            &running_paths,
+                            &running_names,
+                        );
+                        apps.push(reused);
+                        continue;
+                    }
+                }
+
                 let uninstall_string: Option<String> = app_key
                     .get_value::<String, _>("UninstallString")
                     .ok()
@@ -1225,15 +1601,6 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-
-                let dedup_key = format!(
-                    "{}|{}",
-                    name.to_ascii_lowercase(),
-                    install_location.to_ascii_lowercase()
-                );
-                if !seen_dedup.insert(dedup_key) {
-                    continue;
-                }
 
                 let mut id = make_app_id(&name);
                 if !used_ids.insert(id.clone()) {
@@ -1258,8 +1625,8 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
                     &running_paths,
                     &running_names,
                 );
-                let full_reg_key = format!("{}\\{}\\{}", hive_label, base_path, sub_name);
 
+                new_icon_indices.push(apps.len());
                 apps.push(InstalledApp {
                     id,
                     name,
@@ -1282,7 +1649,48 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
                 });
             }
         }
+
+        if !new_icon_indices.is_empty() {
+            // Extract icons only for new/changed apps
+            let pairs: Vec<(usize, String, String)> = new_icon_indices
+                .iter()
+                .map(|&idx| {
+                    (
+                        idx,
+                        apps[idx].display_icon.clone(),
+                        apps[idx].install_location.clone(),
+                    )
+                })
+                .collect();
+            let extracted: Vec<(usize, Option<String>)> = std::thread::scope(|s| {
+                let chunk_size = (pairs.len() / 4).max(1);
+                let handles: Vec<_> = pairs
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|(idx, icon, loc)| {
+                                    (*idx, super::icons::extract_icon_base64(icon, loc))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .flatten()
+                    .collect()
+            });
+            for (idx, icon_b64) in extracted {
+                apps[idx].icon_base64 = icon_b64;
+            }
+        }
     }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = cached_apps;
 
     // Link related applications (e.g. Android Studio <-> Android SDK / Java, VS Code <-> Git/Node/Python)
     let id_by_lower_name: BTreeMap<String, String> = apps
@@ -1338,25 +1746,34 @@ pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
         app.linked_app_ids = linked;
     }
 
-    // Extract icons in parallel using thread scope (cached in icons::extract_icon_base64)
-    std::thread::scope(|s| {
-        let chunk_size = (apps.len() / 4).max(1);
-        for chunk in apps.chunks_mut(chunk_size) {
-            s.spawn(move || {
-                for app in chunk {
-                    app.icon_base64 =
-                        super::icons::extract_icon_base64(&app.display_icon, &app.install_location);
-                }
-            });
-        }
-    });
-
     apps.sort_by(|a, b| {
         a.name
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase())
     });
     apps
+}
+
+/// Scan Windows Uninstall registry hives for installed desktop applications.
+pub fn scan_uninstall_apps() -> Vec<InstalledApp> {
+    scan_uninstall_apps_incremental(&[])
+}
+
+fn is_broad_vendor_reg_parent(seg_lower: &str) -> bool {
+    matches!(
+        seg_lower,
+        "microsoft"
+            | "windows"
+            | "classes"
+            | "policies"
+            | "registeredapplications"
+            | "appdatalow"
+            | "odbc"
+            | "clients"
+            | "wow6432node"
+            | "wow6432node\\microsoft"
+            | "currentversion"
+    )
 }
 
 fn is_broad_registry_candidate(sub: &str) -> bool {
@@ -1402,10 +1819,26 @@ pub fn build_software_registry_candidates(
     publisher: &str,
     primary_reg_key: Option<&str>,
 ) -> Vec<(&'static str, String)> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut candidates: Vec<(&'static str, String)> = Vec::new();
+    build_software_registry_candidates_with_aliases(app_name, publisher, primary_reg_key, &[])
+        .into_iter()
+        .map(|(h, s, _, _)| (h, s))
+        .collect()
+}
 
-    let mut push_candidate = |hive: &'static str, sub: String, allow_broad: bool| {
+pub fn build_software_registry_candidates_with_aliases(
+    app_name: &str,
+    publisher: &str,
+    primary_reg_key: Option<&str>,
+    extra_aliases: &[String],
+) -> Vec<(&'static str, String, ConfidenceLevel, String)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<(&'static str, String, ConfidenceLevel, String)> = Vec::new();
+
+    let mut push_candidate = |hive: &'static str,
+                                sub: String,
+                                allow_broad: bool,
+                                conf: ConfidenceLevel,
+                                reason: String| {
         let clean_sub = sub.trim().replace('/', "\\").trim_matches('\\').to_string();
         if clean_sub.is_empty() {
             return;
@@ -1415,13 +1848,19 @@ pub fn build_software_registry_candidates(
         }
         let dedup = format!("{}\\{}", hive, clean_sub).to_ascii_lowercase();
         if seen.insert(dedup) {
-            candidates.push((hive, clean_sub));
+            candidates.push((hive, clean_sub, conf, reason));
         }
     };
 
     if let Some(primary) = primary_reg_key {
         if let Ok((hive, sub)) = split_hive_and_path(primary) {
-            push_candidate(hive, sub, true);
+            push_candidate(
+                hive,
+                sub,
+                true,
+                ConfidenceLevel::Confirmed,
+                "Windows Uninstall registry entry".to_string(),
+            );
         }
     }
 
@@ -1440,27 +1879,150 @@ pub fn build_software_registry_candidates(
         .trim();
     let pub_no_spaces: String = short_pub.chars().filter(|c| !c.is_whitespace()).collect();
 
-    for name_variant in [clean_name, short_name, no_spaces.as_str()] {
-        if name_variant.len() < 3 {
-            continue;
+    let mut name_variants: Vec<String> = Vec::new();
+    for v in [clean_name, short_name, no_spaces.as_str()] {
+        if v.len() >= 3 && !name_variants.iter().any(|x| x.eq_ignore_ascii_case(v)) {
+            name_variants.push(v.to_string());
         }
+    }
+    for alias in extra_aliases {
+        let trimmed = alias.trim();
+        if trimmed.len() >= 3
+            && !name_variants
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(trimmed))
+        {
+            name_variants.push(trimmed.to_string());
+        }
+    }
+
+    for name_variant in &name_variants {
         for pub_variant in [clean_pub, short_pub, pub_no_spaces.as_str()] {
             if pub_variant.len() >= 2 && !pub_variant.eq_ignore_ascii_case(name_variant) {
-                push_candidate("HKCU", format!("Software\\{}\\{}", pub_variant, name_variant), false);
-                push_candidate("HKLM", format!("SOFTWARE\\{}\\{}", pub_variant, name_variant), false);
+                let reason = format!("Publisher/App registry key ({}\\{})", pub_variant, name_variant);
+                push_candidate(
+                    "HKCU",
+                    format!("Software\\{}\\{}", pub_variant, name_variant),
+                    false,
+                    ConfidenceLevel::Confirmed,
+                    reason.clone(),
+                );
+                push_candidate(
+                    "HKLM",
+                    format!("SOFTWARE\\{}\\{}", pub_variant, name_variant),
+                    false,
+                    ConfidenceLevel::Confirmed,
+                    reason.clone(),
+                );
                 push_candidate(
                     "HKLM",
                     format!("SOFTWARE\\WOW6432Node\\{}\\{}", pub_variant, name_variant),
                     false,
+                    ConfidenceLevel::Confirmed,
+                    reason,
                 );
             }
         }
-        push_candidate("HKCU", format!("Software\\{}", name_variant), false);
-        push_candidate("HKLM", format!("SOFTWARE\\{}", name_variant), false);
-        push_candidate("HKLM", format!("SOFTWARE\\WOW6432Node\\{}", name_variant), false);
+        let direct_reason = format!("Software registry key ({})", name_variant);
+        push_candidate(
+            "HKCU",
+            format!("Software\\{}", name_variant),
+            false,
+            ConfidenceLevel::Probable,
+            direct_reason.clone(),
+        );
+        push_candidate(
+            "HKLM",
+            format!("SOFTWARE\\{}", name_variant),
+            false,
+            ConfidenceLevel::Probable,
+            direct_reason.clone(),
+        );
+        push_candidate(
+            "HKLM",
+            format!("SOFTWARE\\WOW6432Node\\{}", name_variant),
+            false,
+            ConfidenceLevel::Probable,
+            direct_reason,
+        );
     }
 
     candidates
+}
+
+#[cfg(target_os = "windows")]
+fn path_starts_with_install_dir(raw_val: &str, install_lower: &str) -> bool {
+    let cleaned = raw_val
+        .trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if cleaned.is_empty() || install_lower.is_empty() {
+        return false;
+    }
+    // Strip trailing command arguments (e.g. `"C:\Program Files\App\app.exe" "%1"`)
+    let exe_part = if raw_val.trim().starts_with('"') {
+        raw_val
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.split('"').next())
+            .unwrap_or(raw_val)
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    } else if let Some(idx) = cleaned.find(".exe") {
+        cleaned[..idx + 4].to_string()
+    } else if let Some(idx) = cleaned.find(".dll") {
+        cleaned[..idx + 4].to_string()
+    } else {
+        cleaned
+    };
+
+    if exe_part == install_lower {
+        return true;
+    }
+    let prefix = if install_lower.ends_with('\\') {
+        install_lower.to_string()
+    } else {
+        format!("{}\\", install_lower)
+    };
+    exe_part.starts_with(&prefix)
+}
+
+#[cfg(target_os = "windows")]
+fn collect_registry_entry_if_present(
+    hive: &str,
+    sub: &str,
+    conf: ConfidenceLevel,
+    reason: String,
+    allow_empty: bool,
+    seen: &mut HashSet<String>,
+    results: &mut Vec<RegistryEntry>,
+) {
+    use winreg::enums::KEY_READ;
+    let dedup = format!("{}\\{}", hive, sub).to_ascii_lowercase();
+    if seen.contains(&dedup) {
+        return;
+    }
+    let Ok(root) = open_predef_hive(hive) else {
+        return;
+    };
+    let Ok(key) = root.open_subkey_with_flags(sub, KEY_READ) else {
+        return;
+    };
+    let value_count = key.enum_values().count() as u32;
+    let has_subkeys = key.enum_keys().next().is_some();
+    if value_count == 0 && !has_subkeys && !allow_empty {
+        return;
+    }
+    seen.insert(dedup);
+    results.push(RegistryEntry {
+        hive: hive.to_string(),
+        key_path: sub.to_string(),
+        value_count,
+        tokenized_path: Some(format!("{}\\{}", hive, sub)),
+        confidence: Some(conf),
+        reason: Some(reason),
+    });
 }
 
 /// Find registry entries likely belonging to an application for footprint inspection & packing.
@@ -1469,37 +2031,335 @@ pub fn find_matching_registry_keys(
     publisher: &str,
     primary_reg_key: Option<&str>,
 ) -> Vec<RegistryEntry> {
+    find_matching_registry_keys_deep(app_name, publisher, primary_reg_key, None, &[], &[], &[])
+}
+
+/// Deep Revo/BCUninstaller-grade registry discovery:
+/// - Uninstall & explicit (`app.info` / `games_db`) keys
+/// - Software `<Vendor>\<App>` and 2-level vendor-nested scan across `HKCU\Software`, `HKLM\SOFTWARE`, `HKLM\SOFTWARE\WOW6432Node`
+/// - Windows `App Paths\<exe>`, `Classes\Applications\<exe>`, install-linked `Services`, and install-linked `CLSID`/`ProgID`
+pub fn find_matching_registry_keys_deep(
+    app_name: &str,
+    publisher: &str,
+    primary_reg_key: Option<&str>,
+    install_location: Option<&str>,
+    exe_names: &[String],
+    extra_aliases: &[String],
+    explicit_keys: &[(String, String)],
+) -> Vec<RegistryEntry> {
     let mut results: Vec<RegistryEntry> = Vec::new();
 
     #[cfg(target_os = "windows")]
     {
         use winreg::enums::*;
 
-        let candidates = build_software_registry_candidates(app_name, publisher, primary_reg_key);
-        for (hive, sub) in candidates {
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // 1. Explicit keys (e.g. Unity app.info or games_db.rs)
+        for (raw_key, reason) in explicit_keys {
+            if let Ok((hive, sub)) = split_hive_and_path(raw_key) {
+                collect_registry_entry_if_present(
+                    hive,
+                    &sub,
+                    ConfidenceLevel::Confirmed,
+                    reason.clone(),
+                    false,
+                    &mut seen,
+                    &mut results,
+                );
+            }
+        }
+
+        // 2. Standard Uninstall + Software candidates (including PE aliases)
+        let candidates = build_software_registry_candidates_with_aliases(
+            app_name,
+            publisher,
+            primary_reg_key,
+            extra_aliases,
+        );
+        for (hive, sub, conf, reason) in candidates {
+            collect_registry_entry_if_present(
+                hive,
+                &sub,
+                conf,
+                reason,
+                primary_reg_key.is_some(),
+                &mut seen,
+                &mut results,
+            );
+        }
+
+        // 3. 2-level vendor-nested scan (<HiveRoot>\<Vendor>\<App>) when Publisher is unknown or non-standard
+        let mut match_tokens: Vec<String> = Vec::new();
+        let clean_name = app_name.trim();
+        let short_name = clean_name
+            .split(&['(', '['][..])
+            .next()
+            .unwrap_or(clean_name)
+            .trim();
+        let no_spaces: String = short_name.chars().filter(|c| !c.is_whitespace()).collect();
+        for tok in [clean_name, short_name, no_spaces.as_str()] {
+            if tok.len() >= 3 && !match_tokens.iter().any(|t| t.eq_ignore_ascii_case(tok)) {
+                match_tokens.push(tok.to_ascii_lowercase());
+            }
+        }
+        for alias in extra_aliases {
+            let t = alias.trim();
+            if t.len() >= 3 && !match_tokens.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                match_tokens.push(t.to_ascii_lowercase());
+            }
+        }
+
+        let vendor_roots = [
+            ("HKCU", "Software"),
+            ("HKLM", "SOFTWARE"),
+            ("HKLM", r"SOFTWARE\WOW6432Node"),
+        ];
+        for (hive, base) in vendor_roots {
             let Ok(root) = open_predef_hive(hive) else {
                 continue;
             };
-            let Ok(key) = root.open_subkey_with_flags(&sub, KEY_READ) else {
+            let Ok(base_key) = root.open_subkey_with_flags(base, KEY_READ) else {
                 continue;
             };
-            let value_count = key.enum_values().count() as u32;
-            let has_subkeys = key.enum_keys().next().is_some();
-            if value_count == 0 && !has_subkeys && primary_reg_key.is_none() {
+            for vendor_res in base_key.enum_keys() {
+                let Ok(vendor) = vendor_res else {
+                    continue;
+                };
+                let v_lower = vendor.to_ascii_lowercase();
+                if is_broad_vendor_reg_parent(&v_lower) {
+                    continue;
+                }
+                let Ok(vendor_key) = base_key.open_subkey_with_flags(&vendor, KEY_READ) else {
+                    continue;
+                };
+                for app_res in vendor_key.enum_keys() {
+                    let Ok(sub_app) = app_res else {
+                        continue;
+                    };
+                    let app_lower = sub_app.to_ascii_lowercase();
+                    let exact = match_tokens.iter().any(|t| *t == app_lower);
+                    let fuzzy = !exact
+                        && app_lower.len() >= 5
+                        && match_tokens
+                            .iter()
+                            .any(|t| t.len() >= 5 && (app_lower.contains(t) || t.contains(&app_lower)));
+                    if exact || fuzzy {
+                        let full_sub = format!("{}\\{}\\{}", base, vendor, sub_app);
+                        let (conf, reason) = if exact {
+                            (
+                                ConfidenceLevel::Probable,
+                                format!("2-level vendor registry match ({}\\{})", vendor, sub_app),
+                            )
+                        } else {
+                            (
+                                ConfidenceLevel::Possible,
+                                format!(
+                                    "Possible 2-level vendor registry match ({}\\{})",
+                                    vendor, sub_app
+                                ),
+                            )
+                        };
+                        collect_registry_entry_if_present(
+                            hive,
+                            &full_sub,
+                            conf,
+                            reason,
+                            false,
+                            &mut seen,
+                            &mut results,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Windows App Paths & Classes\Applications\<exe>
+        for exe in exe_names {
+            let clean_exe = exe.trim();
+            if clean_exe.is_empty() || !clean_exe.to_ascii_lowercase().ends_with(".exe") {
                 continue;
             }
-            results.push(RegistryEntry {
-                hive: hive.to_string(),
-                key_path: sub.clone(),
-                value_count,
-                tokenized_path: Some(format!("{}\\{}", hive, sub)),
-            });
+            for hive in ["HKLM", "HKCU"] {
+                let app_path_sub = format!(
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{}",
+                    clean_exe
+                );
+                let fixed_sub = if hive == "HKCU" {
+                    format!(
+                        r"Software\Microsoft\Windows\CurrentVersion\App Paths\{}",
+                        clean_exe
+                    )
+                } else {
+                    app_path_sub
+                };
+                collect_registry_entry_if_present(
+                    hive,
+                    &fixed_sub,
+                    ConfidenceLevel::Confirmed,
+                    format!("Windows App Paths registration ({})", clean_exe),
+                    false,
+                    &mut seen,
+                    &mut results,
+                );
+
+                let apps_sub = if hive == "HKCU" {
+                    format!(r"Software\Classes\Applications\{}", clean_exe)
+                } else {
+                    format!(r"SOFTWARE\Classes\Applications\{}", clean_exe)
+                };
+                collect_registry_entry_if_present(
+                    hive,
+                    &apps_sub,
+                    ConfidenceLevel::Probable,
+                    format!("Windows Applications registration ({})", clean_exe),
+                    false,
+                    &mut seen,
+                    &mut results,
+                );
+            }
+        }
+
+        // 5. install_location-linked Windows Services & Classes/CLSID/ProgID
+        if let Some(inst) = install_location
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let inst_lower = inst
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if inst_lower.len() > 3 && !is_broad_registry_candidate(&inst_lower) {
+                // Services
+                if let Ok(hklm) = open_predef_hive("HKLM") {
+                    if let Ok(svcs) =
+                        hklm.open_subkey_with_flags(r"SYSTEM\CurrentControlSet\Services", KEY_READ)
+                    {
+                        for svc_res in svcs.enum_keys() {
+                            let Ok(svc_name) = svc_res else {
+                                continue;
+                            };
+                            let Ok(svc_key) = svcs.open_subkey_with_flags(&svc_name, KEY_READ)
+                            else {
+                                continue;
+                            };
+                            let img: String = svc_key.get_value("ImagePath").unwrap_or_default();
+                            if !img.is_empty() && path_starts_with_install_dir(&img, &inst_lower) {
+                                let sub = format!(r"SYSTEM\CurrentControlSet\Services\{}", svc_name);
+                                collect_registry_entry_if_present(
+                                    "HKLM",
+                                    &sub,
+                                    ConfidenceLevel::Confirmed,
+                                    format!("Windows Service ImagePath inside install directory ({})", svc_name),
+                                    false,
+                                    &mut seen,
+                                    &mut results,
+                                );
+                            }
+                        }
+                    }
+
+                    // ProgIDs in HKLM\SOFTWARE\Classes matching app/publisher tokens whose command points inside install_location
+                    if let Ok(classes) = hklm.open_subkey_with_flags(r"SOFTWARE\Classes", KEY_READ) {
+                        for cls_res in classes.enum_keys() {
+                            let Ok(cls_name) = cls_res else {
+                                continue;
+                            };
+                            let cls_lower = cls_name.to_ascii_lowercase();
+                            if cls_lower == "clsid"
+                                || cls_lower == "applications"
+                                || cls_lower.starts_with('.')
+                            {
+                                continue;
+                            }
+                            if !match_tokens
+                                .iter()
+                                .any(|t| t.len() >= 4 && cls_lower.starts_with(t))
+                            {
+                                continue;
+                            }
+                            if let Ok(cmd_key) =
+                                classes.open_subkey_with_flags(&format!(r"{}\shell\open\command", cls_name), KEY_READ)
+                            {
+                                let cmd: String = cmd_key.get_value("").unwrap_or_default();
+                                if path_starts_with_install_dir(&cmd, &inst_lower) {
+                                    collect_registry_entry_if_present(
+                                        "HKLM",
+                                        &format!(r"SOFTWARE\Classes\{}", cls_name),
+                                        ConfidenceLevel::Confirmed,
+                                        format!("ProgID command linked to install directory ({})", cls_name),
+                                        false,
+                                        &mut seen,
+                                        &mut results,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // HKCU\Software\Classes\CLSID (fast per-user COM scan)
+                for (hive, clsid_base) in [
+                    ("HKCU", r"Software\Classes\CLSID"),
+                    ("HKLM", r"SOFTWARE\Classes\CLSID"),
+                ] {
+                    let Ok(root) = open_predef_hive(hive) else {
+                        continue;
+                    };
+                    let Ok(clsids) = root.open_subkey_with_flags(clsid_base, KEY_READ) else {
+                        continue;
+                    };
+                    for clsid_res in clsids.enum_keys() {
+                        let Ok(clsid) = clsid_res else {
+                            continue;
+                        };
+                        if !clsid.starts_with('{') {
+                            continue;
+                        }
+                        let Ok(clsid_key) = clsids.open_subkey_with_flags(&clsid, KEY_READ) else {
+                            continue;
+                        };
+                        let mut linked = false;
+                        for server_sub in ["InprocServer32", "LocalServer32"] {
+                            if let Ok(srv) = clsid_key.open_subkey_with_flags(server_sub, KEY_READ)
+                            {
+                                let srv_path: String = srv.get_value("").unwrap_or_default();
+                                if !srv_path.is_empty()
+                                    && path_starts_with_install_dir(&srv_path, &inst_lower)
+                                {
+                                    linked = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if linked {
+                            collect_registry_entry_if_present(
+                                hive,
+                                &format!("{}\\{}", clsid_base, clsid),
+                                ConfidenceLevel::Confirmed,
+                                format!("COM CLSID server linked to install directory ({})", clsid),
+                                false,
+                                &mut seen,
+                                &mut results,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app_name, publisher, primary_reg_key);
+        let _ = (
+            app_name,
+            publisher,
+            primary_reg_key,
+            install_location,
+            exe_names,
+            extra_aliases,
+            explicit_keys,
+        );
     }
 
     results
@@ -1672,5 +2532,48 @@ mod tests {
         assert!(!broad
             .iter()
             .any(|(_, s)| s.eq_ignore_ascii_case(r"Software\Steam") || s.eq_ignore_ascii_case(r"Software\Valve")));
+
+        let aliased = build_software_registry_candidates_with_aliases(
+            "DB Browser for SQLite",
+            "",
+            None,
+            &["sqlitebrowser".to_string()],
+        );
+        assert!(aliased
+            .iter()
+            .any(|(h, s, c, _)| *h == "HKCU"
+                && s == r"Software\sqlitebrowser"
+                && *c == ConfidenceLevel::Probable));
+    }
+
+    #[test]
+    fn services_parent_key_is_protected_from_delete() {
+        assert!(delete_registry_subtree("HKLM", r"SYSTEM\CurrentControlSet\Services").is_err());
+    }
+
+    #[test]
+    fn protected_env_vars_and_path_segment_merge_filter_never_wipe_system_path() {
+        assert!(is_protected_env_var("PATH"));
+        assert!(is_protected_env_var("Path"));
+        assert!(is_protected_env_var("PATHEXT"));
+        assert!(remove_env_var("system", "PATH").is_err());
+        assert!(write_env_var("system", "PATH", "").is_err());
+
+        let base_path =
+            r"C:\Windows\System32;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Program Files\nodejs";
+        let (merged, changed) =
+            merge_semicolon_path_list(base_path, r"C:\Windows\System32;D:\SDKs\flutter\bin");
+        assert!(changed);
+        assert!(merged.contains(r"C:\Windows\System32\WindowsPowerShell\v1.0\"));
+        assert!(merged.contains(r"D:\SDKs\flutter\bin"));
+
+        let (filtered, removed) = filter_out_path_segments(
+            &merged,
+            &[r"D:\SDKs\flutter".to_string()],
+        );
+        assert!(removed);
+        assert!(filtered.contains(r"C:\Windows\System32\WindowsPowerShell\v1.0\"));
+        assert!(filtered.contains(r"C:\Program Files\nodejs"));
+        assert!(!filtered.contains(r"D:\SDKs\flutter\bin"));
     }
 }

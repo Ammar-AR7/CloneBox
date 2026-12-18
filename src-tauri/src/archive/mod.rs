@@ -1,3 +1,4 @@
+pub mod editor;
 pub mod format;
 pub mod packer;
 pub mod restorer;
@@ -7,14 +8,15 @@ pub mod verifier;
 
 use crate::discovery::{inspect_app_footprint_sync, scan_dev_stacks_sync, scan_installed_apps_sync};
 use crate::models::{
-    CompressionEstimateReport, CompressionTierEstimate, HealthCheckItem, HealthCheckResult,
-    JobRegistry, PackConfig, PackResult, PackageInspection, PreflightReport, RestoreConfig,
-    RestoreResult, VerifyPackageResult,
+    CompressionEstimateReport, CompressionTierEstimate, EditPackageConfig, EditPackageResult,
+    HealthCheckItem, HealthCheckResult, JobRegistry, PackConfig, PackResult, PackageInspection,
+    PreflightReport, RestoreConfig, RestoreResult, VerifyPackageResult,
 };
 use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+pub use editor::edit_package_bundle_sync;
 pub use packer::pack_bundle_sync;
 pub use restorer::{health_check_stack_sync, preflight_restore_sync, restore_bundle_sync};
 pub use sfx::export_sfx_exe_sync;
@@ -31,7 +33,7 @@ impl Drop for JobGuard {
     }
 }
 
-fn expand_linked_app_ids(initial_ids: &[String], include_linked: bool) -> Vec<String> {
+pub(crate) fn expand_linked_app_ids(initial_ids: &[String], include_linked: bool) -> Vec<String> {
     if !include_linked {
         return initial_ids.to_vec();
     }
@@ -172,6 +174,33 @@ pub async fn export_sfx_exe(
     })
     .await
     .map_err(|e| format!("SFX export task panicked: {}", e))?
+}
+
+#[tauri::command]
+pub async fn edit_package_bundle(
+    app: tauri::AppHandle,
+    jobs: tauri::State<'_, JobRegistry>,
+    config: EditPackageConfig,
+) -> Result<EditPackageResult, String> {
+    let job_id = format!("edit-{}", uuid::Uuid::new_v4());
+    let cancel_flag = jobs.register(&job_id);
+    let jobs_cloned = jobs.inner().clone();
+    let job_id_cloned = job_id.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = JobGuard {
+            jobs: jobs_cloned,
+            job_id: job_id_cloned.clone(),
+        };
+        editor::edit_package_bundle_with_job(
+            &config,
+            Some(&app),
+            Some(&cancel_flag),
+            &job_id_cloned,
+        )
+    })
+    .await
+    .map_err(|e| format!("Edit package task panicked: {}", e))?
 }
 
 #[tauri::command]
@@ -646,6 +675,8 @@ mod tests {
                 path: mem_dir.to_string_lossy().to_string(),
                 size_bytes: 64,
                 selected_by_default: true,
+                confidence: None,
+                reason: None,
             }],
             cache_paths: vec![HeavyDirInfo {
                 id: "pub_cache".to_string(),
@@ -655,6 +686,8 @@ mod tests {
                 safety: RelocationSafety::Relocatable,
                 env_var_name: Some("PUB_CACHE".to_string()),
                 description: None,
+                confidence: None,
+                reason: None,
             }],
             registry_keys: Vec::new(),
             shortcuts: Vec::new(),
@@ -662,6 +695,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: 111,
             relocation_items: Vec::new(),
+            portability: None,
         }
     }
 
@@ -1227,6 +1261,8 @@ mod tests {
                 path: orig_mem.to_string_lossy().to_string(),
                 size_bytes: 16,
                 selected_by_default: true,
+                confidence: None,
+                reason: None,
             }],
             cache_paths: vec![HeavyDirInfo {
                 id: "synth_cache".to_string(),
@@ -1236,6 +1272,8 @@ mod tests {
                 safety: crate::models::RelocationSafety::Relocatable,
                 env_var_name: Some(TEST_ENV_VAR.to_string()),
                 description: None,
+                confidence: None,
+                reason: None,
             }],
             registry_keys: Vec::new(),
             shortcuts: Vec::new(),
@@ -1243,6 +1281,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: 37,
             relocation_items: Vec::new(),
+            portability: None,
         };
 
         let pkg_path = tmp.0.join("reloc.clonebox");
@@ -1354,6 +1393,8 @@ mod tests {
                 path: app_data.to_string_lossy().to_string(),
                 size_bytes: 60,
                 selected_by_default: true,
+                confidence: None,
+                reason: None,
             }],
             cache_paths: vec![HeavyDirInfo {
                 id: "cache_local_cache".to_string(),
@@ -1363,6 +1404,8 @@ mod tests {
                 safety: crate::models::RelocationSafety::Relocatable,
                 env_var_name: None,
                 description: None,
+                confidence: None,
+                reason: None,
             }],
             registry_keys: Vec::new(),
             shortcuts: Vec::new(),
@@ -1370,6 +1413,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: 81,
             relocation_items: Vec::new(),
+            portability: None,
         };
 
         let pkg_path = tmp.0.join("fdm.clonebox");
@@ -1473,6 +1517,8 @@ mod tests {
                     path: save_dir.to_string_lossy().to_string(),
                     size_bytes: 19,
                     selected_by_default: true,
+                    confidence: None,
+                    reason: None,
                 },
                 MemorySubItem {
                     subkey: "WrongAuto".to_string(),
@@ -1480,6 +1526,8 @@ mod tests {
                     path: wrong_mem.to_string_lossy().to_string(),
                     size_bytes: 18,
                     selected_by_default: true,
+                    confidence: None,
+                    reason: None,
                 },
                 MemorySubItem {
                     subkey: "ConfigDir".to_string(),
@@ -1487,6 +1535,8 @@ mod tests {
                     path: orig_edit_src.to_string_lossy().to_string(),
                     size_bytes: 3,
                     selected_by_default: true,
+                    confidence: None,
+                    reason: None,
                 },
             ],
             cache_paths: Vec::new(),
@@ -1496,6 +1546,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: 57,
             relocation_items: Vec::new(),
+            portability: None,
         };
 
         let mut memory_path_edits = HashMap::new();
@@ -1828,6 +1879,8 @@ mod tests {
                     path: sg_dir.to_string_lossy().to_string(),
                     size_bytes: 19,
                     selected_by_default: true,
+                    confidence: None,
+                    reason: None,
                 },
                 MemorySubItem {
                     subkey: "Documents_sg".to_string(),
@@ -1835,6 +1888,8 @@ mod tests {
                     path: docs_dir.to_string_lossy().to_string(),
                     size_bytes: 32,
                     selected_by_default: true,
+                    confidence: None,
+                    reason: None,
                 },
                 MemorySubItem {
                     subkey: "LocalLow_sg".to_string(),
@@ -1842,6 +1897,8 @@ mod tests {
                     path: locallow_dir.to_string_lossy().to_string(),
                     size_bytes: 16,
                     selected_by_default: true,
+                    confidence: None,
+                    reason: None,
                 },
             ],
             cache_paths: Vec::new(),
@@ -1851,6 +1908,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: 67,
             relocation_items: Vec::new(),
+            portability: None,
         };
 
         let pack_cfg = PackConfig {
@@ -2085,6 +2143,8 @@ mod tests {
                     path: app1_mem_a.to_string_lossy().to_string(),
                     size_bytes: 11,
                     selected_by_default: true,
+                    confidence: None,
+                    reason: None,
                 },
                 MemorySubItem {
                     subkey: "plugins".to_string(),
@@ -2092,6 +2152,8 @@ mod tests {
                     path: app1_mem_b.to_string_lossy().to_string(),
                     size_bytes: 11,
                     selected_by_default: true,
+                    confidence: None,
+                    reason: None,
                 },
             ],
             cache_paths: vec![HeavyDirInfo {
@@ -2102,6 +2164,8 @@ mod tests {
                 safety: RelocationSafety::Relocatable,
                 env_var_name: None,
                 description: None,
+                confidence: None,
+                reason: None,
             }],
             registry_keys: Vec::new(),
             shortcuts: Vec::new(),
@@ -2116,7 +2180,10 @@ mod tests {
                 safety: RelocationSafety::Relocatable,
                 env_var_name: None,
                 description: None,
+                confidence: None,
+                reason: None,
             }],
+            portability: None,
         };
 
         let fp2 = AppFootprint {
@@ -2132,6 +2199,8 @@ mod tests {
                 path: app2_mem_save.to_string_lossy().to_string(),
                 size_bytes: 14,
                 selected_by_default: true,
+                confidence: None,
+                reason: None,
             }],
             cache_paths: vec![HeavyDirInfo {
                 id: "app2_cache".to_string(),
@@ -2141,6 +2210,8 @@ mod tests {
                 safety: RelocationSafety::Relocatable,
                 env_var_name: None,
                 description: None,
+                confidence: None,
+                reason: None,
             }],
             registry_keys: Vec::new(),
             shortcuts: Vec::new(),
@@ -2155,7 +2226,10 @@ mod tests {
                 safety: RelocationSafety::Relocatable,
                 env_var_name: None,
                 description: None,
+                confidence: None,
+                reason: None,
             }],
+            portability: None,
         };
 
         let mut pack_layers = HashMap::new();
@@ -2377,6 +2451,8 @@ mod tests {
                 path: mem_dir.to_string_lossy().to_string(),
                 size_bytes: 80 * 1024,
                 selected_by_default: true,
+                confidence: None,
+                reason: None,
             }],
             cache_paths: vec![HeavyDirInfo {
                 id: "shaders".to_string(),
@@ -2386,6 +2462,8 @@ mod tests {
                 safety: RelocationSafety::Relocatable,
                 env_var_name: None,
                 description: None,
+                confidence: None,
+                reason: None,
             }],
             registry_keys: Vec::new(),
             shortcuts: Vec::new(),
@@ -2393,6 +2471,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: 240 * 1024,
             relocation_items: Vec::new(),
+            portability: None,
         };
 
         let pkg_path = out_dir.join("multipart.clonebox");
@@ -2567,6 +2646,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: 512 * 1024,
             relocation_items: Vec::new(),
+            portability: None,
         };
 
         let pkg_path = out_dir.join("huge.clonebox");
@@ -2652,6 +2732,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: (text_payload.len() + rand_payload.len()) as u64,
             relocation_items: Vec::new(),
+            portability: None,
         };
 
         let pkg_path = out_dir.join("turbo.clonebox");
@@ -2759,5 +2840,660 @@ mod tests {
         assert_eq!(restore_res.restored_files_count, 2);
         assert_eq!(fs::read(restore_dir.join("readme.txt")).unwrap(), text_payload);
         assert_eq!(fs::read(restore_dir.join("assets.pak")).unwrap(), rand_payload);
+    }
+
+    fn make_simple_footprint(app_id: &str, app_name: &str, install_dir: &Path) -> AppFootprint {
+        AppFootprint {
+            app_id: app_id.to_string(),
+            app_name: app_name.to_string(),
+            version: Some("1.0.0".to_string()),
+            icon_base64: None,
+            install_location: Some(install_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 0,
+            memory_items: Vec::new(),
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 0,
+            relocation_items: Vec::new(),
+            portability: None,
+        }
+    }
+
+    #[test]
+    fn streaming_large_file_chunks_pack_verify_restore_and_rollback() {
+        let tmp = TempDirGuard::new("large_file_chunks");
+        let src_dir = tmp.0.join("src");
+        let dst_dir = tmp.0.join("dst");
+        let pkg_path = tmp.0.join("large_chunk.clonebox");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // 18 MiB + 12345 bytes -> strictly exceeds 16 MiB LARGE_FILE_CHUNK_BYTES
+        let total_len = 18 * 1024 * 1024 + 12345;
+        let mut big_data = vec![0u8; total_len];
+        for (i, b) in big_data.iter_mut().enumerate() {
+            *b = ((i * 31) ^ (i >> 8)) as u8;
+        }
+        let expected_sha = format::sha256_hex(&big_data);
+        fs::write(src_dir.join("huge.bin"), &big_data).unwrap();
+        drop(big_data);
+
+        let fp = make_simple_footprint("chunk_app", "Chunk App", &src_dir);
+        let pack_cfg = PackConfig {
+            package_name: "LargeChunkTest".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["chunk_app".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 3,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            turbo_mode: true,
+        };
+        pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack >16 MiB file");
+
+        let insp = inspect_package_sync(&pkg_path.to_string_lossy(), None).expect("inspect");
+        let rt_parts: Vec<_> = insp
+            .blocks
+            .iter()
+            .filter(|b| b.app_id == "chunk_app" && b.layer == "runtime")
+            .collect();
+        assert!(rt_parts.len() >= 2, "expected >=2 chunk parts, got {}", rt_parts.len());
+
+        let verify = verify_package_integrity_sync(&pkg_path.to_string_lossy(), None, None, None)
+            .expect("verify");
+        assert!(verify.valid);
+
+        let mut install_ov = HashMap::new();
+        install_ov.insert("chunk_app".to_string(), dst_dir.to_string_lossy().to_string());
+        let restore_cfg = RestoreConfig {
+            package_path: pkg_path.to_string_lossy().to_string(),
+            password: None,
+            mode: RestoreMode::Full,
+            selected_app_ids: vec!["chunk_app".to_string()],
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            heavy_dir_overrides: HashMap::new(),
+            install_root_overrides: install_ov,
+            memory_dir_overrides: HashMap::new(),
+            link_relocated_paths: false,
+            conflict_policy: ConflictPolicy::OverwriteWithBackup,
+            update_env: false,
+            rebuild_shortcuts: false,
+            run_health_checks: false,
+            app_layer_selections: HashMap::new(),
+            turbo_mode: true,
+        };
+
+        let res = restore_bundle_sync(&restore_cfg, None, None).expect("restore chunked file");
+        assert!(res.success, "restore failed: {:?}", res.error);
+        let restored_bytes = fs::read(dst_dir.join("huge.bin")).unwrap();
+        assert_eq!(restored_bytes.len(), total_len);
+        assert_eq!(format::sha256_hex(&restored_bytes), expected_sha);
+
+        // Rollback check on pre-existing file
+        fs::write(dst_dir.join("huge.bin"), b"PRE_EXISTING_SMALL").unwrap();
+        let rb_res = restorer::restore_bundle_with_hook(
+            &restore_cfg,
+            None,
+            None,
+            "chunk-rb",
+            Some(&|| Err("Simulated post-chunk failure".to_string())),
+        )
+        .expect("rollback returns RestoreResult");
+        assert!(!rb_res.success);
+        assert!(rb_res.rolled_back);
+        assert_eq!(fs::read(dst_dir.join("huge.bin")).unwrap(), b"PRE_EXISTING_SMALL");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn internal_relative_symlinks_and_junctions_preserved_while_external_skipped() {
+        let tmp = TempDirGuard::new("internal_symlinks");
+        let src_dir = tmp.0.join("app_src");
+        let outside_dir = tmp.0.join("outside_secret");
+        let dst_dir = tmp.0.join("app_restored");
+        let pkg_path = tmp.0.join("symlink_pkg.clonebox");
+
+        fs::create_dir_all(src_dir.join("data")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(src_dir.join("data/mods.txt"), b"MOD_PAYLOAD_V1").unwrap();
+        fs::write(outside_dir.join("secret.txt"), b"OUTSIDE_MUST_NOT_PACK").unwrap();
+
+        let internal_link = src_dir.join("active_mods");
+        let external_link = src_dir.join("external_escape");
+        crate::mover::create_ntfs_junction(&internal_link, &src_dir.join("data"))
+            .expect("create internal junction");
+        crate::mover::create_ntfs_junction(&external_link, &outside_dir)
+            .expect("create external junction");
+
+        let fp = make_simple_footprint("sym_app", "Sym App", &src_dir);
+        let pack_cfg = PackConfig {
+            package_name: "SymTest".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["sym_app".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 6,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            turbo_mode: true,
+        };
+        pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack internal junction");
+
+        // Remove source links cleanly and restore to a brand-new location
+        let _ = crate::mover::remove_path_robust(&internal_link);
+        let _ = crate::mover::remove_path_robust(&external_link);
+        fs::remove_dir_all(&src_dir).unwrap();
+
+        let mut install_ov = HashMap::new();
+        install_ov.insert("sym_app".to_string(), dst_dir.to_string_lossy().to_string());
+        let res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: pkg_path.to_string_lossy().to_string(),
+                password: None,
+                mode: RestoreMode::Full,
+                selected_app_ids: vec!["sym_app".to_string()],
+                include_runtime: true,
+                selected_memory_subkeys: HashMap::new(),
+                include_cache: false,
+                heavy_dir_overrides: HashMap::new(),
+                install_root_overrides: install_ov,
+                memory_dir_overrides: HashMap::new(),
+                link_relocated_paths: false,
+                conflict_policy: ConflictPolicy::OverwriteWithBackup,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+                turbo_mode: true,
+            },
+            None,
+            None,
+        )
+        .expect("restore internal junction");
+        assert!(res.success, "restore failed: {:?}", res.error);
+        assert!(
+            !dst_dir.join("external_escape").exists(),
+            "external junction must not be packed"
+        );
+        assert!(
+            fs::symlink_metadata(dst_dir.join("active_mods"))
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false),
+            "internal link must be restored as symlink/junction"
+        );
+        assert_eq!(
+            fs::read(dst_dir.join("active_mods/mods.txt")).unwrap(),
+            b"MOD_PAYLOAD_V1"
+        );
+        let _ = crate::mover::remove_path_robust(&dst_dir.join("active_mods"));
+    }
+
+    #[test]
+    fn pe_import_dll_diagnostic_detects_missing_vcruntime140() {
+        let tmp = TempDirGuard::new("pe_dll_diag");
+        let exe_path = tmp.0.join("sample_game.exe");
+
+        // Build minimal PE32+ image with 1 `.idata` section containing 1 import descriptor
+        let mut pe = vec![0u8; 0x600];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // COFF Header at 0x84: Machine = x64 (0x8664), NumberOfSections = 1, SizeOfOptionalHeader = 0xF0
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+        // OptionalHeader at 0x98: Magic = 0x020B (PE32+), Import DataDirectory at +112 + 8 = 0x110
+        pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[0x110..0x114].copy_from_slice(&0x2000u32.to_le_bytes()); // Import RVA
+        pe[0x114..0x118].copy_from_slice(&40u32.to_le_bytes()); // Import Size
+        // Section Header at 0x188: VirtualAddress=0x2000, SizeOfRawData=0x200, PointerToRawData=0x400
+        pe[0x188..0x190].copy_from_slice(b".idata\0\0");
+        pe[0x194..0x198].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[0x198..0x19C].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[0x19C..0x1A0].copy_from_slice(&0x400u32.to_le_bytes());
+        // IMAGE_IMPORT_DESCRIPTOR[0] at file offset 0x400 -> Name RVA at +12 = 0x2028
+        pe[0x40C..0x410].copy_from_slice(&0x2028u32.to_le_bytes());
+        let dll_name = b"VCRUNTIME140_MISSING_PROBE.dll\0";
+        pe[0x428..0x428 + dll_name.len()].copy_from_slice(dll_name);
+        fs::write(&exe_path, &pe).unwrap();
+
+        let (is_64, dlls) =
+            restorer::parse_pe_imported_dlls(&exe_path).expect("parse synthetic PE");
+        assert!(is_64);
+        assert_eq!(dlls, vec!["VCRUNTIME140_MISSING_PROBE.dll".to_string()]);
+
+        let diags = restorer::verify_restored_dlls(&[("game".to_string(), exe_path.clone())]);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].app_id, "game");
+        assert_eq!(
+            diags[0].missing_dlls,
+            vec!["VCRUNTIME140_MISSING_PROBE.dll".to_string()]
+        );
+        assert_eq!(
+            diags[0].suggested_runtime.as_deref(),
+            Some("Microsoft Visual C++ 2015-2022 Redistributable")
+        );
+    }
+
+    #[test]
+    fn package_editor_raw_copies_untouched_encrypted_blocks_and_edits_sfx() {
+        let tmp = TempDirGuard::new("pkg_editor");
+        let app_a_dir = tmp.0.join("src/AppA");
+        let app_b_dir = tmp.0.join("src/AppB");
+        let app_c_dir = tmp.0.join("src/AppC");
+        fs::create_dir_all(&app_a_dir).unwrap();
+        fs::create_dir_all(&app_b_dir).unwrap();
+        fs::create_dir_all(&app_c_dir).unwrap();
+
+        fs::write(app_a_dir.join("a.bin"), b"APP_A_UNTOUCHED_PAYLOAD_0123456789").unwrap();
+        fs::write(app_b_dir.join("b.bin"), b"APP_B_REMOVED_PAYLOAD").unwrap();
+        fs::write(app_c_dir.join("c.bin"), b"APP_C_ADDED_PAYLOAD_XYZ").unwrap();
+
+        let fp_a = make_simple_footprint("app_a", "App A", &app_a_dir);
+        let fp_b = make_simple_footprint("app_b", "App B", &app_b_dir);
+        let fp_c = make_simple_footprint("app_c", "App C", &app_c_dir);
+
+        let pkg_path = tmp.0.join("bundle.clonebox");
+        let pack_cfg = PackConfig {
+            package_name: "EditableBundle".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["app_a".to_string(), "app_b".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 6,
+            password: Some("EditPass!99".to_string()),
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            turbo_mode: true,
+        };
+        pack_bundle_sync(&pack_cfg, &[fp_a, fp_b], None, None).expect("initial pack");
+        let before_insp =
+            inspect_package_sync(&pkg_path.to_string_lossy(), Some("EditPass!99")).unwrap();
+        let before_a_rt = before_insp
+            .blocks
+            .iter()
+            .find(|b| b.key == "app_a.runtime")
+            .unwrap()
+            .clone();
+
+        // 1. In-place encrypted edit: remove app_b, add app_c, raw-copy app_a
+        let edit_cfg = EditPackageConfig {
+            package_path: pkg_path.to_string_lossy().to_string(),
+            output_path: None,
+            password: Some("EditPass!99".to_string()),
+            new_password: None,
+            compression_level: None,
+            output_mode: None,
+            remove_app_ids: vec!["app_b".to_string()],
+            remove_block_keys: Vec::new(),
+            add_app_ids: vec!["app_c".to_string()],
+            app_layer_selections: HashMap::new(),
+            footprint_overrides: HashMap::new(),
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            exclusion_globs: Vec::new(),
+            include_linked_components: false,
+        };
+        let edit_res = editor::edit_package_bundle_with_footprints(
+            &edit_cfg,
+            &[fp_c],
+            None,
+            None,
+            "test-edit-inplace",
+            None,
+        )
+        .expect("edit encrypted archive in-place");
+        assert!(edit_res.encrypted);
+        assert_eq!(edit_res.blocks_copied_raw, 1); // app_a.runtime copied raw!
+        assert_eq!(edit_res.blocks_recompressed, 0);
+        assert_eq!(edit_res.blocks_removed, 1); // app_b.runtime removed!
+        assert_eq!(edit_res.blocks_added, 1); // app_c.runtime added!
+
+        let after_insp =
+            inspect_package_sync(&pkg_path.to_string_lossy(), Some("EditPass!99")).unwrap();
+        assert!(after_insp.blocks.iter().any(|b| b.key == "app_a.runtime"));
+        assert!(!after_insp.blocks.iter().any(|b| b.key == "app_b.runtime"));
+        assert!(after_insp.blocks.iter().any(|b| b.key == "app_c.runtime"));
+
+        let after_a_rt = after_insp
+            .blocks
+            .iter()
+            .find(|b| b.key == "app_a.runtime")
+            .unwrap();
+        assert_eq!(after_a_rt.nonce_id, before_a_rt.nonce_id);
+        assert_eq!(after_a_rt.blake3, before_a_rt.blake3);
+
+        // Verify all encrypted nonces are strictly distinct
+        let mut seen_nonces = HashSet::new();
+        for (idx, b) in after_insp.blocks.iter().enumerate() {
+            let nid = b.nonce_id.unwrap_or(idx as u64);
+            assert!(seen_nonces.insert(nid), "duplicate nonce_id {}", nid);
+        }
+
+        let verify = verify_package_integrity_sync(
+            &pkg_path.to_string_lossy(),
+            Some("EditPass!99"),
+            None,
+            None,
+        )
+        .expect("verify edited encrypted archive");
+        assert!(verify.valid);
+
+        let restore_out = tmp.0.join("restored");
+        let mut install_ov = HashMap::new();
+        install_ov.insert(
+            "app_a".to_string(),
+            restore_out.join("A").to_string_lossy().to_string(),
+        );
+        install_ov.insert(
+            "app_c".to_string(),
+            restore_out.join("C").to_string_lossy().to_string(),
+        );
+        let rest_res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: pkg_path.to_string_lossy().to_string(),
+                password: Some("EditPass!99".to_string()),
+                mode: RestoreMode::Full,
+                selected_app_ids: Vec::new(),
+                include_runtime: true,
+                selected_memory_subkeys: HashMap::new(),
+                include_cache: false,
+                heavy_dir_overrides: HashMap::new(),
+                install_root_overrides: install_ov,
+                memory_dir_overrides: HashMap::new(),
+                link_relocated_paths: false,
+                conflict_policy: ConflictPolicy::OverwriteWithBackup,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+                turbo_mode: true,
+            },
+            None,
+            None,
+        )
+        .expect("restore edited package");
+        assert!(rest_res.success);
+        assert_eq!(
+            fs::read(restore_out.join("A/a.bin")).unwrap(),
+            b"APP_A_UNTOUCHED_PAYLOAD_0123456789"
+        );
+        assert_eq!(
+            fs::read(restore_out.join("C/c.bin")).unwrap(),
+            b"APP_C_ADDED_PAYLOAD_XYZ"
+        );
+
+        // 2. Save-As SFX .exe conversion & verify trailer
+        let sfx_out = tmp.0.join("edited_save_as.exe");
+        let sfx_edit_cfg = EditPackageConfig {
+            package_path: pkg_path.to_string_lossy().to_string(),
+            output_path: Some(sfx_out.to_string_lossy().to_string()),
+            password: Some("EditPass!99".to_string()),
+            new_password: None,
+            compression_level: None,
+            output_mode: Some(crate::models::PackOutputMode::ExeOnly),
+            remove_app_ids: vec!["app_a".to_string()],
+            remove_block_keys: Vec::new(),
+            add_app_ids: Vec::new(),
+            app_layer_selections: HashMap::new(),
+            footprint_overrides: HashMap::new(),
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            exclusion_globs: Vec::new(),
+            include_linked_components: false,
+        };
+        let sfx_res = editor::edit_package_bundle_with_footprints(
+            &sfx_edit_cfg,
+            &[],
+            None,
+            None,
+            "test-edit-sfx",
+            None,
+        )
+        .expect("edit and export Save-As SFX");
+        assert_eq!(
+            sfx_res.sfx_path.as_deref(),
+            Some(sfx_out.to_string_lossy().as_ref())
+        );
+        assert!(sfx::is_sfx_executable(&sfx_out));
+        let sfx_verify = verify_package_integrity_sync(
+            &sfx_out.to_string_lossy(),
+            Some("EditPass!99"),
+            None,
+            None,
+        )
+        .expect("verify edited SFX");
+        assert!(sfx_verify.valid);
+        let sfx_insp =
+            inspect_package_sync(&sfx_out.to_string_lossy(), Some("EditPass!99")).unwrap();
+        assert!(!sfx_insp.blocks.iter().any(|b| b.key == "app_a.runtime"));
+        assert!(sfx_insp.blocks.iter().any(|b| b.key == "app_c.runtime"));
+    }
+
+    #[test]
+    fn edit_package_bundle_adds_cache_layer_to_existing_app_keeping_runtime_and_memory_raw() {
+        let tmp = TempDirGuard::new("edit_add_layer");
+        let rt_dir = tmp.0.join("src/App/Install");
+        let mem_dir = tmp.0.join("src/App/Mem");
+        let cache_dir = tmp.0.join("src/App/Cache");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(rt_dir.join("app.exe"), b"RUNTIME_BYTES_UNTOUCHED").unwrap();
+        fs::write(mem_dir.join("cfg.json"), b"{\"theme\":\"light\"}").unwrap();
+        fs::write(cache_dir.join("shader.bin"), b"NEWLY_ADDED_CACHE_BYTES").unwrap();
+
+        let fp_full = AppFootprint {
+            app_id: "existing_app".to_string(),
+            app_name: "Existing App".to_string(),
+            version: Some("1.0".to_string()),
+            icon_base64: None,
+            install_location: Some(rt_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 23,
+            memory_items: vec![MemorySubItem {
+                subkey: "settings".to_string(),
+                label: "Settings".to_string(),
+                path: mem_dir.to_string_lossy().to_string(),
+                size_bytes: 17,
+                selected_by_default: true,
+                confidence: None,
+                reason: None,
+            }],
+            cache_paths: vec![HeavyDirInfo {
+                id: "app_cache".to_string(),
+                label: "App Cache".to_string(),
+                path: cache_dir.to_string_lossy().to_string(),
+                size_bytes: 23,
+                safety: RelocationSafety::Relocatable,
+                env_var_name: None,
+                description: None,
+                confidence: None,
+                reason: None,
+            }],
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 63,
+            relocation_items: Vec::new(),
+            portability: None,
+        };
+
+        let pkg_path = tmp.0.join("partial_add.clonebox");
+        let pack_cfg = PackConfig {
+            package_name: "PartialAdd".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["existing_app".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false, // initially packed WITHOUT cache
+            include_linked_components: false,
+            compression_level: 6,
+            password: Some("LayerPass!1".to_string()),
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            turbo_mode: true,
+        };
+        pack_bundle_sync(&pack_cfg, &[fp_full.clone()], None, None).expect("initial pack");
+
+        // PackageEditorModal flow: add Cache only while keeping Runtime & Memory raw
+        let mut layer_sel = HashMap::new();
+        layer_sel.insert(
+            "existing_app".to_string(),
+            crate::models::AppLayerSelection {
+                include_runtime: false,
+                include_cache: true,
+                include_registry: false,
+                include_shortcuts: false,
+                selected_memory_subkeys: Some(Vec::new()),
+            },
+        );
+        let edit_cfg = EditPackageConfig {
+            package_path: pkg_path.to_string_lossy().to_string(),
+            output_path: None,
+            password: Some("LayerPass!1".to_string()),
+            new_password: None,
+            compression_level: None,
+            output_mode: None,
+            remove_app_ids: Vec::new(),
+            remove_block_keys: Vec::new(),
+            add_app_ids: vec!["existing_app".to_string()],
+            app_layer_selections: layer_sel,
+            footprint_overrides: HashMap::new(),
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            exclusion_globs: Vec::new(),
+            include_linked_components: false,
+        };
+
+        let edit_res = editor::edit_package_bundle_with_footprints(
+            &edit_cfg,
+            &[fp_full],
+            None,
+            None,
+            "test-add-cache-only",
+            None,
+        )
+        .expect("incremental add cache succeeds");
+        assert_eq!(edit_res.blocks_copied_raw, 2); // runtime + memory.settings kept raw!
+        assert_eq!(edit_res.blocks_recompressed, 0);
+        assert_eq!(edit_res.blocks_removed, 0);
+        assert_eq!(edit_res.blocks_added, 1); // cache added!
+
+        let insp =
+            inspect_package_sync(&pkg_path.to_string_lossy(), Some("LayerPass!1")).unwrap();
+        assert!(insp.blocks.iter().any(|b| b.key == "existing_app.runtime"));
+        assert!(insp
+            .blocks
+            .iter()
+            .any(|b| b.key == "existing_app.memory.settings"));
+        assert!(insp.blocks.iter().any(|b| b.key == "existing_app.cache"));
+
+        let man = insp.manifest.expect("manifest");
+        assert_eq!(man.app_ids, vec!["existing_app".to_string()]);
+        assert_eq!(man.apps.len(), 1);
+        assert!(man.apps[0].original_install_location.is_some());
+        assert_eq!(man.apps[0].memory_paths.len(), 1);
+
+        let verify = verify_package_integrity_sync(
+            &pkg_path.to_string_lossy(),
+            Some("LayerPass!1"),
+            None,
+            None,
+        )
+        .expect("verify");
+        assert!(verify.valid);
+
+        // Full restore must recover untouched runtime + memory + newly added cache
+        let restore_rt = tmp.0.join("restored/Install");
+        let restore_mem = tmp.0.join("restored/Mem");
+        let restore_cache = tmp.0.join("restored/Cache");
+        let mut install_ov = HashMap::new();
+        install_ov.insert(
+            "existing_app".to_string(),
+            restore_rt.to_string_lossy().to_string(),
+        );
+        let mut mem_ov = HashMap::new();
+        mem_ov.insert(
+            "existing_app.settings".to_string(),
+            restore_mem.to_string_lossy().to_string(),
+        );
+        let mut heavy_ov = HashMap::new();
+        heavy_ov.insert(
+            "app_cache".to_string(),
+            restore_cache.to_string_lossy().to_string(),
+        );
+        let res = restore_bundle_sync(
+            &RestoreConfig {
+                package_path: pkg_path.to_string_lossy().to_string(),
+                password: Some("LayerPass!1".to_string()),
+                mode: RestoreMode::Full,
+                selected_app_ids: Vec::new(),
+                include_runtime: true,
+                selected_memory_subkeys: HashMap::new(),
+                include_cache: true,
+                heavy_dir_overrides: heavy_ov,
+                install_root_overrides: install_ov,
+                memory_dir_overrides: mem_ov,
+                link_relocated_paths: false,
+                conflict_policy: ConflictPolicy::OverwriteWithBackup,
+                update_env: false,
+                rebuild_shortcuts: false,
+                run_health_checks: false,
+                app_layer_selections: HashMap::new(),
+                turbo_mode: true,
+            },
+            None,
+            None,
+        )
+        .expect("restore partial-edited package");
+        assert!(res.success, "restore failed: {:?}", res.error);
+        assert_eq!(fs::read(restore_rt.join("app.exe")).unwrap(), b"RUNTIME_BYTES_UNTOUCHED");
+        assert_eq!(fs::read(restore_mem.join("cfg.json")).unwrap(), b"{\"theme\":\"light\"}");
+        assert_eq!(fs::read(restore_cache.join("shader.bin")).unwrap(), b"NEWLY_ADDED_CACHE_BYTES");
     }
 }

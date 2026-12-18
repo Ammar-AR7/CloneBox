@@ -134,6 +134,65 @@ pub struct AppFootprintOverride {
     pub excluded_paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfidenceLevel {
+    Confirmed,
+    Probable,
+    Possible,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortabilityWarning {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+}
+
+fn default_portability_tier() -> String {
+    "portable".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortabilityAssessment {
+    #[serde(default)]
+    pub warnings: Vec<PortabilityWarning>,
+    #[serde(default)]
+    pub requires_admin: bool,
+    #[serde(default)]
+    pub has_dpapi: bool,
+    #[serde(default)]
+    pub has_services: bool,
+    #[serde(default)]
+    pub has_com: bool,
+    #[serde(default)]
+    pub is_uwp: bool,
+    #[serde(default)]
+    pub has_drivers: bool,
+    #[serde(default)]
+    pub is_msi_bound: bool,
+    #[serde(default = "default_portability_tier")]
+    pub portability_tier: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogScanMeta {
+    pub scan_timestamp: String,
+    pub last_scan_ms: u64,
+    pub from_cache: bool,
+    pub total_apps: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogScanResult {
+    pub apps: Vec<InstalledApp>,
+    pub meta: CatalogScanMeta,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeavyDirInfo {
@@ -144,6 +203,10 @@ pub struct HeavyDirInfo {
     pub safety: RelocationSafety,
     pub env_var_name: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<ConfidenceLevel>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +235,8 @@ pub struct DevStack {
     pub icon_key: String,
     #[serde(default)]
     pub is_custom: bool,
+    #[serde(default)]
+    pub portability: Option<PortabilityAssessment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +266,10 @@ pub struct MemorySubItem {
     pub path: String,
     pub size_bytes: u64,
     pub selected_by_default: bool,
+    #[serde(default)]
+    pub confidence: Option<ConfidenceLevel>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +279,10 @@ pub struct RegistryEntry {
     pub key_path: String,
     pub value_count: u32,
     pub tokenized_path: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<ConfidenceLevel>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +313,8 @@ pub struct AppFootprint {
     pub linked_app_ids: Vec<String>,
     pub total_size_bytes: u64,
     pub relocation_items: Vec<HeavyDirInfo>,
+    #[serde(default)]
+    pub portability: Option<PortabilityAssessment>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -362,6 +437,8 @@ pub struct PackageBlockInfo {
     pub uncompressed_size: u64,
     pub blake3: String,
     pub encrypted: bool,
+    #[serde(default)]
+    pub nonce_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -527,6 +604,16 @@ pub struct HealthCheckResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RestoredDllDiagnostic {
+    pub app_id: String,
+    pub executable_path: String,
+    pub missing_dlls: Vec<String>,
+    #[serde(default)]
+    pub suggested_runtime: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RestoreResult {
     pub success: bool,
     pub restored_files_count: u64,
@@ -541,6 +628,8 @@ pub struct RestoreResult {
     pub error: Option<String>,
     pub duration_ms: u64,
     pub health_checks: Vec<HealthCheckResult>,
+    #[serde(default)]
+    pub dll_diagnostics: Vec<RestoredDllDiagnostic>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,6 +687,95 @@ pub struct PurgeConfig {
     pub registry_keys: Vec<String>,
     pub env_var_names: Vec<String>,
     pub create_backup_snapshot: bool,
+    #[serde(default)]
+    pub backup_output_dir: Option<String>,
+    #[serde(default = "default_true_val")]
+    pub use_vault_backup: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPurgeConfig {
+    pub apps: Vec<PurgeConfig>,
+    #[serde(default)]
+    pub single_archive_path: Option<String>,
+    #[serde(default)]
+    pub backup_output_dir: Option<String>,
+    #[serde(default = "default_true_val")]
+    pub create_backup_snapshot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPurgeAppResult {
+    pub app_id: String,
+    pub success: bool,
+    pub removed_paths: Vec<String>,
+    pub removed_registry_keys: Vec<String>,
+    pub freed_bytes: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchPurgeResult {
+    pub success: bool,
+    pub results: Vec<BatchPurgeAppResult>,
+    pub total_freed_bytes: u64,
+    pub backup_path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditPackageConfig {
+    pub package_path: String,
+    #[serde(default)]
+    pub output_path: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub new_password: Option<String>,
+    #[serde(default)]
+    pub compression_level: Option<i32>,
+    #[serde(default)]
+    pub output_mode: Option<PackOutputMode>,
+    #[serde(default)]
+    pub remove_app_ids: Vec<String>,
+    #[serde(default)]
+    pub remove_block_keys: Vec<String>,
+    #[serde(default)]
+    pub add_app_ids: Vec<String>,
+    #[serde(default)]
+    pub app_layer_selections: HashMap<String, AppLayerSelection>,
+    #[serde(default)]
+    pub footprint_overrides: HashMap<String, AppFootprintOverride>,
+    #[serde(default)]
+    pub extra_paths: Vec<String>,
+    #[serde(default)]
+    pub extra_registry_keys: Vec<String>,
+    #[serde(default)]
+    pub extra_env_vars: Vec<String>,
+    #[serde(default)]
+    pub exclusion_globs: Vec<String>,
+    #[serde(default = "default_true_val")]
+    pub include_linked_components: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditPackageResult {
+    pub package_path: String,
+    pub sfx_path: Option<String>,
+    pub blocks_copied_raw: usize,
+    pub blocks_recompressed: usize,
+    pub blocks_added: usize,
+    pub blocks_removed: usize,
+    pub total_uncompressed_bytes: u64,
+    pub total_compressed_bytes: u64,
+    pub output_file_bytes: u64,
+    pub duration_ms: u64,
+    pub encrypted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

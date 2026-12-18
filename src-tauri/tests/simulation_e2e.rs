@@ -158,6 +158,8 @@ fn make_heavy_dir(id: &str, label: &str, path: &Path) -> HeavyDirInfo {
         safety: RelocationSafety::RelocatableWithRemap,
         env_var_name: None,
         description: None,
+        confidence: None,
+        reason: None,
     }
 }
 
@@ -168,6 +170,8 @@ fn make_memory_item(subkey: &str, label: &str, path: &Path) -> MemorySubItem {
         path: path.to_string_lossy().to_string(),
         size_bytes: 0,
         selected_by_default: true,
+        confidence: None,
+        reason: None,
     }
 }
 
@@ -260,6 +264,7 @@ fn sim_1_layered_pack_inspect_verify_and_tamper_detection() {
         linked_app_ids: Vec::new(),
         total_size_bytes: 0,
         relocation_items: vec![make_heavy_dir("sim1_mem_root", "Sim1 Mem Root", &mem_root)],
+        portability: None,
     };
 
     for (label, level, expected_codec) in [
@@ -468,6 +473,7 @@ fn sim_2_cross_path_selective_restore_and_config_remapping() {
         linked_app_ids: Vec::new(),
         total_size_bytes: 0,
         relocation_items: vec![make_heavy_dir("user_data", "User Data", &old_mem_root)],
+        portability: None,
     };
 
     let pkg_path = sb.join("cross_path_app.clonebox");
@@ -589,6 +595,7 @@ fn sim_3_smart_cache_merge_restores_missing_and_preserves_newer() {
         linked_app_ids: Vec::new(),
         total_size_bytes: 0,
         relocation_items: Vec::new(),
+        portability: None,
     };
 
     let pkg_path = sb.join("cache_merge.clonebox");
@@ -690,6 +697,7 @@ fn sim_4_encrypted_archive_password_enforcement_and_roundtrip() {
         linked_app_ids: Vec::new(),
         total_size_bytes: 0,
         relocation_items: Vec::new(),
+        portability: None,
     };
 
     let pw = "CorrectHorse!CloneBox#2026";
@@ -794,6 +802,7 @@ fn sim_5_transactional_rollback_restores_preexisting_files_on_failure() {
         linked_app_ids: Vec::new(),
         total_size_bytes: 0,
         relocation_items: Vec::new(),
+        portability: None,
     };
 
     let pkg_path = sb.join("rollback_v2.clonebox");
@@ -942,6 +951,8 @@ fn sim_6_local_drive_mover_remap_and_clean_purge_snapshot() {
         registry_keys: Vec::new(),
         env_var_names: Vec::new(),
         create_backup_snapshot: true,
+        backup_output_dir: None,
+        use_vault_backup: false,
     };
 
     let purge_res =
@@ -953,10 +964,15 @@ fn sim_6_local_drive_mover_remap_and_clean_purge_snapshot() {
     assert!(!purge_mem.exists());
     assert!(!purge_cache.exists());
 
-    let backup_dir = PathBuf::from(purge_res.backup_path.expect("backup snapshot created"));
-    assert!(backup_dir.is_dir());
-    assert!(backup_dir.join("purge_manifest.json").is_file());
-    assert!(backup_dir.join("files").is_dir());
+    let backup_pkg = PathBuf::from(purge_res.backup_path.expect("backup archive created"));
+    assert!(backup_pkg.is_file());
+    assert_eq!(
+        backup_pkg.extension().and_then(|e| e.to_str()),
+        Some("clonebox")
+    );
+    let backup_insp = inspect_package_sync(&backup_pkg.to_string_lossy(), None)
+        .expect("purge backup must be a valid .clonebox archive");
+    assert!(!backup_insp.blocks.is_empty());
 
     let logs = read_activity_logs_in_dir(&sandbox_data_dir).expect("read sandbox purge logs");
     assert_eq!(logs.len(), 1);
@@ -993,6 +1009,7 @@ fn sim_7_sfx_roundtrip_vault_logs_export_and_single_instance_ipc() {
         linked_app_ids: Vec::new(),
         total_size_bytes: 0,
         relocation_items: Vec::new(),
+        portability: None,
     };
 
     let pkg_main = vault_dir.join("SfxApp.clonebox");

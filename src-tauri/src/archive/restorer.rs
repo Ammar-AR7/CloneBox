@@ -1,6 +1,7 @@
 use crate::archive::format::{
-    self, ArchiveIndex, BlockRootMeta, ParallelByteBudget, ParallelWorkQueue, ENTRY_TYPE_DIR,
-    ENTRY_TYPE_FILE, ENTRY_TYPE_META, ROOTS_META_PATH,
+    self, ArchiveIndex, BlockRootMeta, EmaSpeedEstimator, ParallelByteBudget, ParallelWorkQueue,
+    ENTRY_TYPE_DIR, ENTRY_TYPE_FILE, ENTRY_TYPE_FILE_CHUNK, ENTRY_TYPE_META, ENTRY_TYPE_SYMLINK,
+    ROOTS_META_PATH,
 };
 use crate::archive::tokens::{
     build_detokenize_replacements, collect_current_standard_env, detokenize_config_bytes,
@@ -17,10 +18,12 @@ use crate::discovery::registry::{
 use crate::models::{
     emit_job_progress, ConflictItem, ConflictPolicy, DriveCheck, EnvVarEntry, ExistingAppStatus,
     HealthCheckItem, HealthCheckResult, JobProgressEvent, PackageBlockInfo, PackageManifest,
-    PreflightReport, RestoreConfig, RestoreMode, RestoreResult, RuntimeCheck, ShortcutEntry,
+    PreflightReport, RestoreConfig, RestoreMode, RestoreResult, RestoredDllDiagnostic,
+    RuntimeCheck, ShortcutEntry,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1333,7 +1336,9 @@ impl RollbackState {
                     }
                 }
                 None => {
-                    if remove_env_var(scope, name).is_ok() {
+                    if !crate::discovery::registry::is_protected_env_var(name)
+                        && remove_env_var(scope, name).is_ok()
+                    {
                         restored_env += 1;
                     }
                 }
@@ -1399,6 +1404,437 @@ struct RestoreDecodedBlock {
     _permit: format::ParallelBudgetPermit,
 }
 
+struct ActiveChunkWrite {
+    file: Option<File>,
+    skip: bool,
+    next_expected_offset: u64,
+    mtime_secs: u64,
+    app_id: String,
+    is_exe: bool,
+}
+
+struct DeferredSymlink {
+    root_dir: PathBuf,
+    safe_rel: PathBuf,
+    dest_path: PathBuf,
+    rel_target: String,
+    target_is_dir: bool,
+}
+
+fn validate_internal_symlink_target(
+    safe_rel: &Path,
+    raw_target: &str,
+) -> Result<(String, PathBuf), String> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Empty or invalid symlink target in archive".to_string());
+    }
+    let clean = trimmed.replace('\\', "/");
+    if clean.starts_with('/')
+        || clean.starts_with("//")
+        || (clean.as_bytes().len() >= 2
+            && clean.as_bytes()[0].is_ascii_alphabetic()
+            && clean.as_bytes()[1] == b':')
+    {
+        return Err(format!(
+            "Unsafe non-relative symlink target rejected: '{}'",
+            raw_target
+        ));
+    }
+
+    let mut stack: Vec<String> = safe_rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for seg in clean.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err(format!(
+                        "Unsafe symlink target escaping root rejected: '{}'",
+                        raw_target
+                    ));
+                }
+            }
+            other => stack.push(other.to_string()),
+        }
+    }
+
+    let mut resolved_rel = PathBuf::new();
+    for seg in stack {
+        resolved_rel.push(seg);
+    }
+    Ok((clean, resolved_rel))
+}
+
+fn restore_internal_symlink(
+    sym: &DeferredSymlink,
+    config: &RestoreConfig,
+    rollback: &mut RollbackState,
+    created_junctions_count: &mut u64,
+    junction_warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    if let Some(parent) = sym.dest_path.parent() {
+        rollback.ensure_dir_tracked(parent)?;
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&sym.dest_path) {
+        if config.conflict_policy == ConflictPolicy::Skip {
+            return Ok(());
+        }
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            if let Err(e) = crate::mover::remove_path_robust(&sym.dest_path) {
+                junction_warnings.push(format!(
+                    "Could not replace existing path '{}' for internal link: {}",
+                    sym.dest_path.display(),
+                    e
+                ));
+                return Ok(());
+            }
+        } else {
+            rollback.backup_existing_file(&sym.dest_path)?;
+            let _ = fs::remove_file(&sym.dest_path);
+        }
+    }
+
+    let (_, resolved_rel) = validate_internal_symlink_target(&sym.safe_rel, &sym.rel_target)?;
+    let abs_target = sym.root_dir.join(&resolved_rel);
+
+    #[cfg(target_os = "windows")]
+    {
+        let win_rel = sym.rel_target.replace('/', "\\");
+        let link_res = if sym.target_is_dir {
+            std::os::windows::fs::symlink_dir(&win_rel, &sym.dest_path)
+        } else {
+            std::os::windows::fs::symlink_file(&win_rel, &sym.dest_path)
+        };
+        match link_res {
+            Ok(()) => {
+                rollback.created_junctions.push(sym.dest_path.clone());
+                *created_junctions_count += 1;
+            }
+            Err(sym_err) => {
+                if sym.target_is_dir {
+                    match crate::mover::create_ntfs_junction(&sym.dest_path, &abs_target) {
+                        Ok(()) => {
+                            rollback.created_junctions.push(sym.dest_path.clone());
+                            *created_junctions_count += 1;
+                        }
+                        Err(j_err) => {
+                            junction_warnings.push(format!(
+                                "Could not restore directory link '{}' -> '{}': {}; junction fallback: {}",
+                                sym.dest_path.display(),
+                                sym.rel_target,
+                                sym_err,
+                                j_err
+                            ));
+                        }
+                    }
+                } else if abs_target.is_file() {
+                    match fs::hard_link(&abs_target, &sym.dest_path) {
+                        Ok(()) => {
+                            rollback.record_created_file(&sym.dest_path);
+                        }
+                        Err(h_err) => {
+                            junction_warnings.push(format!(
+                                "Could not restore file symlink '{}' -> '{}': {}; hard-link fallback: {}",
+                                sym.dest_path.display(),
+                                sym.rel_target,
+                                sym_err,
+                                h_err
+                            ));
+                        }
+                    }
+                } else {
+                    junction_warnings.push(format!(
+                        "Could not restore file symlink '{}' -> '{}': {}",
+                        sym.dest_path.display(),
+                        sym.rel_target,
+                        sym_err
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::os::unix::fs::symlink(&sym.rel_target, &sym.dest_path).map_err(|e| {
+            format!(
+                "Failed to restore symlink '{}' -> '{}': {}",
+                sym.dest_path.display(),
+                sym.rel_target,
+                e
+            )
+        })?;
+        rollback.record_created_file(&sym.dest_path);
+        *created_junctions_count += 1;
+    }
+
+    Ok(())
+}
+
+fn rva_to_file_offset(rva: u32, sections: &[(u32, u32, u32)]) -> Option<u64> {
+    for &(va, raw_size, raw_ptr) in sections {
+        if rva >= va && rva < va.saturating_add(raw_size) {
+            return Some((raw_ptr + (rva - va)) as u64);
+        }
+    }
+    None
+}
+
+fn read_u16_le(slice: &[u8], off: usize) -> Option<u16> {
+    slice
+        .get(off..off + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn read_u32_le(slice: &[u8], off: usize) -> Option<u32> {
+    slice
+        .get(off..off + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_cstr_at(file: &mut File, offset: u64) -> Option<String> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = [0u8; 260];
+    let n = file.read(&mut buf).ok()?;
+    let slice = &buf[..n];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&slice[..end])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Lightweight PE32/PE32+ import directory parser returning `(is_64bit, imported_dll_names)`.
+pub fn parse_pe_imported_dlls(exe_path: &Path) -> Option<(bool, Vec<String>)> {
+    let mut file = File::open(exe_path).ok()?;
+    let mut hdr = vec![0u8; 4096];
+    let n = file.read(&mut hdr).ok()?;
+    hdr.truncate(n);
+
+    if hdr.get(0..2) != Some(b"MZ") {
+        return None;
+    }
+    let e_lfanew = read_u32_le(&hdr, 0x3C)? as usize;
+    if hdr.get(e_lfanew..e_lfanew + 4) != Some(b"PE\0\0") {
+        return None;
+    }
+    let coff_off = e_lfanew + 4;
+    let num_sections = read_u16_le(&hdr, coff_off + 2)? as usize;
+    let opt_size = read_u16_le(&hdr, coff_off + 16)? as usize;
+    let opt_off = coff_off + 20;
+    let magic = read_u16_le(&hdr, opt_off)?;
+    let (is_64, dd_off) = match magic {
+        0x010B => (false, opt_off + 96),
+        0x020B => (true, opt_off + 112),
+        _ => return None,
+    };
+    let import_dir_rva = read_u32_le(&hdr, dd_off + 8)?;
+    let import_dir_size = read_u32_le(&hdr, dd_off + 12)?;
+    if import_dir_rva == 0 || import_dir_size == 0 {
+        return Some((is_64, Vec::new()));
+    }
+
+    let sec_table_off = opt_off + opt_size;
+    let sec_table_end = sec_table_off + num_sections.min(64) * 40;
+    if sec_table_end > hdr.len() {
+        hdr.resize(sec_table_end, 0);
+        file.seek(SeekFrom::Start(0)).ok()?;
+        file.read_exact(&mut hdr).ok()?;
+    }
+
+    let mut sections = Vec::with_capacity(num_sections.min(64));
+    for i in 0..num_sections.min(64) {
+        let off = sec_table_off + i * 40;
+        let va = read_u32_le(&hdr, off + 12)?;
+        let raw_size = read_u32_le(&hdr, off + 16)?;
+        let raw_ptr = read_u32_le(&hdr, off + 20)?;
+        sections.push((va, raw_size, raw_ptr));
+    }
+
+    let import_file_off = rva_to_file_offset(import_dir_rva, &sections)?;
+    file.seek(SeekFrom::Start(import_file_off)).ok()?;
+    let desc_limit = (import_dir_size as usize).min(256 * 20);
+    let mut desc_buf = vec![0u8; desc_limit];
+    let read_n = file.read(&mut desc_buf).ok()?;
+    desc_buf.truncate(read_n);
+
+    let mut dlls = Vec::new();
+    let mut seen = HashSet::new();
+    for chunk in desc_buf.chunks_exact(20) {
+        if chunk.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_rva = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        if name_rva == 0 {
+            continue;
+        }
+        if let Some(name_off) = rva_to_file_offset(name_rva, &sections) {
+            if let Some(name) = read_cstr_at(&mut file, name_off) {
+                let lower = name.to_ascii_lowercase();
+                if seen.insert(lower) {
+                    dlls.push(name);
+                }
+            }
+        }
+    }
+
+    Some((is_64, dlls))
+}
+
+fn is_core_windows_system_dll(lower_dll: &str) -> bool {
+    if lower_dll.starts_with("api-ms-win-") || lower_dll.starts_with("ext-ms-") {
+        return true;
+    }
+    matches!(
+        lower_dll,
+        "kernel32.dll"
+            | "kernelbase.dll"
+            | "ntdll.dll"
+            | "user32.dll"
+            | "gdi32.dll"
+            | "advapi32.dll"
+            | "shell32.dll"
+            | "ole32.dll"
+            | "oleaut32.dll"
+            | "comdlg32.dll"
+            | "comctl32.dll"
+            | "shlwapi.dll"
+            | "msvcrt.dll"
+            | "ucrtbase.dll"
+            | "ws2_32.dll"
+            | "winmm.dll"
+            | "version.dll"
+            | "imm32.dll"
+            | "setupapi.dll"
+            | "secur32.dll"
+            | "crypt32.dll"
+            | "bcrypt.dll"
+            | "rpcrt4.dll"
+            | "psapi.dll"
+            | "dbghelp.dll"
+            | "iphlpapi.dll"
+            | "powrprof.dll"
+            | "winhttp.dll"
+            | "wininet.dll"
+            | "uxtheme.dll"
+            | "dwmapi.dll"
+            | "dxgi.dll"
+            | "opengl32.dll"
+            | "glu32.dll"
+    )
+}
+
+fn suggest_runtime_for_missing_dlls(missing: &[String]) -> Option<String> {
+    let joined = missing.join(" ").to_ascii_lowercase();
+    if joined.contains("vcruntime140")
+        || joined.contains("msvcp140")
+        || joined.contains("concrt140")
+        || joined.contains("mfc140")
+    {
+        return Some("Microsoft Visual C++ 2015-2022 Redistributable".to_string());
+    }
+    if joined.contains("d3dx") || joined.contains("xinput") || joined.contains("d3d") {
+        return Some("DirectX End-User Runtime".to_string());
+    }
+    if joined.contains("hostfxr") || joined.contains("mscoree") || joined.contains("clr") {
+        return Some(".NET Runtime / Desktop Runtime".to_string());
+    }
+    None
+}
+
+fn dll_exists_in_search_paths(dll_name: &str, exe_dir: &Path, is_64: bool) -> bool {
+    if exe_dir.join(dll_name).is_file() {
+        return true;
+    }
+    if let Ok(sys_root) = std::env::var("SystemRoot") {
+        let sys_dir = if is_64 { "System32" } else { "SysWOW64" };
+        if Path::new(&sys_root).join(sys_dir).join(dll_name).is_file() {
+            return true;
+        }
+        if !is_64 && Path::new(&sys_root).join("System32").join(dll_name).is_file() {
+            return true;
+        }
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            if dir.join(dll_name).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Inspects restored PE executables for missing runtime DLL dependencies (e.g. VCRUNTIME140,
+/// MSVCP140, DirectX, .NET hostfxr/mscoree) and returns diagnostics for missing items.
+pub fn verify_restored_dlls(exe_entries: &[(String, PathBuf)]) -> Vec<RestoredDllDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut seen_exes = HashSet::new();
+
+    for (app_id, exe_path) in exe_entries.iter().take(25) {
+        let norm = exe_path.to_string_lossy().to_ascii_lowercase();
+        if !seen_exes.insert(norm) || !exe_path.is_file() {
+            continue;
+        }
+        let Some((is_64, imported)) = parse_pe_imported_dlls(exe_path) else {
+            continue;
+        };
+        let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new("."));
+        let mut missing = Vec::new();
+        for dll in imported {
+            let lower = dll.to_ascii_lowercase();
+            if is_core_windows_system_dll(&lower) {
+                continue;
+            }
+            let is_known_runtime = lower.starts_with("vcruntime140")
+                || lower.starts_with("msvcp140")
+                || lower.starts_with("concrt140")
+                || lower.starts_with("mfc140")
+                || lower.starts_with("d3d")
+                || lower.starts_with("xinput")
+                || lower == "hostfxr.dll"
+                || lower == "mscoree.dll";
+            if !is_known_runtime {
+                // Only probe non-system third-party DLLs if they are absent everywhere
+                if dll_exists_in_search_paths(&dll, exe_dir, is_64) {
+                    continue;
+                }
+            } else if dll_exists_in_search_paths(&dll, exe_dir, is_64) {
+                continue;
+            }
+            missing.push(dll);
+        }
+
+        if !missing.is_empty() {
+            let suggested_runtime = suggest_runtime_for_missing_dlls(&missing);
+            diagnostics.push(RestoredDllDiagnostic {
+                app_id: app_id.clone(),
+                executable_path: exe_path.to_string_lossy().to_string(),
+                missing_dlls: missing,
+                suggested_runtime,
+            });
+        }
+    }
+
+    diagnostics
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_restore_progress(
     app: Option<&tauri::AppHandle>,
     job_id: &str,
@@ -1409,6 +1845,7 @@ fn emit_restore_progress(
     processed_bytes: u64,
     total_bytes: u64,
     start: &Instant,
+    speed_ema: &mut EmaSpeedEstimator,
     pct_floor: f64,
 ) {
     let Some(handle) = app else {
@@ -1420,7 +1857,7 @@ fn emit_restore_progress(
         pct_floor
     };
     let elapsed = start.elapsed().as_secs_f64().max(0.001);
-    let speed_bps = processed_bytes as f64 / elapsed;
+    let speed_bps = speed_ema.sample(elapsed, processed_bytes);
     let speed_mbps = speed_bps / (1024.0 * 1024.0);
     let remaining = total_bytes.saturating_sub(processed_bytes);
     let eta_seconds = if total_bytes > 0 && remaining == 0 {
@@ -1554,6 +1991,7 @@ pub fn restore_bundle_with_options(
     let total_bytes: u64 = selected_blocks_bytes(&index, &selected_indices);
     let mut processed_bytes = 0u64;
     let mut last_progress_emit = Instant::now() - Duration::from_secs(1);
+    let mut speed_ema = EmaSpeedEstimator::new(10.0);
 
     let mut rollback = RollbackState::new_for_targets(&drive_summary.target_roots)?;
     let mut restored_files_count = 0u64;
@@ -1561,6 +1999,7 @@ pub fn restore_bundle_with_options(
     let mut updated_env_count = 0u64;
     let mut created_junctions_count = 0u64;
     let mut junction_warnings: Vec<String> = Vec::new();
+    let mut restored_exe_paths: Vec<(String, PathBuf)> = Vec::new();
     let mut seen_junctions: HashSet<(String, String)> = HashSet::new();
     let mut env_changed = false;
     let mut seen_env_snapshot: HashSet<(String, String)> = HashSet::new();
@@ -1603,7 +2042,7 @@ pub fn restore_bundle_with_options(
 
                     scope.spawn(move || {
                         let fail_all = |msg: String| {
-                            let mut g = fe.lock().unwrap();
+                            let mut g = fe.lock().unwrap_or_else(|p| p.into_inner());
                             if g.is_none() {
                                 *g = Some(msg);
                             }
@@ -1658,7 +2097,7 @@ pub fn restore_bundle_with_options(
 
                     let handle = scope.spawn(move || {
                         let fail_all = |msg: String| {
-                            let mut g = fe.lock().unwrap();
+                            let mut g = fe.lock().unwrap_or_else(|p| p.into_inner());
                             if g.is_none() {
                                 *g = Some(msg);
                             }
@@ -1720,6 +2159,8 @@ pub fn restore_bundle_with_options(
                 let extract_res: Result<(), String> = (|| {
                     let mut next_pos: usize = 0;
                     let mut pending: BTreeMap<usize, RestoreDecodedBlock> = BTreeMap::new();
+                    let mut active_chunk_files: HashMap<PathBuf, ActiveChunkWrite> = HashMap::new();
+                    let mut deferred_symlinks: Vec<DeferredSymlink> = Vec::new();
 
                     while let Some(decoded) = decoded_queue.pop() {
                         if abort_flag.load(Ordering::SeqCst)
@@ -1741,6 +2182,7 @@ pub fn restore_bundle_with_options(
                                 processed_bytes,
                                 total_bytes,
                                 &start,
+                                &mut speed_ema,
                                 10.0,
                             );
 
@@ -1827,6 +2269,186 @@ pub fn restore_bundle_with_options(
 
                                 if entry.entry_type == ENTRY_TYPE_DIR {
                                     rollback.ensure_dir_tracked(&dest_path)?;
+                                } else if entry.entry_type == ENTRY_TYPE_SYMLINK {
+                                    if entry.data.len() < 2 {
+                                        return Err(format!(
+                                            "Corrupt symlink entry '{}' in block '{}'",
+                                            sub_rel_str, blk.key
+                                        ));
+                                    }
+                                    let target_is_dir = entry.data[0] != 0;
+                                    let rel_target =
+                                        std::str::from_utf8(&entry.data[1..]).map_err(|e| {
+                                            format!(
+                                                "Invalid UTF-8 symlink target in '{}': {}",
+                                                sub_rel_str, e
+                                            )
+                                        })?;
+                                    let (clean_target, _) =
+                                        validate_internal_symlink_target(&safe_rel, rel_target)?;
+                                    deferred_symlinks.push(DeferredSymlink {
+                                        root_dir: root_dir.clone(),
+                                        safe_rel,
+                                        dest_path,
+                                        rel_target: clean_target,
+                                        target_is_dir,
+                                    });
+                                } else if entry.entry_type == ENTRY_TYPE_FILE_CHUNK {
+                                    if entry.data.len() < 9 {
+                                        return Err(format!(
+                                            "Corrupt file chunk entry '{}' in block '{}'",
+                                            sub_rel_str, blk.key
+                                        ));
+                                    }
+                                    let offset = u64::from_le_bytes(
+                                        entry.data[0..8]
+                                            .try_into()
+                                            .map_err(|_| "Invalid chunk offset".to_string())?,
+                                    );
+                                    let is_final = (entry.data[8] & 0x01) != 0;
+                                    let payload = &entry.data[9..];
+                                    in_block_bytes =
+                                        in_block_bytes.saturating_add(payload.len() as u64);
+
+                                    if offset == 0 {
+                                        if let Some(parent) = dest_path.parent() {
+                                            rollback.ensure_dir_tracked(parent)?;
+                                        }
+                                        let exists = dest_path.exists();
+                                        let should_write = if exists {
+                                            match config.mode {
+                                                RestoreMode::CacheMerge => {
+                                                    let existing_mtime =
+                                                        file_mtime_secs(&dest_path).unwrap_or(0);
+                                                    entry.mtime_secs > existing_mtime
+                                                }
+                                                _ => match config.conflict_policy {
+                                                    ConflictPolicy::Skip => false,
+                                                    ConflictPolicy::OverwriteWithBackup => true,
+                                                    ConflictPolicy::MergeNewer => {
+                                                        let existing_mtime =
+                                                            file_mtime_secs(&dest_path)
+                                                                .unwrap_or(0);
+                                                        entry.mtime_secs > existing_mtime
+                                                    }
+                                                },
+                                            }
+                                        } else {
+                                            true
+                                        };
+
+                                        let out_file = if should_write {
+                                            if exists {
+                                                rollback.backup_existing_file(&dest_path)?;
+                                            } else {
+                                                rollback.record_created_file(&dest_path);
+                                            }
+                                            Some(File::create(&dest_path).map_err(|e| {
+                                                format!(
+                                                    "Failed to create chunked file '{}': {}",
+                                                    dest_path.display(),
+                                                    e
+                                                )
+                                            })?)
+                                        } else {
+                                            None
+                                        };
+
+                                        active_chunk_files.insert(
+                                            dest_path.clone(),
+                                            ActiveChunkWrite {
+                                                file: out_file,
+                                                skip: !should_write,
+                                                next_expected_offset: 0,
+                                                mtime_secs: entry.mtime_secs,
+                                                app_id: blk.app_id.clone(),
+                                                is_exe: sub_rel_str
+                                                    .to_ascii_lowercase()
+                                                    .ends_with(".exe"),
+                                            },
+                                        );
+                                    }
+
+                                    {
+                                        let state = active_chunk_files
+                                            .get_mut(&dest_path)
+                                            .ok_or_else(|| {
+                                                format!(
+                                                    "Chunked file '{}' received offset {} before initial chunk",
+                                                    dest_path.display(),
+                                                    offset
+                                                )
+                                            })?;
+                                        if !state.skip {
+                                            if let Some(ref mut f) = state.file {
+                                                if state.next_expected_offset != offset {
+                                                    f.seek(SeekFrom::Start(offset)).map_err(
+                                                        |e| {
+                                                            format!(
+                                                                "Failed seeking chunk '{}' at {}: {}",
+                                                                dest_path.display(),
+                                                                offset,
+                                                                e
+                                                            )
+                                                        },
+                                                    )?;
+                                                }
+                                                f.write_all(payload).map_err(|e| {
+                                                    format!(
+                                                        "Failed writing chunk to '{}': {}",
+                                                        dest_path.display(),
+                                                        e
+                                                    )
+                                                })?;
+                                            }
+                                            state.next_expected_offset =
+                                                offset.saturating_add(payload.len() as u64);
+                                        }
+                                    }
+
+                                    if is_final {
+                                        if let Some(mut state) =
+                                            active_chunk_files.remove(&dest_path)
+                                        {
+                                            if !state.skip {
+                                                if let Some(ref mut f) = state.file {
+                                                    let _ = f.flush();
+                                                    if state.mtime_secs > 0 {
+                                                        let _ = f.set_modified(
+                                                            UNIX_EPOCH
+                                                                + Duration::from_secs(
+                                                                    state.mtime_secs,
+                                                                ),
+                                                        );
+                                                    }
+                                                }
+                                                restored_files_count += 1;
+                                                if state.is_exe && restored_exe_paths.len() < 25 {
+                                                    restored_exe_paths
+                                                        .push((state.app_id, dest_path.clone()));
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if last_progress_emit.elapsed() >= Duration::from_millis(140) {
+                                        last_progress_emit = Instant::now();
+                                        let live_processed = processed_bytes
+                                            .saturating_add(in_block_bytes.min(blk.uncompressed_size));
+                                        emit_restore_progress(
+                                            app,
+                                            job_id,
+                                            &config.mode,
+                                            format!("Restoring {}", blk.key),
+                                            Some(blk.key.clone()),
+                                            Some(sub_rel_str.clone()),
+                                            live_processed,
+                                            total_bytes,
+                                            &start,
+                                            &mut speed_ema,
+                                            15.0,
+                                        );
+                                    }
                                 } else if entry.entry_type == ENTRY_TYPE_FILE {
                                     in_block_bytes =
                                         in_block_bytes.saturating_add(entry.data.len() as u64);
@@ -1891,6 +2513,12 @@ pub fn restore_bundle_with_options(
                                             );
                                         }
                                         restored_files_count += 1;
+                                        if sub_rel_str.to_ascii_lowercase().ends_with(".exe")
+                                            && restored_exe_paths.len() < 25
+                                        {
+                                            restored_exe_paths
+                                                .push((blk.app_id.clone(), dest_path.clone()));
+                                        }
                                     }
 
                                     if last_progress_emit.elapsed() >= Duration::from_millis(140) {
@@ -1907,6 +2535,7 @@ pub fn restore_bundle_with_options(
                                             live_processed,
                                             total_bytes,
                                             &start,
+                                            &mut speed_ema,
                                             15.0,
                                         );
                                     }
@@ -2020,6 +2649,26 @@ pub fn restore_bundle_with_options(
                     if !pending.is_empty() && next_pos < file_indices_ref.len() {
                         return Err("Parallel restore stream ended unexpectedly".to_string());
                     }
+                    if !active_chunk_files.is_empty() {
+                        let unfinished: Vec<String> = active_chunk_files
+                            .keys()
+                            .map(|p| p.display().to_string())
+                            .collect();
+                        drop(active_chunk_files);
+                        return Err(format!(
+                            "Incomplete chunked file stream(s): {}",
+                            unfinished.join(", ")
+                        ));
+                    }
+                    for sym in &deferred_symlinks {
+                        restore_internal_symlink(
+                            sym,
+                            config,
+                            &mut rollback,
+                            &mut created_junctions_count,
+                            &mut junction_warnings,
+                        )?;
+                    }
                     Ok(())
                 })();
 
@@ -2038,7 +2687,7 @@ pub fn restore_bundle_with_options(
                 if let Err(e) = extract_res {
                     return Err(e);
                 }
-                if let Some(e) = first_error.lock().unwrap().clone() {
+                if let Some(e) = first_error.lock().unwrap_or_else(|p| p.into_inner()).clone() {
                     return Err(e);
                 }
                 Ok(())
@@ -2068,6 +2717,7 @@ pub fn restore_bundle_with_options(
                 processed_bytes,
                 total_bytes,
                 &start,
+                &mut speed_ema,
                 85.0,
             );
 
@@ -2122,9 +2772,21 @@ pub fn restore_bundle_with_options(
                                 ));
                             }
                             let resolved_val = detokenize_string(&env.value, &ctx, false);
-                            write_env_var(&env.scope, &env.name, &resolved_val)?;
-                            updated_env_count += 1;
-                            env_changed = true;
+                            if crate::discovery::registry::is_path_list_env_name(&env.name) {
+                                // Never overwrite PATH/PATHEXT/PSMODULEPATH wholesale — merge segments safely.
+                                if crate::discovery::registry::merge_path_env_segments(
+                                    &env.scope,
+                                    &env.name,
+                                    &resolved_val,
+                                )? {
+                                    updated_env_count += 1;
+                                    env_changed = true;
+                                }
+                            } else {
+                                write_env_var(&env.scope, &env.name, &resolved_val)?;
+                                updated_env_count += 1;
+                                env_changed = true;
+                            }
                         }
                     }
                 }
@@ -2255,6 +2917,7 @@ pub fn restore_bundle_with_options(
             error: Some(err_msg),
             duration_ms: start.elapsed().as_millis() as u64,
             health_checks: Vec::new(),
+            dll_diagnostics: Vec::new(),
         });
     }
 
@@ -2269,6 +2932,7 @@ pub fn restore_bundle_with_options(
     } else {
         Vec::new()
     };
+    let dll_diagnostics = verify_restored_dlls(&restored_exe_paths);
 
     if let Some(handle) = app {
         let elapsed = start.elapsed().as_secs_f64().max(0.001);
@@ -2311,6 +2975,7 @@ pub fn restore_bundle_with_options(
         error: None,
         duration_ms: start.elapsed().as_millis() as u64,
         health_checks,
+        dll_diagnostics,
     })
 }
 

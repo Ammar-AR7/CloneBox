@@ -28,6 +28,12 @@ import { StepLayers } from './StepLayers';
 import { StepSecurity } from './StepSecurity';
 import { StepProgress } from './StepProgress';
 import {
+  CATALOG_STALE_TIME_MS,
+  DEV_STACKS_QUERY_KEY,
+  fetchInstalledAppsCatalog,
+  INSTALLED_APPS_QUERY_KEY,
+} from '@/features/explorer/utils';
+import {
   applyFootprintOverride,
   buildFallbackCompressionEstimate,
   clearPackHandoff,
@@ -142,13 +148,15 @@ export const PackPage: React.FC = () => {
   });
 
   const appsQuery = useQuery({
-    queryKey: ['explorer', 'installed-apps'],
-    queryFn: () => cloneboxApi.scanInstalledApps(),
+    queryKey: INSTALLED_APPS_QUERY_KEY,
+    queryFn: () => fetchInstalledAppsCatalog(queryClient, false),
+    staleTime: CATALOG_STALE_TIME_MS,
   });
 
   const stacksQuery = useQuery({
-    queryKey: ['explorer', 'dev-stacks'],
+    queryKey: DEV_STACKS_QUERY_KEY,
     queryFn: () => cloneboxApi.scanDevStacks(),
+    staleTime: CATALOG_STALE_TIME_MS,
   });
 
   const drivesQuery = useQuery({
@@ -257,6 +265,14 @@ export const PackPage: React.FC = () => {
     if (!includeLinkedComponents) return selectedAppIds;
     return Array.from(new Set([...selectedAppIds, ...suggestedLinkedIds]));
   }, [selectedAppIds, includeLinkedComponents, suggestedLinkedIds]);
+
+  const runningSelectedApps = useMemo(
+    () =>
+      installedApps.filter(
+        (app) => effectiveAppIds.includes(app.id) && Boolean(app.isRunning)
+      ),
+    [installedApps, effectiveAppIds]
+  );
 
   const footprintQuery = useQuery({
     queryKey: ['pack', 'footprint', effectiveAppIds],
@@ -923,6 +939,7 @@ export const PackPage: React.FC = () => {
           drives={drives}
           turboMode={turboMode}
           onToggleTurboMode={setTurboMode}
+          runningSelectedApps={runningSelectedApps}
         />
       )}
 

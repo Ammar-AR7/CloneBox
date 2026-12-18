@@ -1,7 +1,7 @@
 use crate::archive::format::{
-    self, ArchiveEntry, BlockRootMeta, ParallelBudgetPermit, ParallelByteBudget, ParallelWorkQueue,
-    PreparedBlock, StreamingArchiveWriter, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE, ENTRY_TYPE_META,
-    ROOTS_META_PATH,
+    self, ArchiveEntry, BlockRootMeta, EmaSpeedEstimator, ParallelBudgetPermit, ParallelByteBudget,
+    ParallelWorkQueue, PreparedBlock, StreamingArchiveWriter, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE,
+    ENTRY_TYPE_FILE_CHUNK, ENTRY_TYPE_META, ENTRY_TYPE_SYMLINK, ROOTS_META_PATH,
 };
 use crate::archive::sfx;
 use crate::archive::tokens::{
@@ -26,18 +26,19 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 pub const DEFAULT_STREAMING_PART_RAW_LIMIT: u64 = 16 * 1024 * 1024;
+pub const LARGE_FILE_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 
-struct TempFileGuard {
+pub(crate) struct TempFileGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -50,13 +51,13 @@ impl Drop for TempFileGuard {
     }
 }
 
-struct CompiledGlob {
+pub(crate) struct CompiledGlob {
     pattern: Pattern,
     no_slash: bool,
     stripped_star_slash: Option<Pattern>,
 }
 
-fn compile_globs(globs: &[String]) -> Vec<CompiledGlob> {
+pub(crate) fn compile_globs(globs: &[String]) -> Vec<CompiledGlob> {
     let mut out = Vec::new();
     for raw in globs {
         let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
@@ -131,19 +132,35 @@ fn is_locked_or_denied_error(err: &std::io::Error) -> bool {
         || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
-fn read_once_shared(path: &Path) -> std::io::Result<Vec<u8>> {
+fn open_file_once_shared(path: &Path) -> std::io::Result<File> {
     #[cfg(target_os = "windows")]
-    let mut file = {
+    {
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_SHARE_READ (0x1) | FILE_SHARE_WRITE (0x2) | FILE_SHARE_DELETE (0x4)
         fs::OpenOptions::new()
             .read(true)
             .share_mode(0x1 | 0x2 | 0x4)
-            .open(path)?
-    };
+            .open(path)
+    }
     #[cfg(not(target_os = "windows"))]
-    let mut file = File::open(path)?;
+    {
+        File::open(path)
+    }
+}
 
+fn open_file_shared_live(path: &Path) -> std::io::Result<File> {
+    match open_file_once_shared(path) {
+        Ok(file) => Ok(file),
+        Err(err) if is_locked_or_denied_error(&err) => {
+            std::thread::sleep(Duration::from_millis(30));
+            open_file_once_shared(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn read_once_shared(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = open_file_once_shared(path)?;
     let mut buf = Vec::new();
     if let Ok(meta) = file.metadata() {
         let len = meta.len();
@@ -171,17 +188,26 @@ fn read_file_shared_live(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn record_skipped_locked(skipped_locked: &Mutex<Vec<String>>, path: &Path) {
-    if let Ok(mut list) = skipped_locked.lock() {
-        if list.len() < MAX_SKIPPED_LOCKED_REPORTED {
-            let display = path.display().to_string();
-            if !list.contains(&display) {
-                list.push(display);
-            }
+    let mut list = skipped_locked.lock().unwrap_or_else(|p| p.into_inner());
+    if list.len() < MAX_SKIPPED_LOCKED_REPORTED {
+        let display = path.display().to_string();
+        if !list.contains(&display) {
+            list.push(display);
         }
     }
 }
 
-struct StreamingProgressCtx<'a> {
+fn record_skipped_with_reason(skipped_locked: &Mutex<Vec<String>>, path: &Path, reason: &str) {
+    let mut list = skipped_locked.lock().unwrap_or_else(|p| p.into_inner());
+    if list.len() < MAX_SKIPPED_LOCKED_REPORTED {
+        let entry = format!("{} ({})", path.display(), reason);
+        if !list.contains(&entry) {
+            list.push(entry);
+        }
+    }
+}
+
+pub(crate) struct StreamingProgressCtx<'a> {
     app: Option<&'a tauri::AppHandle>,
     job_id: &'a str,
     start: Instant,
@@ -191,10 +217,11 @@ struct StreamingProgressCtx<'a> {
     compressed_out_bytes: AtomicU64,
     collected_files: AtomicU64,
     last_emit_ms: AtomicU64,
+    speed_ema: Mutex<EmaSpeedEstimator>,
 }
 
 impl<'a> StreamingProgressCtx<'a> {
-    fn new(
+    pub(crate) fn new(
         app: Option<&'a tauri::AppHandle>,
         job_id: &'a str,
         start: Instant,
@@ -210,6 +237,7 @@ impl<'a> StreamingProgressCtx<'a> {
             compressed_out_bytes: AtomicU64::new(0),
             collected_files: AtomicU64::new(0),
             last_emit_ms: AtomicU64::new(0),
+            speed_ema: Mutex::new(EmaSpeedEstimator::new(10.0)),
         }
     }
 
@@ -254,7 +282,11 @@ impl<'a> StreamingProgressCtx<'a> {
         };
         let pct = (5.0 + frac * 89.0).min(94.0);
         let elapsed = self.start.elapsed().as_secs_f64().max(0.001);
-        let speed_bps = weighted_done as f64 / elapsed;
+        let speed_bps = self
+            .speed_ema
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sample(elapsed, weighted_done);
         let speed_mbps = speed_bps / (1024.0 * 1024.0);
         let compression_ratio = if comp_raw > 0 && comp_out > 0 {
             Some((1.0 - (comp_out as f64 / comp_raw as f64)).clamp(0.0, 0.99))
@@ -293,8 +325,16 @@ impl<'a> StreamingProgressCtx<'a> {
     }
 
     fn on_file_read(&self, bytes: u64, current_item: &str) {
+        self.on_file_chunk_read(bytes, current_item, true);
+    }
+
+    fn on_file_chunk_read(&self, bytes: u64, current_item: &str, count_file: bool) {
         self.collected_bytes.fetch_add(bytes, Ordering::Relaxed);
-        let done_files = self.collected_files.fetch_add(1, Ordering::Relaxed) + 1;
+        let done_files = if count_file {
+            self.collected_files.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.collected_files.load(Ordering::Relaxed)
+        };
         self.emit_throttled(
             format!("Streaming & packing ({} files)", done_files),
             None,
@@ -338,10 +378,12 @@ impl<'a> StreamingProgressCtx<'a> {
 
 struct PackTask {
     seq: usize,
+    nonce_id: u64,
     key: String,
     app_id: String,
     layer: String,
     subkey: Option<String>,
+    path_hint: Option<String>,
     raw_payload: Vec<u8>,
     encrypted: bool,
     permit: ParallelBudgetPermit,
@@ -357,14 +399,15 @@ struct CompletedPackBlock {
 }
 
 fn record_pack_error(slot: &Mutex<Option<String>>, err: String) {
-    let mut guard = slot.lock().unwrap();
+    let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
     if guard.is_none() {
         *guard = Some(err);
     }
 }
 
-struct StreamingPackSink<'a> {
+pub(crate) struct StreamingPackSink<'a> {
     next_seq: usize,
+    initial_nonce_id: u64,
     encrypted: bool,
     cancel_flag: Option<&'a Arc<AtomicBool>>,
     progress: &'a StreamingProgressCtx<'a>,
@@ -376,7 +419,12 @@ struct StreamingPackSink<'a> {
 
 impl<'a> StreamingPackSink<'a> {
     fn check_abort_or_err(&self) -> Result<(), String> {
-        if let Some(err) = self.first_error.lock().unwrap().clone() {
+        if let Some(err) = self
+            .first_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
             return Err(err);
         }
         if self
@@ -390,12 +438,33 @@ impl<'a> StreamingPackSink<'a> {
         Ok(())
     }
 
-    fn write_block(
+    pub(crate) fn write_block(
         &mut self,
         key: String,
         app_id: String,
         layer: String,
         subkey: Option<String>,
+        raw_payload: Vec<u8>,
+        count_as_non_file: bool,
+    ) -> Result<(), String> {
+        self.write_block_with_hint(
+            key,
+            app_id,
+            layer,
+            subkey,
+            None,
+            raw_payload,
+            count_as_non_file,
+        )
+    }
+
+    pub(crate) fn write_block_with_hint(
+        &mut self,
+        key: String,
+        app_id: String,
+        layer: String,
+        subkey: Option<String>,
+        path_hint: Option<String>,
         raw_payload: Vec<u8>,
         count_as_non_file: bool,
     ) -> Result<(), String> {
@@ -410,7 +479,7 @@ impl<'a> StreamingPackSink<'a> {
             return Err(self
                 .first_error
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|p| p.into_inner())
                 .clone()
                 .unwrap_or_else(|| "Pack operation cancelled by user".to_string()));
         };
@@ -419,13 +488,16 @@ impl<'a> StreamingPackSink<'a> {
 
         let seq = self.next_seq;
         self.next_seq += 1;
+        let nonce_id = self.initial_nonce_id.saturating_add(seq as u64);
 
         let task = PackTask {
             seq,
+            nonce_id,
             key,
             app_id,
             layer,
             subkey,
+            path_hint,
             raw_payload,
             encrypted: self.encrypted,
             permit,
@@ -434,7 +506,7 @@ impl<'a> StreamingPackSink<'a> {
             return Err(self
                 .first_error
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|p| p.into_inner())
                 .clone()
                 .unwrap_or_else(|| "Pack operation cancelled by user".to_string()));
         }
@@ -442,11 +514,13 @@ impl<'a> StreamingPackSink<'a> {
     }
 }
 
-fn run_parallel_pack_scope<'a, W, F>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_parallel_pack_scope<'a, W, F>(
     archive_writer: StreamingArchiveWriter<W>,
     compression_level: i32,
     turbo_mode: bool,
     encrypted: bool,
+    initial_nonce_id: u64,
     derived_key: Option<&'a [u8; 32]>,
     base_nonce: Option<&'a [u8; format::NONCE_LEN]>,
     cancel_flag: Option<&'a Arc<AtomicBool>>,
@@ -496,8 +570,9 @@ where
                     let sha_hex = format::sha256_hex(&task.raw_payload);
                     let mut reported_comp: usize = 0;
 
-                    let comp_res = format::compress_payload_with_progress(
+                    let comp_res = format::compress_payload_for_path_with_progress(
                         &task.raw_payload,
+                        task.path_hint.as_deref(),
                         compression_level,
                         &|| {
                             af.load(Ordering::SeqCst)
@@ -526,7 +601,7 @@ where
                     };
 
                     let payload_on_disk = if let (Some(k), Some(bn)) = (derived_key, base_nonce) {
-                        match format::encrypt_block(k, bn, task.seq as u64, &task.key, &compressed) {
+                        match format::encrypt_block(k, bn, task.nonce_id, &task.key, &compressed) {
                             Ok(ct) => {
                                 drop(compressed);
                                 ct
@@ -557,6 +632,11 @@ where
                         sha256_hex: sha_hex,
                         payload_on_disk,
                         encrypted: task.encrypted,
+                        nonce_id: if task.encrypted {
+                            Some(task.nonce_id)
+                        } else {
+                            None
+                        },
                     };
 
                     if !dq.push(CompletedPackBlock {
@@ -598,7 +678,7 @@ where
                         if af.load(Ordering::SeqCst) {
                             return Err(fe
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(|p| p.into_inner())
                                 .clone()
                                 .unwrap_or_else(|| "Pack operation cancelled by user".to_string()));
                         }
@@ -631,7 +711,7 @@ where
                     if af.load(Ordering::SeqCst) {
                         return Err(fe
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(|p| p.into_inner())
                             .clone()
                             .unwrap_or_else(|| "Pack operation cancelled by user".to_string()));
                     }
@@ -657,6 +737,7 @@ where
 
         let mut sink = StreamingPackSink {
             next_seq: 0,
+            initial_nonce_id,
             encrypted,
             cancel_flag,
             progress,
@@ -697,7 +778,7 @@ where
         if let Err(e) = produce_res {
             return Err(e);
         }
-        if let Some(e) = first_error.lock().unwrap().clone() {
+        if let Some(e) = first_error.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             return Err(e);
         }
         writer_res
@@ -731,15 +812,18 @@ fn path_matches_or_inside(candidate_lower: &str, prefix_lower: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('\\'))
 }
 
-fn resolve_pack_app_layers<'a>(
-    config: &'a PackConfig,
+pub(crate) fn resolve_app_layers_from_map<'a>(
+    app_layer_selections: &'a HashMap<String, crate::models::AppLayerSelection>,
+    selected_memory_subkeys: &'a HashMap<String, Vec<String>>,
+    default_include_runtime: bool,
+    default_include_cache: bool,
     app_id: &str,
 ) -> (bool, bool, bool, bool, Option<&'a [String]>) {
-    if let Some(sel) = config.app_layer_selections.get(app_id) {
+    if let Some(sel) = app_layer_selections.get(app_id) {
         let mem_subkeys = sel
             .selected_memory_subkeys
             .as_deref()
-            .or_else(|| config.selected_memory_subkeys.get(app_id).map(|v| v.as_slice()));
+            .or_else(|| selected_memory_subkeys.get(app_id).map(|v| v.as_slice()));
         (
             sel.include_runtime,
             sel.include_cache,
@@ -749,13 +833,26 @@ fn resolve_pack_app_layers<'a>(
         )
     } else {
         (
-            config.include_runtime,
-            config.include_cache,
+            default_include_runtime,
+            default_include_cache,
             true,
             true,
-            config.selected_memory_subkeys.get(app_id).map(|v| v.as_slice()),
+            selected_memory_subkeys.get(app_id).map(|v| v.as_slice()),
         )
     }
+}
+
+fn resolve_pack_app_layers<'a>(
+    config: &'a PackConfig,
+    app_id: &str,
+) -> (bool, bool, bool, bool, Option<&'a [String]>) {
+    resolve_app_layers_from_map(
+        &config.app_layer_selections,
+        &config.selected_memory_subkeys,
+        config.include_runtime,
+        config.include_cache,
+        app_id,
+    )
 }
 
 fn resolve_excluded_subpath_for_root(
@@ -795,7 +892,7 @@ fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
-fn estimate_extra_paths_raw_bytes(extra_paths: &[String]) -> u64 {
+pub(crate) fn estimate_extra_paths_raw_bytes(extra_paths: &[String]) -> u64 {
     let mut sum = 0u64;
     for raw in extra_paths {
         let p = Path::new(raw.trim());
@@ -852,7 +949,7 @@ pub fn estimate_required_pack_output_bytes(
     }
 }
 
-fn check_target_drive_free_space(
+pub(crate) fn check_target_drive_free_space(
     output_path: &Path,
     required_bytes: u64,
     free_space_override: Option<(&str, u64)>,
@@ -878,6 +975,331 @@ fn check_target_drive_free_space(
     Ok(())
 }
 
+fn strip_win_device_prefix(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return rest;
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return rest;
+    }
+    if let Some(rest) = raw.strip_prefix(r"\??\") {
+        return rest;
+    }
+    raw
+}
+
+fn norm_win_path_display_slash(p: &Path) -> String {
+    let raw = p.to_string_lossy().replace('/', "\\");
+    strip_win_device_prefix(&raw)
+        .trim_end_matches('\\')
+        .to_string()
+}
+
+fn relative_components_between(from_segs: &[&str], to_segs: &[&str]) -> String {
+    let mut common = 0usize;
+    while common < from_segs.len()
+        && common < to_segs.len()
+        && from_segs[common].eq_ignore_ascii_case(to_segs[common])
+    {
+        common += 1;
+    }
+    let mut out = Vec::new();
+    for _ in common..from_segs.len() {
+        out.push("..");
+    }
+    for seg in &to_segs[common..] {
+        out.push(seg);
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
+    }
+}
+
+fn resolve_internal_symlink_entry(
+    base: &Path,
+    entry_path: &Path,
+    rel_slash: &str,
+    full_rel: &str,
+    md: &fs::Metadata,
+) -> Result<Option<ArchiveEntry>, String> {
+    let target = fs::read_link(entry_path).map_err(|e| format!("read_link failed: {}", e))?;
+    let target_raw = target.to_string_lossy().to_string();
+    let target_clean = strip_win_device_prefix(&target_raw).replace('\\', "/");
+
+    let parent_rel = rel_slash.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+    let parent_segs: Vec<&str> = if parent_rel.is_empty() {
+        Vec::new()
+    } else {
+        parent_rel.split('/').filter(|s| !s.is_empty()).collect()
+    };
+
+    let rel_target: String = if target.is_relative()
+        && !target_raw.starts_with(r"\\?\")
+        && !target_raw.starts_with(r"\??\")
+    {
+        // Verify lexically that target never escapes root `base`
+        let mut stack: Vec<String> = parent_segs.iter().map(|s| (*s).to_string()).collect();
+        for seg in target_clean.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    if stack.pop().is_none() {
+                        return Ok(None);
+                    }
+                }
+                other => stack.push(other.to_string()),
+            }
+        }
+        let cleaned = target_clean.trim_matches('/').to_string();
+        if cleaned.is_empty() {
+            ".".to_string()
+        } else {
+            cleaned
+        }
+    } else {
+        // Windows junctions store absolute targets (often `\??\C:\...`); convert internal ones to relative
+        let base_slash = norm_win_path_display_slash(base).replace('\\', "/");
+        let target_slash = target_clean.trim_end_matches('/').to_string();
+        let base_lower = base_slash.to_ascii_lowercase();
+        let target_lower = target_slash.to_ascii_lowercase();
+        let inside_base = target_lower == base_lower
+            || target_lower
+                .strip_prefix(&base_lower)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if !inside_base {
+            return Ok(None);
+        }
+        let target_rel_from_base = target_slash[base_slash.len()..].trim_start_matches('/');
+        let to_segs: Vec<&str> = if target_rel_from_base.is_empty() {
+            Vec::new()
+        } else {
+            target_rel_from_base
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        relative_components_between(&parent_segs, &to_segs)
+    };
+
+    #[cfg(target_os = "windows")]
+    let target_is_dir = {
+        use std::os::windows::fs::MetadataExt;
+        (md.file_attributes() & 0x10) != 0
+            || fs::metadata(entry_path).map(|m| m.is_dir()).unwrap_or(false)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let target_is_dir = fs::metadata(entry_path).map(|m| m.is_dir()).unwrap_or(false);
+
+    let mut data = Vec::with_capacity(1 + rel_target.len());
+    data.push(if target_is_dir { 1 } else { 0 });
+    data.extend_from_slice(rel_target.as_bytes());
+    Ok(Some(ArchiveEntry {
+        entry_type: ENTRY_TYPE_SYMLINK,
+        mtime_secs: file_mtime_secs(md),
+        rel_path: full_rel.to_string(),
+        data,
+    }))
+}
+
+fn read_chunk_until_full_or_eof(
+    file: &mut File,
+    buf: &mut [u8],
+    start_offset: usize,
+) -> std::io::Result<usize> {
+    let mut filled = start_offset;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_large_file_chunks<F>(
+    src_path: &Path,
+    display_rel: &str,
+    full_rel: &str,
+    mtime_secs: u64,
+    is_single_file_root: bool,
+    meta_bytes: &[u8],
+    part_idx: &mut usize,
+    part_raw_bytes: &mut u64,
+    entries: &mut Vec<ArchiveEntry>,
+    any_part_emitted: &mut bool,
+    part_hint: &mut Option<String>,
+    reusable_chunk_buf: &mut Vec<u8>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    skipped_locked: &Mutex<Vec<String>>,
+    progress: Option<&StreamingProgressCtx<'_>>,
+    on_part: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, bool, Vec<u8>, Option<&str>) -> Result<(), String>,
+{
+    let mut file = match open_file_shared_live(src_path) {
+        Ok(f) => f,
+        Err(e) if is_locked_or_denied_error(&e) => {
+            record_skipped_locked(skipped_locked, src_path);
+            return Ok(());
+        }
+        Err(e) => {
+            if is_single_file_root {
+                return Err(format!("Failed to open file '{}': {}", src_path.display(), e));
+            }
+            record_skipped_with_reason(skipped_locked, src_path, &e.to_string());
+            return Ok(());
+        }
+    };
+
+    if !entries.is_empty() {
+        let taken = std::mem::take(entries);
+        let hint = part_hint.take();
+        *part_raw_bytes = 0;
+        let mut final_entries = Vec::with_capacity(taken.len() + 1);
+        final_entries.push(ArchiveEntry {
+            entry_type: ENTRY_TYPE_META,
+            mtime_secs: 0,
+            rel_path: ROOTS_META_PATH.to_string(),
+            data: meta_bytes.to_vec(),
+        });
+        final_entries.extend(taken);
+        let encoded = format::encode_entries(&final_entries)?;
+        on_part(*part_idx, true, encoded, hint.as_deref())?;
+        *part_idx += 1;
+        *any_part_emitted = true;
+    }
+
+    if reusable_chunk_buf.len() != LARGE_FILE_CHUNK_BYTES {
+        reusable_chunk_buf.resize(LARGE_FILE_CHUNK_BYTES, 0);
+    }
+
+    let mut offset: u64 = 0;
+    let mut carry_byte: Option<u8> = None;
+    let mut chunk_num: usize = 0;
+
+    loop {
+        if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            return Err("Pack operation cancelled by user".to_string());
+        }
+
+        let start_pos = if let Some(b) = carry_byte.take() {
+            reusable_chunk_buf[0] = b;
+            1
+        } else {
+            0
+        };
+
+        let n = match read_chunk_until_full_or_eof(&mut file, reusable_chunk_buf, start_pos) {
+            Ok(bytes_read) => bytes_read,
+            Err(e) => {
+                if chunk_num == 0 {
+                    if is_locked_or_denied_error(&e) {
+                        record_skipped_locked(skipped_locked, src_path);
+                        return Ok(());
+                    }
+                    if !is_single_file_root {
+                        record_skipped_with_reason(skipped_locked, src_path, &e.to_string());
+                        return Ok(());
+                    }
+                }
+                return Err(format!(
+                    "Failed streaming large file '{}' at offset {}: {}",
+                    src_path.display(),
+                    offset,
+                    e
+                ));
+            }
+        };
+
+        if n == 0 {
+            if chunk_num == 0 {
+                *part_hint = Some(display_rel.to_string());
+                *part_raw_bytes = part_raw_bytes.saturating_add(25 + full_rel.len() as u64);
+                entries.push(ArchiveEntry {
+                    entry_type: ENTRY_TYPE_FILE,
+                    mtime_secs,
+                    rel_path: full_rel.to_string(),
+                    data: Vec::new(),
+                });
+                if let Some(p) = progress {
+                    p.on_file_read(0, display_rel);
+                }
+            }
+            break;
+        }
+
+        let is_final = if n < LARGE_FILE_CHUNK_BYTES {
+            true
+        } else {
+            let mut peek = [0u8; 1];
+            loop {
+                match file.read(&mut peek) {
+                    Ok(0) => break true,
+                    Ok(_) => {
+                        carry_byte = Some(peek[0]);
+                        break false;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed peeking next chunk for '{}' at offset {}: {}",
+                            src_path.display(),
+                            offset + n as u64,
+                            e
+                        ));
+                    }
+                }
+            }
+        };
+
+        let mut data = Vec::with_capacity(9 + n);
+        data.extend_from_slice(&offset.to_le_bytes());
+        data.push(if is_final { 1 } else { 0 });
+        data.extend_from_slice(&reusable_chunk_buf[..n]);
+
+        let chunk_entry = ArchiveEntry {
+            entry_type: ENTRY_TYPE_FILE_CHUNK,
+            mtime_secs,
+            rel_path: full_rel.to_string(),
+            data,
+        };
+        let mut final_entries = Vec::with_capacity(2);
+        final_entries.push(ArchiveEntry {
+            entry_type: ENTRY_TYPE_META,
+            mtime_secs: 0,
+            rel_path: ROOTS_META_PATH.to_string(),
+            data: meta_bytes.to_vec(),
+        });
+        final_entries.push(chunk_entry);
+        let encoded = format::encode_entries(&final_entries)?;
+        drop(final_entries);
+
+        let has_more_parts = !is_final || *part_idx > 0;
+        on_part(*part_idx, has_more_parts, encoded, Some(display_rel))?;
+        *part_idx += 1;
+        *any_part_emitted = true;
+
+        if let Some(p) = progress {
+            p.on_file_chunk_read(n as u64, display_rel, chunk_num == 0);
+        }
+
+        offset = offset.saturating_add(n as u64);
+        chunk_num += 1;
+
+        if is_final {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
 fn stream_roots_into_parts<F>(
     roots: &[RootSource<'_>],
     globs: &[CompiledGlob],
@@ -889,7 +1311,7 @@ fn stream_roots_into_parts<F>(
     mut on_part: F,
 ) -> Result<(), String>
 where
-    F: FnMut(usize, bool, Vec<u8>) -> Result<(), String>,
+    F: FnMut(usize, bool, Vec<u8>, Option<&str>) -> Result<(), String>,
 {
     let effective_limit = part_raw_limit.max(1024);
     let multi_root = roots.len() > 1;
@@ -906,6 +1328,8 @@ where
             Err(e) => {
                 if is_locked_or_denied_error(&e) {
                     record_skipped_locked(skipped_locked, root.source_path);
+                } else if e.kind() != std::io::ErrorKind::NotFound {
+                    record_skipped_with_reason(skipped_locked, root.source_path, &e.to_string());
                 }
                 continue;
             }
@@ -954,15 +1378,19 @@ where
     let mut part_raw_bytes: u64 = 0;
     let mut entries: Vec<ArchiveEntry> = Vec::new();
     let mut any_part_emitted = false;
+    let mut part_hint: Option<String> = None;
+    let mut reusable_chunk_buf: Vec<u8> = Vec::new();
 
     let flush_part = |part_idx: &mut usize,
                       part_raw_bytes: &mut u64,
                       entries: &mut Vec<ArchiveEntry>,
                       any_part_emitted: &mut bool,
+                      part_hint: &mut Option<String>,
                       has_more_parts: bool,
                       on_part: &mut F|
      -> Result<(), String> {
         let taken = std::mem::take(entries);
+        let hint = part_hint.take();
         *part_raw_bytes = 0;
         let mut final_entries = Vec::with_capacity(taken.len() + 1);
         final_entries.push(ArchiveEntry {
@@ -974,7 +1402,7 @@ where
         final_entries.extend(taken);
         let encoded = format::encode_entries(&final_entries)?;
         drop(final_entries);
-        on_part(*part_idx, has_more_parts, encoded)?;
+        on_part(*part_idx, has_more_parts, encoded, hint.as_deref())?;
         *part_idx += 1;
         *any_part_emitted = true;
         Ok(())
@@ -995,7 +1423,33 @@ where
             if should_exclude(&file_name, &file_name, false, globs) {
                 continue;
             }
+            let rel_path = if multi_root {
+                format!("{}/{}", root.id, file_name)
+            } else {
+                file_name.clone()
+            };
             let file_len = fs::metadata(root.source_path).map(|m| m.len()).unwrap_or(0);
+            if file_len > LARGE_FILE_CHUNK_BYTES as u64 {
+                stream_large_file_chunks(
+                    root.source_path,
+                    &file_name,
+                    &rel_path,
+                    single_mtime,
+                    true,
+                    &meta_bytes,
+                    &mut part_idx,
+                    &mut part_raw_bytes,
+                    &mut entries,
+                    &mut any_part_emitted,
+                    &mut part_hint,
+                    &mut reusable_chunk_buf,
+                    cancel_flag,
+                    skipped_locked,
+                    progress,
+                    &mut on_part,
+                )?;
+                continue;
+            }
             if !entries.is_empty()
                 && (part_raw_bytes >= effective_limit
                     || part_raw_bytes.saturating_add(file_len) > effective_limit)
@@ -1005,6 +1459,7 @@ where
                     &mut part_raw_bytes,
                     &mut entries,
                     &mut any_part_emitted,
+                    &mut part_hint,
                     true,
                     &mut on_part,
                 )?;
@@ -1029,12 +1484,13 @@ where
             if let Some(p) = progress {
                 p.on_file_read(raw_len, &file_name);
             }
-            let rel_path = if multi_root {
-                format!("{}/{}", root.id, file_name)
+            if entries.is_empty() {
+                part_hint = Some(file_name);
             } else {
-                file_name
-            };
-            part_raw_bytes = part_raw_bytes.saturating_add(25 + rel_path.len() as u64 + processed.len() as u64);
+                part_hint = None;
+            }
+            part_raw_bytes =
+                part_raw_bytes.saturating_add(25 + rel_path.len() as u64 + processed.len() as u64);
             entries.push(ArchiveEntry {
                 entry_type: ENTRY_TYPE_FILE,
                 mtime_secs: single_mtime,
@@ -1053,9 +1509,6 @@ where
                 if e.depth() == 0 {
                     return true;
                 }
-                if e.path_is_symlink() {
-                    return false;
-                }
                 if !excluded_subpaths.is_empty() {
                     let entry_norm = norm_win_path_lower(e.path());
                     if excluded_subpaths
@@ -1070,7 +1523,8 @@ where
                 };
                 let rel_slash = rel.to_string_lossy().replace('\\', "/");
                 let fname = e.file_name().to_string_lossy();
-                !should_exclude(&rel_slash, &fname, e.file_type().is_dir(), globs)
+                let is_dir_check = e.file_type().is_dir() && !e.path_is_symlink();
+                !should_exclude(&rel_slash, &fname, is_dir_check, globs)
             });
 
         for item in walker {
@@ -1080,10 +1534,23 @@ where
             let entry = match item {
                 Ok(e) => e,
                 Err(walk_err) => {
-                    if let (Some(io_err), Some(path)) = (walk_err.io_error(), walk_err.path()) {
+                    let target_p = walk_err.path().unwrap_or(base);
+                    if let Some(io_err) = walk_err.io_error() {
                         if is_locked_or_denied_error(io_err) {
-                            record_skipped_locked(skipped_locked, path);
+                            record_skipped_locked(skipped_locked, target_p);
+                        } else {
+                            record_skipped_with_reason(
+                                skipped_locked,
+                                target_p,
+                                &io_err.to_string(),
+                            );
                         }
+                    } else {
+                        record_skipped_with_reason(
+                            skipped_locked,
+                            target_p,
+                            &walk_err.to_string(),
+                        );
                     }
                     continue;
                 }
@@ -1103,17 +1570,52 @@ where
             } else {
                 rel_slash.clone()
             };
-            let Ok(md) = entry.metadata() else {
-                continue;
+            let md = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    if e.io_error().is_some_and(is_locked_or_denied_error) {
+                        record_skipped_locked(skipped_locked, entry.path());
+                    } else {
+                        record_skipped_with_reason(skipped_locked, entry.path(), &e.to_string());
+                    }
+                    continue;
+                }
             };
 
-            if entry.file_type().is_dir() {
+            if md.file_type().is_symlink() {
+                match resolve_internal_symlink_entry(base, entry.path(), &rel_slash, &full_rel, &md)
+                {
+                    Ok(Some(sym_entry)) => {
+                        if !entries.is_empty() && part_raw_bytes >= effective_limit {
+                            flush_part(
+                                &mut part_idx,
+                                &mut part_raw_bytes,
+                                &mut entries,
+                                &mut any_part_emitted,
+                                &mut part_hint,
+                                true,
+                                &mut on_part,
+                            )?;
+                        }
+                        part_hint = None;
+                        part_raw_bytes = part_raw_bytes.saturating_add(
+                            25 + sym_entry.rel_path.len() as u64 + sym_entry.data.len() as u64,
+                        );
+                        entries.push(sym_entry);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        record_skipped_with_reason(skipped_locked, entry.path(), &e);
+                    }
+                }
+            } else if md.is_dir() {
                 if !entries.is_empty() && part_raw_bytes >= effective_limit {
                     flush_part(
                         &mut part_idx,
                         &mut part_raw_bytes,
                         &mut entries,
                         &mut any_part_emitted,
+                        &mut part_hint,
                         true,
                         &mut on_part,
                     )?;
@@ -1125,8 +1627,29 @@ where
                     rel_path: full_rel,
                     data: Vec::new(),
                 });
-            } else if entry.file_type().is_file() {
+            } else if md.is_file() {
                 let file_len = md.len();
+                if file_len > LARGE_FILE_CHUNK_BYTES as u64 {
+                    stream_large_file_chunks(
+                        entry.path(),
+                        &rel_slash,
+                        &full_rel,
+                        file_mtime_secs(&md),
+                        false,
+                        &meta_bytes,
+                        &mut part_idx,
+                        &mut part_raw_bytes,
+                        &mut entries,
+                        &mut any_part_emitted,
+                        &mut part_hint,
+                        &mut reusable_chunk_buf,
+                        cancel_flag,
+                        skipped_locked,
+                        progress,
+                        &mut on_part,
+                    )?;
+                    continue;
+                }
                 if !entries.is_empty()
                     && (part_raw_bytes >= effective_limit
                         || part_raw_bytes.saturating_add(file_len) > effective_limit)
@@ -1136,6 +1659,7 @@ where
                         &mut part_raw_bytes,
                         &mut entries,
                         &mut any_part_emitted,
+                        &mut part_hint,
                         true,
                         &mut on_part,
                     )?;
@@ -1146,7 +1670,10 @@ where
                         record_skipped_locked(skipped_locked, entry.path());
                         continue;
                     }
-                    Err(_) => continue,
+                    Err(e) => {
+                        record_skipped_with_reason(skipped_locked, entry.path(), &e.to_string());
+                        continue;
+                    }
                 };
                 let raw_len = raw_bytes.len() as u64;
                 let processed = tokenize_config_bytes(&rel_slash, &raw_bytes, ctx);
@@ -1154,8 +1681,13 @@ where
                 if let Some(p) = progress {
                     p.on_file_read(raw_len, &rel_slash);
                 }
-                part_raw_bytes =
-                    part_raw_bytes.saturating_add(25 + full_rel.len() as u64 + processed.len() as u64);
+                if entries.iter().all(|e| e.entry_type == ENTRY_TYPE_DIR) {
+                    part_hint = Some(rel_slash.clone());
+                } else {
+                    part_hint = None;
+                }
+                part_raw_bytes = part_raw_bytes
+                    .saturating_add(25 + full_rel.len() as u64 + processed.len() as u64);
                 entries.push(ArchiveEntry {
                     entry_type: ENTRY_TYPE_FILE,
                     mtime_secs: file_mtime_secs(&md),
@@ -1173,6 +1705,7 @@ where
             &mut part_raw_bytes,
             &mut entries,
             &mut any_part_emitted,
+            &mut part_hint,
             has_more_parts,
             &mut on_part,
         )?;
@@ -1199,7 +1732,7 @@ fn collect_roots_block_entries(
         skipped_locked,
         progress,
         u64::MAX,
-        |_, _, payload| {
+        |_, _, payload, _| {
             out = Some(payload);
             Ok(())
         },
@@ -1225,6 +1758,532 @@ fn parse_registry_spec(raw: &str) -> Option<(String, String)> {
         return Some(("HKLM".to_string(), trimmed[prefix_len..].to_string()));
     }
     None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_single_footprint_into_sink(
+    fp: &AppFootprint,
+    app_include_runtime: bool,
+    app_include_cache: bool,
+    app_include_registry: bool,
+    app_include_shortcuts: bool,
+    selected_subkeys: Option<&[String]>,
+    globs: &[CompiledGlob],
+    ctx: &TokenContext,
+    standard_ctx: &TokenContext,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    skipped_locked: &Mutex<Vec<String>>,
+    progress: &StreamingProgressCtx<'_>,
+    part_raw_limit: u64,
+    sink: &mut StreamingPackSink<'_>,
+    app_summaries: &mut Vec<PackageAppSummary>,
+    all_heavy_dirs: &mut Vec<HeavyDirInfo>,
+    seen_heavy_ids: &mut HashSet<String>,
+    all_env_vars: &mut Vec<EnvVarEntry>,
+    seen_env_keys: &mut HashSet<(String, String)>,
+) -> Result<(), String> {
+    let memory_paths: Vec<MemorySubItem> = fp
+        .memory_items
+        .iter()
+        .filter(|mem| match selected_subkeys {
+            Some(list) => list.iter().any(|s| s == &mem.subkey),
+            None => mem.selected_by_default,
+        })
+        .map(|mem| {
+            let mut cloned = mem.clone();
+            cloned.path = tokenize_path(&cloned.path, standard_ctx);
+            cloned
+        })
+        .collect();
+
+    let has_in_folder_selected_mem = fp.install_location.as_deref().is_some_and(|inst| {
+        let inst_path = Path::new(inst);
+        let inst_norm = norm_win_path_lower(inst_path);
+        fp.memory_items.iter().any(|mem| {
+            let is_selected = match selected_subkeys {
+                Some(list) => list.iter().any(|s| s == &mem.subkey),
+                None => mem.selected_by_default,
+            };
+            if !is_selected {
+                return false;
+            }
+            let mem_norm = norm_win_path_lower(Path::new(&mem.path));
+            path_matches_or_inside(&mem_norm, &inst_norm)
+                || resolve_excluded_subpath_for_root(inst_path, &inst_norm, Path::new(&mem.path))
+                    .is_some()
+        })
+    });
+
+    app_summaries.push(PackageAppSummary {
+        id: fp.app_id.clone(),
+        name: fp.app_name.clone(),
+        version: fp.version.clone(),
+        icon_base64: fp.icon_base64.clone(),
+        recipe_id: None,
+        linked_app_ids: fp.linked_app_ids.clone(),
+        original_install_location: if app_include_runtime || has_in_folder_selected_mem {
+            fp.install_location
+                .as_ref()
+                .map(|p| tokenize_path(p, standard_ctx))
+        } else {
+            None
+        },
+        memory_paths: memory_paths.clone(),
+    });
+
+    if app_include_cache {
+        for hd in &fp.cache_paths {
+            if seen_heavy_ids.insert(hd.id.clone()) {
+                let mut tokenized_hd = hd.clone();
+                tokenized_hd.path = tokenize_path(&hd.path, standard_ctx);
+                all_heavy_dirs.push(tokenized_hd);
+            }
+        }
+    }
+    let install_reloc_id = format!("{}_install", fp.app_id);
+    for hd in &fp.relocation_items {
+        let is_install_reloc = hd.id == install_reloc_id;
+        let include_reloc = if is_install_reloc {
+            app_include_runtime
+        } else {
+            app_include_cache
+        };
+        if include_reloc && seen_heavy_ids.insert(hd.id.clone()) {
+            let mut tokenized_hd = hd.clone();
+            tokenized_hd.path = tokenize_path(&hd.path, standard_ctx);
+            all_heavy_dirs.push(tokenized_hd);
+        }
+    }
+
+    // Icon block
+    if let Some(ref icon_b64) = fp.icon_base64 {
+        if !icon_b64.is_empty() {
+            sink.write_block(
+                format!("icon.{}", fp.app_id),
+                fp.app_id.clone(),
+                "icon".to_string(),
+                None,
+                icon_b64.as_bytes().to_vec(),
+                true,
+            )?;
+        }
+    }
+
+    // Runtime block (automatically excluding any in-folder memory/cache subpaths, streamed in bounded parts)
+    if app_include_runtime {
+        if let Some(ref install_loc) = fp.install_location {
+            let install_path = Path::new(install_loc);
+            if install_path.exists() {
+                let install_norm = norm_win_path_lower(install_path);
+                let mut runtime_excluded: Vec<String> = Vec::new();
+                for mem in &fp.memory_items {
+                    if let Some(sub) = resolve_excluded_subpath_for_root(
+                        install_path,
+                        &install_norm,
+                        Path::new(&mem.path),
+                    ) {
+                        if !runtime_excluded.contains(&sub) {
+                            runtime_excluded.push(sub);
+                        }
+                    }
+                }
+                for hd in fp.cache_paths.iter().chain(fp.relocation_items.iter()) {
+                    if let Some(sub) = resolve_excluded_subpath_for_root(
+                        install_path,
+                        &install_norm,
+                        Path::new(&hd.path),
+                    ) {
+                        if !runtime_excluded.contains(&sub) {
+                            runtime_excluded.push(sub);
+                        }
+                    }
+                }
+
+                let root = RootSource {
+                    id: "0".to_string(),
+                    tokenized_root: format!("{{{{INSTALL_ROOT:{}}}}}", fp.app_id),
+                    dir_id: None,
+                    app_id: Some(fp.app_id.clone()),
+                    source_path: install_path,
+                    excluded_subpaths: runtime_excluded,
+                };
+                let base_key = format!("{}.runtime", fp.app_id);
+                stream_roots_into_parts(
+                    &[root],
+                    globs,
+                    ctx,
+                    cancel_flag,
+                    skipped_locked,
+                    Some(progress),
+                    part_raw_limit,
+                    |part_idx, has_more_parts, payload, hint| {
+                        let part_key = if part_idx == 0 && !has_more_parts {
+                            base_key.clone()
+                        } else {
+                            format!("{}.part_{:04}", base_key, part_idx + 1)
+                        };
+                        sink.write_block_with_hint(
+                            part_key,
+                            fp.app_id.clone(),
+                            "runtime".to_string(),
+                            None,
+                            hint.map(|s| s.to_string()),
+                            payload,
+                            false,
+                        )
+                    },
+                )?;
+            }
+        }
+    }
+
+    // Memory subkey blocks (excluding descendant cache/reloc/more-specific memory dirs, streamed in bounded parts)
+    for (mem_idx, mem) in fp.memory_items.iter().enumerate() {
+        let is_selected = match selected_subkeys {
+            Some(list) => list.iter().any(|s| s == &mem.subkey),
+            None => mem.selected_by_default,
+        };
+        if !is_selected {
+            continue;
+        }
+        let mem_path = Path::new(&mem.path);
+        if !mem_path.exists() {
+            continue;
+        }
+        let mem_norm = norm_win_path_lower(mem_path);
+        let mut excluded_subpaths: Vec<String> = Vec::new();
+        for hd in fp.cache_paths.iter().chain(fp.relocation_items.iter()) {
+            if let Some(sub) =
+                resolve_excluded_subpath_for_root(mem_path, &mem_norm, Path::new(&hd.path))
+            {
+                if !excluded_subpaths.contains(&sub) {
+                    excluded_subpaths.push(sub);
+                }
+            }
+        }
+        for (other_idx, other_mem) in fp.memory_items.iter().enumerate() {
+            if other_idx == mem_idx {
+                continue;
+            }
+            if let Some(sub) = resolve_excluded_subpath_for_root(
+                mem_path,
+                &mem_norm,
+                Path::new(&other_mem.path),
+            ) {
+                if !excluded_subpaths.contains(&sub) {
+                    excluded_subpaths.push(sub);
+                }
+            }
+        }
+        let tokenized_root = tokenize_path(&mem.path, ctx);
+        let root = RootSource {
+            id: "0".to_string(),
+            tokenized_root,
+            dir_id: None,
+            app_id: Some(fp.app_id.clone()),
+            source_path: mem_path,
+            excluded_subpaths,
+        };
+        let base_key = format!("{}.memory.{}", fp.app_id, mem.subkey);
+        stream_roots_into_parts(
+            &[root],
+            globs,
+            ctx,
+            cancel_flag,
+            skipped_locked,
+            Some(progress),
+            part_raw_limit,
+            |part_idx, has_more_parts, payload, hint| {
+                let part_key = if part_idx == 0 && !has_more_parts {
+                    base_key.clone()
+                } else {
+                    format!("{}.part_{:04}", base_key, part_idx + 1)
+                };
+                sink.write_block_with_hint(
+                    part_key,
+                    fp.app_id.clone(),
+                    "memory".to_string(),
+                    Some(mem.subkey.clone()),
+                    hint.map(|s| s.to_string()),
+                    payload,
+                    false,
+                )
+            },
+        )?;
+    }
+
+    // Cache block (streamed in bounded parts)
+    if app_include_cache && !fp.cache_paths.is_empty() {
+        let roots: Vec<RootSource<'_>> = fp
+            .cache_paths
+            .iter()
+            .enumerate()
+            .filter(|(_, hd)| Path::new(&hd.path).exists())
+            .map(|(idx, hd)| RootSource {
+                id: idx.to_string(),
+                tokenized_root: format!("{{{{HEAVY_DIR:{}}}}}", hd.id),
+                dir_id: Some(hd.id.clone()),
+                app_id: Some(fp.app_id.clone()),
+                source_path: Path::new(&hd.path),
+                excluded_subpaths: Vec::new(),
+            })
+            .collect();
+        if !roots.is_empty() {
+            let base_key = format!("{}.cache", fp.app_id);
+            stream_roots_into_parts(
+                &roots,
+                globs,
+                ctx,
+                cancel_flag,
+                skipped_locked,
+                Some(progress),
+                part_raw_limit,
+                |part_idx, has_more_parts, payload, hint| {
+                    let part_key = if part_idx == 0 && !has_more_parts {
+                        base_key.clone()
+                    } else {
+                        format!("{}.part_{:04}", base_key, part_idx + 1)
+                    };
+                    sink.write_block_with_hint(
+                        part_key,
+                        fp.app_id.clone(),
+                        "cache".to_string(),
+                        None,
+                        hint.map(|s| s.to_string()),
+                        payload,
+                        false,
+                    )
+                },
+            )?;
+        }
+    }
+
+    // Registry block
+    if app_include_registry && !fp.registry_keys.is_empty() {
+        let mut dumps: Vec<RegistryKeyDump> = Vec::new();
+        for entry in &fp.registry_keys {
+            if let Ok(mut dump) = export_registry_subtree(&entry.hive, &entry.key_path) {
+                tokenize_registry_dump(&mut dump, ctx);
+                dumps.push(dump);
+            }
+        }
+        if !dumps.is_empty() {
+            let bytes = serde_json::to_vec(&dumps)
+                .map_err(|e| format!("Failed to serialize registry dump: {}", e))?;
+            sink.write_block(
+                format!("{}.registry", fp.app_id),
+                fp.app_id.clone(),
+                "registry".to_string(),
+                None,
+                bytes,
+                true,
+            )?;
+        }
+    }
+
+    // Env vars block
+    if !fp.env_vars.is_empty()
+        && (app_include_runtime || app_include_registry || !memory_paths.is_empty())
+    {
+        let mut tokenized_envs = Vec::with_capacity(fp.env_vars.len());
+        for env in &fp.env_vars {
+            let mut e = env.clone();
+            e.value = tokenize_string(&env.value, ctx);
+            if seen_env_keys.insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase())) {
+                all_env_vars.push(e.clone());
+            }
+            tokenized_envs.push(e);
+        }
+        let bytes = serde_json::to_vec(&tokenized_envs)
+            .map_err(|e| format!("Failed to serialize env vars: {}", e))?;
+        sink.write_block(
+            format!("{}.env", fp.app_id),
+            fp.app_id.clone(),
+            "env".to_string(),
+            None,
+            bytes,
+            true,
+        )?;
+    }
+
+    // Shortcuts block
+    if app_include_shortcuts && !fp.shortcuts.is_empty() {
+        let tokenized_shortcuts: Vec<ShortcutEntry> = fp
+            .shortcuts
+            .iter()
+            .map(|s| ShortcutEntry {
+                name: s.name.clone(),
+                location: s.location.clone(),
+                lnk_path: tokenize_path(&s.lnk_path, ctx),
+                target_path: tokenize_path(&s.target_path, ctx),
+                arguments: s.arguments.as_ref().map(|a| tokenize_string(a, ctx)),
+                icon_path: s.icon_path.as_ref().map(|i| tokenize_path(i, ctx)),
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&tokenized_shortcuts)
+            .map_err(|e| format!("Failed to serialize shortcuts: {}", e))?;
+        sink.write_block(
+            format!("{}.shortcuts", fp.app_id),
+            fp.app_id.clone(),
+            "shortcuts".to_string(),
+            None,
+            bytes,
+            true,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_extra_items_into_sink(
+    extra_paths: &[String],
+    extra_registry_keys: &[String],
+    extra_env_vars: &[String],
+    key_suffix: Option<&str>,
+    globs: &[CompiledGlob],
+    ctx: &TokenContext,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    skipped_locked: &Mutex<Vec<String>>,
+    progress: &StreamingProgressCtx<'_>,
+    part_raw_limit: u64,
+    sink: &mut StreamingPackSink<'_>,
+    all_env_vars: &mut Vec<EnvVarEntry>,
+    seen_env_keys: &mut HashSet<(String, String)>,
+) -> Result<(), String> {
+    let suffix = key_suffix
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(".{}", s))
+        .unwrap_or_default();
+    if !extra_paths.is_empty() {
+        let extra_roots: Vec<RootSource<'_>> = extra_paths
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| Path::new(p.trim()).exists())
+            .map(|(idx, p)| {
+                let path_obj = Path::new(p.trim());
+                let tokenized = if path_obj.is_file() {
+                    let parent = path_obj
+                        .parent()
+                        .map(|par| par.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    tokenize_path(&parent, ctx)
+                } else {
+                    tokenize_path(p.trim(), ctx)
+                };
+                RootSource {
+                    id: idx.to_string(),
+                    tokenized_root: tokenized,
+                    dir_id: None,
+                    app_id: Some("extra".to_string()),
+                    source_path: path_obj,
+                    excluded_subpaths: Vec::new(),
+                }
+            })
+            .collect();
+        if !extra_roots.is_empty() {
+            let base_key = format!("extra.memory.extra_paths{}", suffix);
+            stream_roots_into_parts(
+                &extra_roots,
+                globs,
+                ctx,
+                cancel_flag,
+                skipped_locked,
+                Some(progress),
+                part_raw_limit,
+                |part_idx, has_more_parts, payload, hint| {
+                    let part_key = if part_idx == 0 && !has_more_parts {
+                        base_key.clone()
+                    } else {
+                        format!("{}.part_{:04}", base_key, part_idx + 1)
+                    };
+                    sink.write_block_with_hint(
+                        part_key,
+                        "extra".to_string(),
+                        "memory".to_string(),
+                        Some("extra_paths".to_string()),
+                        hint.map(|s| s.to_string()),
+                        payload,
+                        false,
+                    )
+                },
+            )?;
+        }
+    }
+
+    if !extra_registry_keys.is_empty() {
+        let mut extra_dumps = Vec::new();
+        for raw_key in extra_registry_keys {
+            if let Some((hive, subkey)) = parse_registry_spec(raw_key) {
+                if let Ok(mut dump) = export_registry_subtree(&hive, &subkey) {
+                    tokenize_registry_dump(&mut dump, ctx);
+                    extra_dumps.push(dump);
+                }
+            }
+        }
+        if !extra_dumps.is_empty() {
+            let bytes = serde_json::to_vec(&extra_dumps)
+                .map_err(|e| format!("Failed to serialize extra registry keys: {}", e))?;
+            sink.write_block(
+                format!("extra.registry{}", suffix),
+                "extra".to_string(),
+                "registry".to_string(),
+                None,
+                bytes,
+                true,
+            )?;
+        }
+    }
+
+    if !extra_env_vars.is_empty() {
+        let system_envs = read_env_vars();
+        let mut extra_envs = Vec::new();
+        for name in extra_env_vars {
+            let clean_name = name.trim();
+            if clean_name.is_empty() {
+                continue;
+            }
+            if let Some(found) = system_envs
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(clean_name))
+            {
+                let mut e = found.clone();
+                e.value = tokenize_string(&found.value, ctx);
+                if seen_env_keys.insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
+                {
+                    all_env_vars.push(e.clone());
+                }
+                extra_envs.push(e);
+            } else if let Ok(val) = std::env::var(clean_name) {
+                let e = EnvVarEntry {
+                    scope: "user".to_string(),
+                    name: clean_name.to_string(),
+                    value: tokenize_string(&val, ctx),
+                    is_path_list: val.contains(';'),
+                    matched_tokens: Vec::new(),
+                };
+                if seen_env_keys.insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
+                {
+                    all_env_vars.push(e.clone());
+                }
+                extra_envs.push(e);
+            }
+        }
+        if !extra_envs.is_empty() {
+            let bytes = serde_json::to_vec(&extra_envs)
+                .map_err(|e| format!("Failed to serialize extra env vars: {}", e))?;
+            sink.write_block(
+                format!("extra.env{}", suffix),
+                "extra".to_string(),
+                "env".to_string(),
+                None,
+                bytes,
+                true,
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 pub fn pack_bundle_with_job(
@@ -1472,6 +2531,7 @@ pub fn pack_bundle_with_options(
             config.compression_level,
             config.turbo_mode,
             encrypted,
+            0,
             key_ref,
             nonce_ref,
             cancel_flag,
@@ -1487,508 +2547,60 @@ pub fn pack_bundle_with_options(
 
                 let standard_ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
 
-        for fp in &effective_footprints {
-            if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
-                return Err("Pack operation cancelled by user".to_string());
-            }
-            app_ids.push(fp.app_id.clone());
-            dep_graph.insert(fp.app_id.clone(), fp.linked_app_ids.clone());
-            let (
-                app_include_runtime,
-                app_include_cache,
-                app_include_registry,
-                app_include_shortcuts,
-                selected_subkeys,
-            ) = resolve_pack_app_layers(config, &fp.app_id);
-
-            let memory_paths: Vec<MemorySubItem> = fp
-                .memory_items
-                .iter()
-                .filter(|mem| match selected_subkeys {
-                    Some(list) => list.iter().any(|s| s == &mem.subkey),
-                    None => mem.selected_by_default,
-                })
-                .map(|mem| {
-                    let mut cloned = mem.clone();
-                    cloned.path = tokenize_path(&cloned.path, &standard_ctx);
-                    cloned
-                })
-                .collect();
-
-            let has_in_folder_selected_mem = fp.install_location.as_deref().is_some_and(|inst| {
-                let inst_path = Path::new(inst);
-                let inst_norm = norm_win_path_lower(inst_path);
-                fp.memory_items.iter().any(|mem| {
-                    let is_selected = match selected_subkeys {
-                        Some(list) => list.iter().any(|s| s == &mem.subkey),
-                        None => mem.selected_by_default,
-                    };
-                    if !is_selected {
-                        return false;
+                for fp in &effective_footprints {
+                    if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                        return Err("Pack operation cancelled by user".to_string());
                     }
-                    let mem_norm = norm_win_path_lower(Path::new(&mem.path));
-                    path_matches_or_inside(&mem_norm, &inst_norm)
-                        || resolve_excluded_subpath_for_root(
-                            inst_path,
-                            &inst_norm,
-                            Path::new(&mem.path),
-                        )
-                        .is_some()
-                })
-            });
+                    app_ids.push(fp.app_id.clone());
+                    dep_graph.insert(fp.app_id.clone(), fp.linked_app_ids.clone());
+                    let (
+                        app_include_runtime,
+                        app_include_cache,
+                        app_include_registry,
+                        app_include_shortcuts,
+                        selected_subkeys,
+                    ) = resolve_pack_app_layers(config, &fp.app_id);
 
-            app_summaries.push(PackageAppSummary {
-                id: fp.app_id.clone(),
-                name: fp.app_name.clone(),
-                version: fp.version.clone(),
-                icon_base64: fp.icon_base64.clone(),
-                recipe_id: None,
-                linked_app_ids: fp.linked_app_ids.clone(),
-                original_install_location: if app_include_runtime || has_in_folder_selected_mem {
-                    fp.install_location
-                        .as_ref()
-                        .map(|p| tokenize_path(p, &standard_ctx))
-                } else {
-                    None
-                },
-                memory_paths: memory_paths.clone(),
-            });
-
-            if app_include_cache {
-                for hd in &fp.cache_paths {
-                    if seen_heavy_ids.insert(hd.id.clone()) {
-                        let mut tokenized_hd = hd.clone();
-                        tokenized_hd.path = tokenize_path(&hd.path, &standard_ctx);
-                        all_heavy_dirs.push(tokenized_hd);
-                    }
-                }
-            }
-            let install_reloc_id = format!("{}_install", fp.app_id);
-            for hd in &fp.relocation_items {
-                let is_install_reloc = hd.id == install_reloc_id;
-                let include_reloc = if is_install_reloc {
-                    app_include_runtime
-                } else {
-                    app_include_cache
-                };
-                if include_reloc && seen_heavy_ids.insert(hd.id.clone()) {
-                    let mut tokenized_hd = hd.clone();
-                    tokenized_hd.path = tokenize_path(&hd.path, &standard_ctx);
-                    all_heavy_dirs.push(tokenized_hd);
-                }
-            }
-
-            // Icon block
-            if let Some(ref icon_b64) = fp.icon_base64 {
-                if !icon_b64.is_empty() {
-                    sink.write_block(
-                        format!("icon.{}", fp.app_id),
-                        fp.app_id.clone(),
-                        "icon".to_string(),
-                        None,
-                        icon_b64.as_bytes().to_vec(),
-                        true,
-                    )?;
-                }
-            }
-
-            // Runtime block (automatically excluding any in-folder memory/cache subpaths, streamed in bounded parts)
-            if app_include_runtime {
-                if let Some(ref install_loc) = fp.install_location {
-                    let install_path = Path::new(install_loc);
-                    if install_path.exists() {
-                        let install_norm = norm_win_path_lower(install_path);
-                        let mut runtime_excluded: Vec<String> = Vec::new();
-                        for mem in &fp.memory_items {
-                            if let Some(sub) = resolve_excluded_subpath_for_root(
-                                install_path,
-                                &install_norm,
-                                Path::new(&mem.path),
-                            ) {
-                                if !runtime_excluded.contains(&sub) {
-                                    runtime_excluded.push(sub);
-                                }
-                            }
-                        }
-                        for hd in fp.cache_paths.iter().chain(fp.relocation_items.iter()) {
-                            if let Some(sub) = resolve_excluded_subpath_for_root(
-                                install_path,
-                                &install_norm,
-                                Path::new(&hd.path),
-                            ) {
-                                if !runtime_excluded.contains(&sub) {
-                                    runtime_excluded.push(sub);
-                                }
-                            }
-                        }
-
-                        let root = RootSource {
-                            id: "0".to_string(),
-                            tokenized_root: format!("{{{{INSTALL_ROOT:{}}}}}", fp.app_id),
-                            dir_id: None,
-                            app_id: Some(fp.app_id.clone()),
-                            source_path: install_path,
-                            excluded_subpaths: runtime_excluded,
-                        };
-                        let base_key = format!("{}.runtime", fp.app_id);
-                        stream_roots_into_parts(
-                            &[root],
-                            &globs,
-                            &ctx,
-                            cancel_flag,
-                            &skipped_locked,
-                            Some(&progress),
-                            part_raw_limit,
-                            |part_idx, has_more_parts, payload| {
-                                let part_key = if part_idx == 0 && !has_more_parts {
-                                    base_key.clone()
-                                } else {
-                                    format!("{}.part_{:04}", base_key, part_idx + 1)
-                                };
-                                sink.write_block(
-                                    part_key,
-                                    fp.app_id.clone(),
-                                    "runtime".to_string(),
-                                    None,
-                                    payload,
-                                    false,
-                                )
-                            },
-                        )?;
-                    }
-                }
-            }
-
-            // Memory subkey blocks (excluding descendant cache/reloc/more-specific memory dirs, streamed in bounded parts)
-            for (mem_idx, mem) in fp.memory_items.iter().enumerate() {
-                let is_selected = match selected_subkeys {
-                    Some(list) => list.iter().any(|s| s == &mem.subkey),
-                    None => mem.selected_by_default,
-                };
-                if !is_selected {
-                    continue;
-                }
-                let mem_path = Path::new(&mem.path);
-                if !mem_path.exists() {
-                    continue;
-                }
-                let mem_norm = norm_win_path_lower(mem_path);
-                let mut excluded_subpaths: Vec<String> = Vec::new();
-                for hd in fp.cache_paths.iter().chain(fp.relocation_items.iter()) {
-                    if let Some(sub) =
-                        resolve_excluded_subpath_for_root(mem_path, &mem_norm, Path::new(&hd.path))
-                    {
-                        if !excluded_subpaths.contains(&sub) {
-                            excluded_subpaths.push(sub);
-                        }
-                    }
-                }
-                for (other_idx, other_mem) in fp.memory_items.iter().enumerate() {
-                    if other_idx == mem_idx {
-                        continue;
-                    }
-                    if let Some(sub) = resolve_excluded_subpath_for_root(
-                        mem_path,
-                        &mem_norm,
-                        Path::new(&other_mem.path),
-                    ) {
-                        if !excluded_subpaths.contains(&sub) {
-                            excluded_subpaths.push(sub);
-                        }
-                    }
-                }
-                let tokenized_root = tokenize_path(&mem.path, &ctx);
-                let root = RootSource {
-                    id: "0".to_string(),
-                    tokenized_root,
-                    dir_id: None,
-                    app_id: Some(fp.app_id.clone()),
-                    source_path: mem_path,
-                    excluded_subpaths,
-                };
-                let base_key = format!("{}.memory.{}", fp.app_id, mem.subkey);
-                stream_roots_into_parts(
-                    &[root],
-                    &globs,
-                    &ctx,
-                    cancel_flag,
-                    &skipped_locked,
-                    Some(&progress),
-                    part_raw_limit,
-                    |part_idx, has_more_parts, payload| {
-                        let part_key = if part_idx == 0 && !has_more_parts {
-                            base_key.clone()
-                        } else {
-                            format!("{}.part_{:04}", base_key, part_idx + 1)
-                        };
-                        sink.write_block(
-                            part_key,
-                            fp.app_id.clone(),
-                            "memory".to_string(),
-                            Some(mem.subkey.clone()),
-                            payload,
-                            false,
-                        )
-                    },
-                )?;
-            }
-
-            // Cache block (streamed in bounded parts)
-            if app_include_cache && !fp.cache_paths.is_empty() {
-                let roots: Vec<RootSource<'_>> = fp
-                    .cache_paths
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, hd)| Path::new(&hd.path).exists())
-                    .map(|(idx, hd)| RootSource {
-                        id: idx.to_string(),
-                        tokenized_root: format!("{{{{HEAVY_DIR:{}}}}}", hd.id),
-                        dir_id: Some(hd.id.clone()),
-                        app_id: Some(fp.app_id.clone()),
-                        source_path: Path::new(&hd.path),
-                        excluded_subpaths: Vec::new(),
-                    })
-                    .collect();
-                if !roots.is_empty() {
-                    let base_key = format!("{}.cache", fp.app_id);
-                    stream_roots_into_parts(
-                        &roots,
+                    pack_single_footprint_into_sink(
+                        fp,
+                        app_include_runtime,
+                        app_include_cache,
+                        app_include_registry,
+                        app_include_shortcuts,
+                        selected_subkeys,
                         &globs,
                         &ctx,
+                        &standard_ctx,
                         cancel_flag,
                         &skipped_locked,
-                        Some(&progress),
+                        &progress,
                         part_raw_limit,
-                        |part_idx, has_more_parts, payload| {
-                            let part_key = if part_idx == 0 && !has_more_parts {
-                                base_key.clone()
-                            } else {
-                                format!("{}.part_{:04}", base_key, part_idx + 1)
-                            };
-                            sink.write_block(
-                                part_key,
-                                fp.app_id.clone(),
-                                "cache".to_string(),
-                                None,
-                                payload,
-                                false,
-                            )
-                        },
+                        sink,
+                        &mut app_summaries,
+                        &mut all_heavy_dirs,
+                        &mut seen_heavy_ids,
+                        &mut all_env_vars,
+                        &mut seen_env_keys,
                     )?;
                 }
-            }
 
-            // Registry block
-            if app_include_registry && !fp.registry_keys.is_empty() {
-                let mut dumps: Vec<RegistryKeyDump> = Vec::new();
-                for entry in &fp.registry_keys {
-                    if let Ok(mut dump) = export_registry_subtree(&entry.hive, &entry.key_path) {
-                        tokenize_registry_dump(&mut dump, &ctx);
-                        dumps.push(dump);
-                    }
-                }
-                if !dumps.is_empty() {
-                    let bytes = serde_json::to_vec(&dumps)
-                        .map_err(|e| format!("Failed to serialize registry dump: {}", e))?;
-                    sink.write_block(
-                        format!("{}.registry", fp.app_id),
-                        fp.app_id.clone(),
-                        "registry".to_string(),
-                        None,
-                        bytes,
-                        true,
-                    )?;
-                }
-            }
-
-            // Env vars block
-            if !fp.env_vars.is_empty()
-                && (app_include_runtime || app_include_registry || !memory_paths.is_empty())
-            {
-                let mut tokenized_envs = Vec::with_capacity(fp.env_vars.len());
-                for env in &fp.env_vars {
-                    let mut e = env.clone();
-                    e.value = tokenize_string(&env.value, &ctx);
-                    if seen_env_keys
-                        .insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
-                    {
-                        all_env_vars.push(e.clone());
-                    }
-                    tokenized_envs.push(e);
-                }
-                let bytes = serde_json::to_vec(&tokenized_envs)
-                    .map_err(|e| format!("Failed to serialize env vars: {}", e))?;
-                sink.write_block(
-                    format!("{}.env", fp.app_id),
-                    fp.app_id.clone(),
-                    "env".to_string(),
+                pack_extra_items_into_sink(
+                    &config.extra_paths,
+                    &config.extra_registry_keys,
+                    &config.extra_env_vars,
                     None,
-                    bytes,
-                    true,
-                )?;
-            }
-
-            // Shortcuts block
-            if app_include_shortcuts && !fp.shortcuts.is_empty() {
-                let tokenized_shortcuts: Vec<ShortcutEntry> = fp
-                    .shortcuts
-                    .iter()
-                    .map(|s| ShortcutEntry {
-                        name: s.name.clone(),
-                        location: s.location.clone(),
-                        lnk_path: tokenize_path(&s.lnk_path, &ctx),
-                        target_path: tokenize_path(&s.target_path, &ctx),
-                        arguments: s.arguments.as_ref().map(|a| tokenize_string(a, &ctx)),
-                        icon_path: s.icon_path.as_ref().map(|i| tokenize_path(i, &ctx)),
-                    })
-                    .collect();
-                let bytes = serde_json::to_vec(&tokenized_shortcuts)
-                    .map_err(|e| format!("Failed to serialize shortcuts: {}", e))?;
-                sink.write_block(
-                    format!("{}.shortcuts", fp.app_id),
-                    fp.app_id.clone(),
-                    "shortcuts".to_string(),
-                    None,
-                    bytes,
-                    true,
-                )?;
-            }
-        }
-
-        // Extra paths (streamed in bounded parts)
-        if !config.extra_paths.is_empty() {
-            let extra_roots: Vec<RootSource<'_>> = config
-                .extra_paths
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| Path::new(p.trim()).exists())
-                .map(|(idx, p)| {
-                    let path_obj = Path::new(p.trim());
-                    let tokenized = if path_obj.is_file() {
-                        let parent = path_obj
-                            .parent()
-                            .map(|par| par.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        tokenize_path(&parent, &ctx)
-                    } else {
-                        tokenize_path(p.trim(), &ctx)
-                    };
-                    RootSource {
-                        id: idx.to_string(),
-                        tokenized_root: tokenized,
-                        dir_id: None,
-                        app_id: Some("extra".to_string()),
-                        source_path: path_obj,
-                        excluded_subpaths: Vec::new(),
-                    }
-                })
-                .collect();
-            if !extra_roots.is_empty() {
-                let base_key = "extra.memory.extra_paths";
-                stream_roots_into_parts(
-                    &extra_roots,
                     &globs,
                     &ctx,
                     cancel_flag,
                     &skipped_locked,
-                    Some(&progress),
+                    &progress,
                     part_raw_limit,
-                    |part_idx, has_more_parts, payload| {
-                        let part_key = if part_idx == 0 && !has_more_parts {
-                            base_key.to_string()
-                        } else {
-                            format!("{}.part_{:04}", base_key, part_idx + 1)
-                        };
-                        sink.write_block(
-                            part_key,
-                            "extra".to_string(),
-                            "memory".to_string(),
-                            Some("extra_paths".to_string()),
-                            payload,
-                            false,
-                        )
-                    },
+                    sink,
+                    &mut all_env_vars,
+                    &mut seen_env_keys,
                 )?;
-            }
-        }
 
-        // Extra registry keys
-        if !config.extra_registry_keys.is_empty() {
-            let mut extra_dumps = Vec::new();
-            for raw_key in &config.extra_registry_keys {
-                if let Some((hive, subkey)) = parse_registry_spec(raw_key) {
-                    if let Ok(mut dump) = export_registry_subtree(&hive, &subkey) {
-                        tokenize_registry_dump(&mut dump, &ctx);
-                        extra_dumps.push(dump);
-                    }
-                }
-            }
-            if !extra_dumps.is_empty() {
-                let bytes = serde_json::to_vec(&extra_dumps)
-                    .map_err(|e| format!("Failed to serialize extra registry keys: {}", e))?;
-                sink.write_block(
-                    "extra.registry".to_string(),
-                    "extra".to_string(),
-                    "registry".to_string(),
-                    None,
-                    bytes,
-                    true,
-                )?;
-            }
-        }
-
-        // Extra ENV vars
-        if !config.extra_env_vars.is_empty() {
-            let system_envs = read_env_vars();
-            let mut extra_envs = Vec::new();
-            for name in &config.extra_env_vars {
-                let clean_name = name.trim();
-                if clean_name.is_empty() {
-                    continue;
-                }
-                if let Some(found) = system_envs
-                    .iter()
-                    .find(|e| e.name.eq_ignore_ascii_case(clean_name))
-                {
-                    let mut e = found.clone();
-                    e.value = tokenize_string(&found.value, &ctx);
-                    if seen_env_keys
-                        .insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
-                    {
-                        all_env_vars.push(e.clone());
-                    }
-                    extra_envs.push(e);
-                } else if let Ok(val) = std::env::var(clean_name) {
-                    let e = EnvVarEntry {
-                        scope: "user".to_string(),
-                        name: clean_name.to_string(),
-                        value: tokenize_string(&val, &ctx),
-                        is_path_list: val.contains(';'),
-                        matched_tokens: Vec::new(),
-                    };
-                    if seen_env_keys
-                        .insert((e.scope.to_ascii_lowercase(), e.name.to_ascii_uppercase()))
-                    {
-                        all_env_vars.push(e.clone());
-                    }
-                    extra_envs.push(e);
-                }
-            }
-            if !extra_envs.is_empty() {
-                let bytes = serde_json::to_vec(&extra_envs)
-                    .map_err(|e| format!("Failed to serialize extra env vars: {}", e))?;
-                sink.write_block(
-                    "extra.env".to_string(),
-                    "extra".to_string(),
-                    "env".to_string(),
-                    None,
-                    bytes,
-                    true,
-                )?;
-            }
-        }
-
-        // Dependency order & manifest block (written last, always tiny)
+                // Dependency order & manifest block (written last, always tiny)
         let dependency_order = resolve_dependency_order(&app_ids, &dep_graph);
         let runtime_snapshot = if config.include_runtime_snapshot {
             Some(collect_runtime_snapshot())
@@ -2182,7 +2794,9 @@ pub fn pack_bundle_with_options(
         );
     }
 
-    let skipped_locked_files = skipped_locked.into_inner().unwrap_or_default();
+    let skipped_locked_files = skipped_locked
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner());
 
     Ok(PackResult {
         package_path: primary_package_path,

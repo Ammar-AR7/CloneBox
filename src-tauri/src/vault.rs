@@ -691,6 +691,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: 27,
             relocation_items: Vec::new(),
+            portability: None,
         };
 
         let pack_cfg = PackConfig {
@@ -768,6 +769,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: 22,
             relocation_items: Vec::new(),
+            portability: None,
         };
 
         let pack_cfg = PackConfig {

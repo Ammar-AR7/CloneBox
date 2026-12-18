@@ -29,7 +29,7 @@ import { useUIStore } from '@/core/store/useUIStore';
 import type { DevStack } from '@/types/clonebox';
 import type { InspectTarget } from './FootprintInspectorModal';
 import { BidiBytes } from '@/shared/utils/format';
-import { getExplorerCopy, getSafetyMeta } from './utils';
+import { getExplorerCopy, getPortabilityFlags, getPortabilityTierMeta, getSafetyMeta } from './utils';
 
 interface DevStacksGridProps {
   stacks: DevStack[];
@@ -157,6 +157,11 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
       {stacks.map((stack) => {
         const Icon = getStackIcon(stack.iconKey || stack.recipeId);
         const totalHeavyBytes = stack.heavyDirs.reduce((acc, d) => acc + (d.sizeBytes || 0), 0);
+        const tierMeta = getPortabilityTierMeta(stack.portability, language);
+        const portFlags = getPortabilityFlags(stack.portability, language);
+        const criticalWarnings = (stack.portability?.warnings ?? []).filter(
+          (w) => w.severity === 'danger' || w.severity === 'high' || w.severity === 'medium'
+        );
 
         return (
           <Card
@@ -191,6 +196,9 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
                         </Badge>
                       )}
                       {stack.version && <Badge variant="primary">v{stack.version}</Badge>}
+                      {stack.detected && tierMeta && (
+                        <Badge variant={tierMeta.variant}>{tierMeta.label}</Badge>
+                      )}
                     </div>
                     <p className="text-xs text-[var(--color-muted,#475E7A)] mt-1 leading-relaxed">
                       {stack.description}
@@ -204,6 +212,48 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
                   </Badge>
                 )}
               </div>
+
+              {/* Portability Guarantee Notice */}
+              {stack.detected && criticalWarnings.length > 0 && (
+                <div
+                  className={`rounded-xl border p-2.5 space-y-1 ${
+                    tierMeta?.tier === 'system_bound'
+                      ? 'border-rose-500/35 bg-rose-500/10'
+                      : 'border-amber-500/35 bg-amber-500/10'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <AlertTriangle
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        tierMeta?.tier === 'system_bound' ? 'text-rose-500' : 'text-amber-500'
+                      }`}
+                    />
+                    <span
+                      className={`text-[11px] font-bold ${
+                        tierMeta?.tier === 'system_bound'
+                          ? 'text-rose-800 dark:text-rose-200'
+                          : 'text-amber-800 dark:text-amber-200'
+                      }`}
+                    >
+                      {isRtl ? 'ضمان النقل والحزم:' : 'Portability & Guarantee:'}
+                    </span>
+                    {portFlags.slice(0, 3).map((flag) => (
+                      <Badge key={flag.key} variant={flag.variant} className="text-[10px]">
+                        {flag.label}
+                      </Badge>
+                    ))}
+                  </div>
+                  <p
+                    className={`text-[10px] leading-relaxed ${
+                      tierMeta?.tier === 'system_bound'
+                        ? 'text-rose-900 dark:text-rose-100'
+                        : 'text-amber-900 dark:text-amber-100'
+                    }`}
+                  >
+                    {criticalWarnings[0].message}
+                  </p>
+                </div>
+              )}
 
               {/* Root Path */}
               {stack.rootPath && (

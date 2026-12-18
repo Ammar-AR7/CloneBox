@@ -1,4 +1,4 @@
-# 📘 CloneBox v1.0.4 Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
+# 📘 CloneBox v1.1.0 Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
 
 <div align="center">
   <img src="docs/images/clonebox-hero-banner.jpg" alt="CloneBox Hero Banner" width="100%" />
@@ -29,18 +29,20 @@ e:\Projects\Desktop\CloneBox
 │       ├── vault.rs                   # فهرسة الخزنة، سجل النشاط الدائم JSON/CSV، الإعدادات والبيئات المخصصة
 │       ├── bin/clonebox_sfx_stub.rs   # مشغل التثبيت الذاتي المستقل (.exe) بلاحقة CBXSFX01
 │       ├── discovery/                 # محرك الاكتشاف الذكي
-│       │   ├── registry.rs            # مسح Uninstall (HKLM/WOW6432Node/HKCU)، التصنيف الذكي، رصد التشغيل الحي
+│       │   ├── cache.rs               # كاش الفهرس والبصمات على القرص + توقيع التحديثات (catalog_cache.json)
+│       │   ├── games_db.rs            # قاعدة بيانات محلية لحفظ الألعاب الشائعة ومساراتها
+│       │   ├── registry.rs            # مسح Uninstall (HKLM/WOW6432Node/HKCU) + RegQueryInfoKeyW Diff + رصد التشغيل الحي
 │       │   ├── icons.rs               # استخراج الأيقونات بدقة تصل إلى 96×96 RGBA PNG
-│       │   ├── recipes.rs             # 21 وصفة مدمجة + فحص صارم بدون إيجابيات كاذبة + probe_custom_stack
-│       │   └── footprint.rs           # تحليل البصمة العميقة (Runtime / Memory / Cache / Registry / ENV / Shortcuts)
+│       │   ├── recipes.rs             # 21 وصفة مدمجة + فحص صارم بدون إيجابيات كاذبة + assess_stack_portability
+│       │   └── footprint.rs           # تحليل البصمة العميقة + Engine Parsers (Unity/Unreal/Electron/Godot/PE) + Portability
 │       └── archive/                   # محرك صيغة .clonebox
-│           ├── format.rs              # CLONEBX1 Header + AES-256-GCM (PBKDF2) + SHA-256 Block Index
-│           ├── tokens.rs              # ترميز وفك ترميز المسارات ({{USER_PROFILE}}, {{INSTALL_ROOT:...}}) وإعادة كتابة الإعدادات
-│           ├── packer.rs              # التغليف الطبقي + قراءة FILE_SHARE_READ|WRITE|DELETE + بث ETA/% الحي + skippedLockedFiles
+│           ├── format.rs              # CLONEBX1 + CODEC_RAW + AES-256-GCM (PBKDF2) + SHA-256 + 10s EMA
+│           ├── tokens.rs              # ترميز UTF-8 / UTF-16 LE وإعادة كتابة الإعدادات والريجستري
+│           ├── packer.rs              # بث ENTRY_TYPE_FILE_CHUNK/SYMLINK + FILE_SHARE_READ|WRITE|DELETE + ETA/%
 │           ├── mod.rs                 # أوامر التغليف ومقدّر الضغط المعايَر بالمعالج (estimate_compression_profile)
-│           ├── restorer.rs            # 4 أوضاع فك + Preflight Dry-Run + Transactional Rollback + WM_SETTINGCHANGE
+│           ├── restorer.rs            # 4 أوضاع فك + Preflight + Rollback + RestoredDllDiagnostic (PE IAT check)
 │           ├── verifier.rs            # التحقق من سلامة كل كتلة (SHA-256 & AES-GCM Tag)
-│           └── sfx.rs                 # بناء حزم .exe ذاتية الفك
+│           └── sfx.rs                 # بناء وتحديث حزم .exe ذاتية الفك
 │
 └── src/                               # واجهة المستخدم (React 19 + Vite 8 + TanStack + Tailwind CSS)
     ├── components/layout/AppShell.tsx # الشريط العلوي والقائمة الجانبية الثابتة + التمرير المستقل (#clonebox-main-scroll)
@@ -131,7 +133,7 @@ e:\Projects\Desktop\CloneBox
 | `php_web` | PHP / Composer / Laragon / XAMPP | `C:\laragon`, `C:\xampp`, `C:\php`, `Roaming\Composer`, `Local\Composer` | `COMPOSER_HOME`, `COMPOSER_CACHE_DIR` | `node_nodered`, `vscode`, `databases` |
 | `docker` | Docker Desktop & Containers | `Program Files\Docker\Docker`, `.docker`, `Local\Docker\wsl` | `DOCKER_CONFIG` | `dev_dotfiles` |
 | `cpp_toolchain` | C/C++ (CMake / MinGW / MSYS2 / vcpkg) | `C:\msys64`, `C:\vcpkg`, `Program Files\CMake`, `Local\vcpkg` | `VCPKG_ROOT`, `MINGW_HOME` | `visual_studio`, `vscode` |
-| `visual_studio` | Visual Studio IDE | `Microsoft Visual Studio\2022` & `2019`, `Local\Microsoft\VisualStudio` | — | `dotnet`, `cpp_toolchain` |
+| `visual_studio` | Visual Studio IDE & Build Tools | `Microsoft Visual Studio\2022` (بما فيها `BuildTools`) & `2019`، `ProgramData\...\Packages\_instances` (`Pinned`)، `Windows Kits\10` (`Pinned`)، `Installer`، `Shared`، `Local/Roaming\VisualStudio` | `VSINSTALLDIR`, `VCINSTALLDIR`, `WindowsSdkDir`, `VCToolsInstallDir` | `dotnet`, `cpp_toolchain` + **تحذير `system_bound` (MSI)** |
 | `jetbrains` | JetBrains IDEs | المجلدات الفعلية داخل `%APPDATA%\JetBrains\*` و`%LOCALAPPDATA%\JetBrains\*` و`Toolbox` | — | `java_jdk`, `python`, `dotnet`, `node_nodered` |
 | `git_cli` | Git & GitHub CLI | `Program Files\Git`, `.gitconfig`, `Roaming\GitHub CLI`, `.ssh` | — | `dev_dotfiles` |
 | `cursor_ide` | Cursor AI IDE | `Local\Programs\cursor`, `Roaming\Cursor\User`, `.cursor\extensions` | — | `vscode`, `dev_dotfiles` |
@@ -144,8 +146,8 @@ e:\Projects\Desktop\CloneBox
 | `vscode` | Visual Studio Code | `.vscode\extensions`, `Roaming\Code\User`, `Roaming\Code\Cache` | `VSCODE_EXTENSIONS`, `VSCODE_APPDATA` | `flutter`, `node_nodered`, `python`, `rust_cargo` |
 | `dev_dotfiles` | Developer Dotfiles & Terminal | `.gitconfig`, `.npmrc`, `Windows Terminal settings.json`, `PowerShell 5 & 7 $PROFILE`, `.android\debug.keystore` | — | — |
 
-> **الترابط الديناميكي مع Android Studio (`apply_dynamic_android_studio_links`):**  
-> يتحقق المحرك بعد فحص جميع الوصفات: إذا عُثر على Android Studio (`detected == true`) يربطه ثنائياً بـ Flutter وAndroid SDK؛ وإذا لم يكن Android Studio موجوداً على الجهاز يزيل `android_studio` تلقائياً من قائمة الترابطات حتى لا يربك المستخدم.
+> **الترابط الديناميكي وضمانات النقل للبيئات (`apply_dynamic_android_studio_links` & `assess_stack_portability`):**  
+> يتحقق المحرك بعد فحص جميع الوصفات: يربط `android_studio` و`visual_studio` بالبيئات الأخرى فقط إذا كانت مثبتة فعلياً على الجهاز؛ كما يحسب `assess_stack_portability` مستوى القابلية للنقل (`portable` | `relocatable_remap` | `system_bound`) ويحذر مبكراً من الحزم المرتبطة بـ MSI/Installer (`Visual Studio / Windows Kits`), أو `WSL2 vhdx` (`Docker Desktop`)، أو خدمات النظام (`PostgreSQL/MySQL/MongoDB`)، أو مسارات `pyvenv.cfg` (`Python venv`).
 
 ### ب. التصنيف الذكي والأيقونات ورصد التشغيل الحي (`registry.rs` & `icons.rs`)
 - **استخراج الأيقونات (`icons.rs`):**
@@ -192,7 +194,7 @@ npm run test
 # 3. بناء الواجهة (Vite)
 npm run build
 
-# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (67 unit + 7 E2E = 74)
+# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة
 cd src-tauri
 cargo test --offline
 

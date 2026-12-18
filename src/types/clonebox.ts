@@ -4,6 +4,39 @@ export type RelocationSafety = 'relocatable' | 'relocatable_with_remap' | 'pinne
 export type RestoreMode = 'full' | 'custom' | 'memory_only' | 'cache_merge';
 export type ConflictPolicy = 'skip' | 'overwrite_with_backup' | 'merge_newer';
 export type MoveStrategy = 'junction' | 'remap';
+export type ConfidenceLevel = 'confirmed' | 'probable' | 'possible';
+
+export interface PortabilityWarning {
+  code: string;
+  severity: string;
+  message: string;
+}
+
+export type PortabilityTier = 'portable' | 'relocatable_remap' | 'system_bound';
+
+export interface PortabilityAssessment {
+  warnings: PortabilityWarning[];
+  requiresAdmin: boolean;
+  hasDpapi: boolean;
+  hasServices: boolean;
+  hasCom: boolean;
+  isUwp: boolean;
+  hasDrivers: boolean;
+  isMsiBound?: boolean;
+  portabilityTier?: PortabilityTier;
+}
+
+export interface CatalogScanMeta {
+  scanTimestamp: string;
+  lastScanMs: number;
+  fromCache: boolean;
+  totalApps: number;
+}
+
+export interface CatalogScanResult {
+  apps: InstalledApp[];
+  meta: CatalogScanMeta;
+}
 
 export interface InstalledApp {
   id: string;
@@ -70,6 +103,8 @@ export interface HeavyDirInfo {
   safety: RelocationSafety;
   envVarName?: string;
   description?: string;
+  confidence?: ConfidenceLevel;
+  reason?: string;
 }
 
 export interface EnvVarEntry {
@@ -93,6 +128,7 @@ export interface DevStack {
   linkedStackIds: string[];
   iconKey: string;
   isCustom?: boolean;
+  portability?: PortabilityAssessment;
 }
 
 export interface CustomDevStack {
@@ -113,6 +149,8 @@ export interface MemorySubItem {
   path: string;
   sizeBytes: number;
   selectedByDefault: boolean;
+  confidence?: ConfidenceLevel;
+  reason?: string;
 }
 
 export interface RegistryEntry {
@@ -120,6 +158,8 @@ export interface RegistryEntry {
   keyPath: string;
   valueCount: number;
   tokenizedPath?: string;
+  confidence?: ConfidenceLevel;
+  reason?: string;
 }
 
 export interface ShortcutEntry {
@@ -146,6 +186,7 @@ export interface AppFootprint {
   linkedAppIds: string[];
   totalSizeBytes: number;
   relocationItems: HeavyDirInfo[];
+  portability?: PortabilityAssessment;
 }
 
 export interface AppLayerSelection {
@@ -214,6 +255,7 @@ export interface PackageBlockInfo {
   uncompressedSize: number;
   blake3: string;
   encrypted: boolean;
+  nonceId?: number;
 }
 
 export interface PackageAppSummary {
@@ -340,6 +382,13 @@ export interface HealthCheckResult {
   exitCode?: number;
 }
 
+export interface RestoredDllDiagnostic {
+  appId: string;
+  executablePath: string;
+  missingDlls: string[];
+  suggestedRuntime?: string;
+}
+
 export interface RestoreResult {
   success: boolean;
   restoredFilesCount: number;
@@ -352,6 +401,7 @@ export interface RestoreResult {
   error?: string;
   durationMs: number;
   healthChecks: HealthCheckResult[];
+  dllDiagnostics?: RestoredDllDiagnostic[];
 }
 
 export interface VerifyBlockResult {
@@ -399,6 +449,65 @@ export interface PurgeConfig {
   registryKeys: string[];
   envVarNames: string[];
   createBackupSnapshot: boolean;
+  backupOutputDir?: string;
+  useVaultBackup?: boolean;
+}
+
+export interface BatchPurgeConfig {
+  apps: PurgeConfig[];
+  singleArchivePath?: string;
+  backupOutputDir?: string;
+  createBackupSnapshot?: boolean;
+}
+
+export interface BatchPurgeAppResult {
+  appId: string;
+  success: boolean;
+  removedPaths: string[];
+  removedRegistryKeys: string[];
+  freedBytes: number;
+  error?: string;
+}
+
+export interface BatchPurgeResult {
+  success: boolean;
+  results: BatchPurgeAppResult[];
+  totalFreedBytes: number;
+  backupPath?: string;
+  error?: string;
+}
+
+export interface EditPackageConfig {
+  packagePath: string;
+  outputPath?: string;
+  password?: string;
+  newPassword?: string;
+  compressionLevel?: number;
+  outputMode?: PackOutputMode;
+  removeAppIds?: string[];
+  removeBlockKeys?: string[];
+  addAppIds?: string[];
+  appLayerSelections?: Record<string, AppLayerSelection>;
+  footprintOverrides?: Record<string, AppFootprintOverride>;
+  extraPaths?: string[];
+  extraRegistryKeys?: string[];
+  extraEnvVars?: string[];
+  exclusionGlobs?: string[];
+  includeLinkedComponents?: boolean;
+}
+
+export interface EditPackageResult {
+  packagePath: string;
+  sfxPath?: string;
+  blocksCopiedRaw: number;
+  blocksRecompressed: number;
+  blocksAdded: number;
+  blocksRemoved: number;
+  totalUncompressedBytes: number;
+  totalCompressedBytes: number;
+  outputFileBytes: number;
+  durationMs: number;
+  encrypted: boolean;
 }
 
 export interface PurgeResult {

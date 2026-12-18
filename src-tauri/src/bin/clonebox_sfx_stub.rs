@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use clonebox_lib::archive::format::{
-    self, BlockRootMeta, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE, ENTRY_TYPE_META, ROOTS_META_PATH,
+    self, BlockRootMeta, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE, ENTRY_TYPE_FILE_CHUNK, ENTRY_TYPE_META,
+    ENTRY_TYPE_SYMLINK, ROOTS_META_PATH,
 };
 use clonebox_lib::archive::restorer::detect_existing_apps_for_manifest;
 use clonebox_lib::archive::sfx::{self, PayloadSliceReader};
@@ -10,7 +11,7 @@ use clonebox_lib::models::{ExistingAppStatus, JobRegistry, PackageManifest};
 use clonebox_lib::{archive, desktop, process_guard};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 struct CliArgs {
@@ -255,6 +256,8 @@ where
     let ctx = TokenContext::from_current_env(&[], &HashMap::new(), &HashMap::new());
     let mut extracted_files = 0u64;
     let total_blocks = index.blocks.len().max(1);
+    let mut active_chunk_files: HashMap<PathBuf, (File, u64)> = HashMap::new();
+    let mut deferred_symlinks: Vec<(PathBuf, PathBuf, String, bool)> = Vec::new();
 
     for (idx, blk) in index.blocks.iter().enumerate() {
         let pct = ((idx as f64 / total_blocks as f64) * 95.0).round() as u32;
@@ -337,6 +340,100 @@ where
             if entry.entry_type == ENTRY_TYPE_DIR {
                 fs::create_dir_all(&dest_path)
                     .map_err(|e| format!("Failed to create dir '{}': {}", dest_path.display(), e))?;
+            } else if entry.entry_type == ENTRY_TYPE_SYMLINK {
+                if entry.data.len() < 2 {
+                    return Err(format!("Corrupt symlink entry '{}' in SFX archive", sub_rel));
+                }
+                let target_is_dir = entry.data[0] != 0;
+                let rel_target = std::str::from_utf8(&entry.data[1..])
+                    .map_err(|e| format!("Invalid UTF-8 symlink target in '{}': {}", sub_rel, e))?
+                    .trim()
+                    .replace('\\', "/");
+                if rel_target.is_empty()
+                    || rel_target.starts_with('/')
+                    || (rel_target.as_bytes().len() >= 2
+                        && rel_target.as_bytes()[0].is_ascii_alphabetic()
+                        && rel_target.as_bytes()[1] == b':')
+                {
+                    return Err(format!("Unsafe SFX symlink target rejected: '{}'", rel_target));
+                }
+                let mut stack: Vec<String> = safe_rel
+                    .parent()
+                    .map(|p| {
+                        p.components()
+                            .filter_map(|c| match c {
+                                Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for seg in rel_target.split('/') {
+                    match seg {
+                        "" | "." => continue,
+                        ".." => {
+                            if stack.pop().is_none() {
+                                return Err(format!(
+                                    "Unsafe SFX symlink target escaping root rejected: '{}'",
+                                    rel_target
+                                ));
+                            }
+                        }
+                        other => stack.push(other.to_string()),
+                    }
+                }
+                let mut resolved_rel = PathBuf::new();
+                for seg in stack {
+                    resolved_rel.push(seg);
+                }
+                deferred_symlinks.push((
+                    dest_path,
+                    dest_root.join(resolved_rel),
+                    rel_target,
+                    target_is_dir,
+                ));
+            } else if entry.entry_type == ENTRY_TYPE_FILE_CHUNK {
+                if entry.data.len() < 9 {
+                    return Err(format!("Corrupt chunk entry '{}' in SFX archive", sub_rel));
+                }
+                let offset = u64::from_le_bytes(
+                    entry.data[0..8]
+                        .try_into()
+                        .map_err(|_| "Invalid chunk offset".to_string())?,
+                );
+                let is_final = (entry.data[8] & 0x01) != 0;
+                let payload = &entry.data[9..];
+                if offset == 0 {
+                    if let Some(parent) = dest_path.parent() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            format!("Failed to create parent '{}': {}", parent.display(), e)
+                        })?;
+                    }
+                    let f = File::create(&dest_path)
+                        .map_err(|e| format!("Failed to create '{}': {}", dest_path.display(), e))?;
+                    active_chunk_files.insert(dest_path.clone(), (f, 0));
+                }
+                {
+                    let (f, next_off) = active_chunk_files.get_mut(&dest_path).ok_or_else(|| {
+                        format!(
+                            "Chunked file '{}' missing initial offset 0",
+                            dest_path.display()
+                        )
+                    })?;
+                    if *next_off != offset {
+                        f.seek(SeekFrom::Start(offset))
+                            .map_err(|e| format!("Failed seeking '{}': {}", dest_path.display(), e))?;
+                    }
+                    f.write_all(payload)
+                        .map_err(|e| format!("Failed writing chunk '{}': {}", dest_path.display(), e))?;
+                    *next_off = offset.saturating_add(payload.len() as u64);
+                }
+                if is_final {
+                    if let Some((mut f, _)) = active_chunk_files.remove(&dest_path) {
+                        let _ = f.flush();
+                        extracted_files += 1;
+                    }
+                }
             } else if entry.entry_type == ENTRY_TYPE_FILE {
                 if let Some(parent) = dest_path.parent() {
                     fs::create_dir_all(parent).map_err(|e| {
@@ -348,6 +445,38 @@ where
                     .map_err(|e| format!("Failed to write '{}': {}", dest_path.display(), e))?;
                 extracted_files += 1;
             }
+        }
+    }
+
+    if !active_chunk_files.is_empty() {
+        return Err("Incomplete chunked file stream in SFX archive".to_string());
+    }
+    for (dest_path, abs_target, rel_target, target_is_dir) in deferred_symlinks {
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("Failed to create parent '{}': {}", parent.display(), e)
+            })?;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let win_rel = rel_target.replace('/', "\\");
+            let res = if target_is_dir {
+                std::os::windows::fs::symlink_dir(&win_rel, &dest_path)
+            } else {
+                std::os::windows::fs::symlink_file(&win_rel, &dest_path)
+            };
+            if res.is_err() {
+                if target_is_dir {
+                    let _ = clonebox_lib::mover::create_ntfs_junction(&dest_path, &abs_target);
+                } else if abs_target.is_file() {
+                    let _ = fs::hard_link(&abs_target, &dest_path);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (&abs_target, target_is_dir);
+            let _ = std::os::unix::fs::symlink(&rel_target, &dest_path);
         }
     }
 

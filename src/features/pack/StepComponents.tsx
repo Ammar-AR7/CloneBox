@@ -18,9 +18,15 @@ import { Badge, Button, Card, EmptyState, Input, Modal, Switch } from '@/shared/
 import { isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
-import type { CustomAppEntry, DevStack, InstalledApp } from '@/types/clonebox';
+import type {
+  CustomAppEntry,
+  DevStack,
+  InstalledApp,
+  PortabilityAssessment,
+} from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
 import { CustomAppModal } from '@/features/explorer/CustomAppModal';
+import { getPortabilityTierMeta } from '@/features/explorer/utils';
 import { getPackCopy, normalizeIconSrc } from './utils';
 
 export interface CatalogItem {
@@ -32,6 +38,7 @@ export interface CatalogItem {
   iconBase64?: string;
   kind: 'app' | 'stack';
   linkedIds: string[];
+  portability?: PortabilityAssessment;
 }
 
 interface StepComponentsProps {
@@ -108,6 +115,7 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
         sizeBytes,
         kind: 'stack',
         linkedIds: stack.linkedStackIds || [],
+        portability: stack.portability,
       });
     }
     return map;
@@ -254,11 +262,19 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
                       )}
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                         <span className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
                           {info?.name || id}
                         </span>
                         {info?.version && <Badge variant="neutral">v{info.version}</Badge>}
+                        {(() => {
+                          const tierMeta = getPortabilityTierMeta(info?.portability, language);
+                          return tierMeta ? (
+                            <Badge variant={tierMeta.variant} className="text-[10px]">
+                              {tierMeta.label}
+                            </Badge>
+                          ) : null;
+                        })()}
                       </div>
                       <p
                         dir="ltr"
@@ -610,15 +626,23 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
                         </p>
                       </div>
                     </div>
-                    <Badge variant={stack.detected ? 'success' : 'neutral'} className="shrink-0">
-                      {stack.detected
-                        ? language === 'ar'
-                          ? 'مكتشفة'
-                          : 'Detected'
-                        : language === 'ar'
-                          ? 'غير مكتشفة'
-                          : 'Not Detected'}
-                    </Badge>
+                    <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+                      {(() => {
+                        const tierMeta = getPortabilityTierMeta(stack.portability, language);
+                        return stack.detected && tierMeta ? (
+                          <Badge variant={tierMeta.variant}>{tierMeta.label}</Badge>
+                        ) : null;
+                      })()}
+                      <Badge variant={stack.detected ? 'success' : 'neutral'} className="shrink-0">
+                        {stack.detected
+                          ? language === 'ar'
+                            ? 'مكتشفة'
+                            : 'Detected'
+                          : language === 'ar'
+                            ? 'غير مكتشفة'
+                            : 'Not Detected'}
+                      </Badge>
+                    </div>
                   </label>
                 );
               })}

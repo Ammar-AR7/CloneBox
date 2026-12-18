@@ -24,7 +24,7 @@ import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { BidiBytes, BidiDuration, BidiSpeed, BidiValue } from '@/shared/utils/format';
-import type { DriveInfo, LockingProcessInfo, PackOutputMode } from '@/types/clonebox';
+import type { DriveInfo, InstalledApp, LockingProcessInfo, PackOutputMode } from '@/types/clonebox';
 import {
   buildFallbackCompressionEstimate,
   computePackRequiredOutputBytes,
@@ -62,6 +62,7 @@ interface StepSecurityProps {
   drives?: DriveInfo[];
   turboMode?: boolean;
   onToggleTurboMode?: (enabled: boolean) => void;
+  runningSelectedApps?: InstalledApp[];
 }
 
 export const StepSecurity: React.FC<StepSecurityProps> = ({
@@ -84,6 +85,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   drives: drivesProp,
   turboMode = true,
   onToggleTurboMode,
+  runningSelectedApps = [],
 }) => {
   const exportSfxExe = outputMode === 'exe_only' || outputMode === 'both';
   const language = useUIStore((s) => s.language);
@@ -715,6 +717,40 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
             <span>{copy.step3.checkProcessesBtn}</span>
           </Button>
         </div>
+
+        {runningSelectedApps.length > 0 && (
+          <div
+            data-testid="pack-running-wal-warning"
+            className="rounded-xl border border-amber-500/45 bg-amber-500/10 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+              <div className="min-w-0 space-y-1">
+                <p className="text-xs font-bold text-amber-800 dark:text-amber-200">
+                  {language === 'ar'
+                    ? `تنبيه: توجد ${runningSelectedApps.length} برامج قيد التشغيل الآن (${runningSelectedApps.map((a) => a.name).join('، ')})`
+                    : `Warning: ${runningSelectedApps.length} selected app(s) are currently running (${runningSelectedApps.map((a) => a.name).join(', ')})`}
+                </p>
+                <p className="text-[11px] text-amber-700/90 dark:text-amber-300/90 leading-relaxed">
+                  {language === 'ar'
+                    ? 'ترك قواعد البيانات مثل SQLite (.wal / .shm) أو المتصفحات مفتوحة أثناء التغليف قد يؤدي لتخطي ملفات مقفولة أو عدم تطابق الجلسات المفتوحة. يُفضل فحص وإغلاق البرامج قبل التغليف.'
+                    : 'Leaving apps with active SQLite WAL journals or locked session files open during packing can skip locked files or capture mid-write state. Inspect & close running processes before packing.'}
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              loading={checkingLocks}
+              onClick={() => void handleCheckLocks()}
+              className="shrink-0 border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200 hover:bg-amber-500/25"
+            >
+              <span>
+                {language === 'ar' ? 'فحص العمليات القافلة' : 'Inspect Running Locks'}
+              </span>
+            </Button>
+          </div>
+        )}
 
         <div className="rounded-xl border border-sky-500/25 bg-sky-500/5 px-3.5 py-2.5 flex items-start gap-2.5 text-xs leading-relaxed text-[var(--color-muted,#475E7A)]">
           <ShieldCheck className="w-4 h-4 text-[var(--color-primary,#00A0FF)] mt-0.5 shrink-0" />

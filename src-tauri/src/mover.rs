@@ -1,11 +1,13 @@
 use crate::models::{
-    emit_job_progress, ActivityLogEntry, JobProgressEvent, JobRegistry, MoveLocalConfig,
-    MoveLocalResult, MoveStrategy, PurgeConfig, PurgeResult,
+    emit_job_progress, ActivityLogEntry, AppFootprint, BatchPurgeAppResult, BatchPurgeConfig,
+    BatchPurgeResult, EnvVarEntry, HeavyDirInfo, JobProgressEvent, JobRegistry, MemorySubItem,
+    MoveLocalConfig, MoveLocalResult, MoveStrategy, PackConfig, PackOutputMode, PurgeConfig,
+    PurgeResult, RegistryEntry, RelocationSafety,
 };
 use crate::vault;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +20,8 @@ const COPY_BUF_SIZE: usize = 64 * 1024;
 const PROGRESS_EMIT_INTERVAL_MS: u128 = 100;
 
 fn is_permission_denied_io(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(5)
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 1314))
 }
 
 fn format_io_err(context: &str, err: std::io::Error) -> String {
@@ -36,6 +39,7 @@ fn tag_admin_required_if_denied(msg: String) -> String {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("access is denied")
         || lower.contains("os error 5")
+        || lower.contains("os error 1314")
         || lower.contains("permission denied")
         || lower.contains("sufficient privilege")
         || lower.contains("requires elevation")
@@ -77,7 +81,25 @@ fn is_sub_or_equal_path(a: &str, b: &str) -> bool {
             .map(|rest| rest.starts_with('\\'))
             .unwrap_or(false)
     };
-    a_starts_b || b_starts_a
+    b_starts_a || a_starts_b
+}
+
+fn is_equal_or_inside(candidate: &str, ancestor: &str) -> bool {
+    let nc = normalize_win_path(candidate);
+    let na = normalize_win_path(ancestor);
+    if nc.is_empty() || na.is_empty() {
+        return false;
+    }
+    if nc == na {
+        return true;
+    }
+    if na.ends_with('\\') {
+        nc.starts_with(&na)
+    } else {
+        nc.strip_prefix(&na)
+            .map(|rest| rest.starts_with('\\'))
+            .unwrap_or(false)
+    }
 }
 
 fn is_cancelled(cancel_flag: Option<&Arc<AtomicBool>>) -> bool {
@@ -368,7 +390,7 @@ fn copy_file_verified_sha256(src: &Path, dst: &Path) -> Result<u64, String> {
     Ok(bytes_copied)
 }
 
-pub(crate) fn create_ntfs_junction(source_link: &Path, target_dir: &Path) -> Result<(), String> {
+pub fn create_ntfs_junction(source_link: &Path, target_dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -685,7 +707,9 @@ fn apply_remap_strategy(
                     replace_path_case_insensitive(&entry.value, source_clean, target_clean);
                 let new_val = if changed {
                     replaced
-                } else if !entry.is_path_list {
+                } else if !entry.is_path_list
+                    && !crate::discovery::registry::is_protected_env_var(&entry.name)
+                {
                     // For dedicated root variables (e.g. PUB_CACHE / CARGO_HOME), update directly if requested.
                     target_clean.to_string()
                 } else {
@@ -767,6 +791,287 @@ fn apply_remap_strategy(
     Ok(state)
 }
 
+fn strip_win_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", rest))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else if let Some(rest) = s.strip_prefix(r"\??\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let stripped = strip_win_verbatim(path);
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in stripped.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(
+                    stack.last(),
+                    Some(Component::RootDir) | Some(Component::Prefix(_))
+                ) {
+                    stack.push(comp);
+                }
+            }
+            _ => stack.push(comp),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+fn compute_relative_path(from_dir: &Path, to_path: &Path) -> PathBuf {
+    use std::path::Component;
+    let from_norm = normalize_lexical_path(from_dir);
+    let to_norm = normalize_lexical_path(to_path);
+    let from_comps: Vec<Component<'_>> = from_norm.components().collect();
+    let to_comps: Vec<Component<'_>> = to_norm.components().collect();
+
+    let mut common = 0usize;
+    while common < from_comps.len() && common < to_comps.len() {
+        let a = from_comps[common].as_os_str().to_string_lossy();
+        let b = to_comps[common].as_os_str().to_string_lossy();
+        if a.eq_ignore_ascii_case(&b) {
+            common += 1;
+        } else {
+            break;
+        }
+    }
+
+    if common == 0 {
+        return to_norm;
+    }
+
+    let mut rel = PathBuf::new();
+    for _ in common..from_comps.len() {
+        rel.push("..");
+    }
+    for comp in &to_comps[common..] {
+        rel.push(comp.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        rel
+    }
+}
+
+fn strip_prefix_case_insensitive(base: &Path, candidate: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let base_norm = normalize_lexical_path(base);
+    let cand_norm = normalize_lexical_path(candidate);
+    let base_comps: Vec<Component<'_>> = base_norm.components().collect();
+    let cand_comps: Vec<Component<'_>> = cand_norm.components().collect();
+
+    if base_comps.is_empty() || cand_comps.len() < base_comps.len() {
+        return None;
+    }
+    for (b, c) in base_comps.iter().zip(cand_comps.iter()) {
+        let bs = b.as_os_str().to_string_lossy();
+        let cs = c.as_os_str().to_string_lossy();
+        if !bs.eq_ignore_ascii_case(&cs) {
+            return None;
+        }
+    }
+    let mut rel = PathBuf::new();
+    for comp in &cand_comps[base_comps.len()..] {
+        rel.push(comp.as_os_str());
+    }
+    Some(rel)
+}
+
+fn extract_rel_within_root(src_root: &Path, resolved_target: &Path) -> Option<PathBuf> {
+    if let Some(rel) = strip_prefix_case_insensitive(src_root, resolved_target) {
+        return Some(rel);
+    }
+    if let (Ok(canon_root), Ok(canon_target)) =
+        (fs::canonicalize(src_root), fs::canonicalize(resolved_target))
+    {
+        if let Some(rel) = strip_prefix_case_insensitive(&canon_root, &canon_target) {
+            return Some(rel);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RelocatedLinkTarget {
+    Relative(PathBuf),
+    Absolute(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+struct PlannedLink {
+    rel_path: PathBuf,
+    is_dir: bool,
+    target: RelocatedLinkTarget,
+    abs_fallback_dir_target: Option<PathBuf>,
+}
+
+fn is_reparse_entry_dir(entry_path: &Path, meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return true;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = meta;
+
+    fs::metadata(entry_path).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+fn plan_relocated_link(
+    src_root: &Path,
+    dst_root: &Path,
+    entry_path: &Path,
+    rel_path: &Path,
+    is_dir: bool,
+    raw_target: &Path,
+) -> PlannedLink {
+    let was_relative = !raw_target.is_absolute() && !raw_target.has_root();
+    let resolved_src_target = if was_relative {
+        let parent = entry_path.parent().unwrap_or(src_root);
+        normalize_lexical_path(&parent.join(raw_target))
+    } else {
+        normalize_lexical_path(&strip_win_verbatim(raw_target))
+    };
+
+    if let Some(target_rel) = extract_rel_within_root(src_root, &resolved_src_target) {
+        let dst_abs_target = if target_rel.as_os_str().is_empty() {
+            dst_root.to_path_buf()
+        } else {
+            dst_root.join(&target_rel)
+        };
+        if was_relative {
+            let dst_link = dst_root.join(rel_path);
+            let dst_link_parent = dst_link
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| dst_root.to_path_buf());
+            let rel_target = compute_relative_path(&dst_link_parent, &dst_abs_target);
+            PlannedLink {
+                rel_path: rel_path.to_path_buf(),
+                is_dir,
+                target: RelocatedLinkTarget::Relative(rel_target),
+                abs_fallback_dir_target: if is_dir { Some(dst_abs_target) } else { None },
+            }
+        } else {
+            PlannedLink {
+                rel_path: rel_path.to_path_buf(),
+                is_dir,
+                target: RelocatedLinkTarget::Absolute(dst_abs_target.clone()),
+                abs_fallback_dir_target: if is_dir { Some(dst_abs_target) } else { None },
+            }
+        }
+    } else {
+        PlannedLink {
+            rel_path: rel_path.to_path_buf(),
+            is_dir,
+            target: RelocatedLinkTarget::Absolute(resolved_src_target.clone()),
+            abs_fallback_dir_target: if is_dir {
+                Some(resolved_src_target)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+fn recreate_relocated_link(dst_root: &Path, planned: &PlannedLink) -> Result<(), String> {
+    let dst_link = dst_root.join(&planned.rel_path);
+    if let Some(parent) = dst_link.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format_io_err(
+                &format!(
+                    "Failed to create parent directory '{}' for symlink",
+                    parent.display()
+                ),
+                e,
+            )
+        })?;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if planned.is_dir {
+            match &planned.target {
+                RelocatedLinkTarget::Relative(rel_target) => {
+                    match std::os::windows::fs::symlink_dir(rel_target, &dst_link) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            if is_permission_denied_io(&e) {
+                                if let Some(ref abs_dir) = planned.abs_fallback_dir_target {
+                                    if abs_dir.is_dir() {
+                                        return create_ntfs_junction(&dst_link, abs_dir);
+                                    }
+                                }
+                            }
+                            Err(format_io_err(
+                                &format!(
+                                    "Failed to recreate directory symlink '{}' -> '{}'",
+                                    dst_link.display(),
+                                    rel_target.display()
+                                ),
+                                e,
+                            ))
+                        }
+                    }
+                }
+                RelocatedLinkTarget::Absolute(abs_target) => {
+                    match create_ntfs_junction(&dst_link, abs_target) {
+                        Ok(()) => Ok(()),
+                        Err(j_err) => {
+                            std::os::windows::fs::symlink_dir(abs_target, &dst_link).map_err(|s_err| {
+                                tag_admin_required_if_denied(format!(
+                                    "Failed to recreate directory link '{}' -> '{}': junction error ({}); symlink error ({})",
+                                    dst_link.display(),
+                                    abs_target.display(),
+                                    j_err,
+                                    s_err
+                                ))
+                            })
+                        }
+                    }
+                }
+            }
+        } else {
+            let target_path = match &planned.target {
+                RelocatedLinkTarget::Relative(p) | RelocatedLinkTarget::Absolute(p) => p,
+            };
+            std::os::windows::fs::symlink_file(target_path, &dst_link).map_err(|e| {
+                format_io_err(
+                    &format!(
+                        "Failed to recreate file symlink '{}' -> '{}'",
+                        dst_link.display(),
+                        target_path.display()
+                    ),
+                    e,
+                )
+            })
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (dst_root, planned);
+        Err("Symlink relocation is only supported on Windows.".to_string())
+    }
+}
+
 fn move_local_app_sync_inner(
     config: &MoveLocalConfig,
     app: Option<&tauri::AppHandle>,
@@ -840,9 +1145,10 @@ fn move_local_app_sync_inner(
         ));
     }
 
-    // 2. Scan source tree (never follow junctions/symlinks)
+    // 2. Scan source tree (never follow junctions/symlinks, but record internal links for recreation)
     let mut dirs_to_create: Vec<PathBuf> = Vec::new();
     let mut files_to_copy: Vec<(PathBuf, PathBuf, u64)> = Vec::new();
+    let mut links_to_recreate: Vec<PlannedLink> = Vec::new();
     let mut total_bytes: u64 = 0;
 
     for entry in WalkDir::new(src_path).follow_links(false).into_iter() {
@@ -854,6 +1160,21 @@ fn move_local_app_sync_inner(
             .to_path_buf();
 
         if entry.file_type().is_symlink() {
+            if !rel.as_os_str().is_empty() {
+                if let Ok(raw_target) = fs::read_link(entry.path()) {
+                    let is_dir = fs::symlink_metadata(entry.path())
+                        .map(|m| is_reparse_entry_dir(entry.path(), &m))
+                        .unwrap_or(false);
+                    links_to_recreate.push(plan_relocated_link(
+                        src_path,
+                        dst_path,
+                        entry.path(),
+                        &rel,
+                        is_dir,
+                        &raw_target,
+                    ));
+                }
+            }
             continue;
         }
 
@@ -999,6 +1320,40 @@ fn move_local_app_sync_inner(
                 ));
                 return Err(err_msg);
             }
+        }
+    }
+
+    // 4b. Recreate internal symlinks/junctions at target after directories & files exist
+    for planned_link in &links_to_recreate {
+        if is_cancelled(cancel_flag) {
+            let _ = remove_path_robust(dst_path);
+            return Err("Move cancelled by user.".to_string());
+        }
+        if let Err(err_msg) = recreate_relocated_link(dst_path, planned_link) {
+            let _ = remove_path_robust(dst_path);
+            let duration_ms = started.elapsed().as_millis() as u64;
+            emit_move_progress(
+                app,
+                job_id,
+                "failed",
+                Some(planned_link.rel_path.to_string_lossy().to_string()),
+                0.0,
+                processed_bytes,
+                total_bytes,
+                started.elapsed().as_secs_f64(),
+                true,
+                false,
+                Some(err_msg.clone()),
+            );
+            vault::append_activity_log_default(make_activity_entry(
+                "move",
+                format!("Move {}", src_clean),
+                "failed",
+                format!("Symlink/junction recreation failed: {}", err_msg),
+                processed_bytes,
+                duration_ms,
+            ));
+            return Err(err_msg);
         }
     }
 
@@ -1244,65 +1599,7 @@ fn measure_path_bytes(path: &Path) -> u64 {
     total
 }
 
-fn copy_tree_for_snapshot(src: &Path, dst: &Path) -> Result<(), String> {
-    let Ok(meta) = fs::symlink_metadata(src) else {
-        return Ok(());
-    };
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    if meta.is_file() {
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed creating snapshot parent dir: {}", e))?;
-        }
-        fs::copy(src, dst)
-            .map_err(|e| format!("Failed backing up file '{}': {}", src.display(), e))?;
-        return Ok(());
-    }
-
-    fs::create_dir_all(dst)
-        .map_err(|e| format!("Failed creating snapshot directory '{}': {}", dst.display(), e))?;
-
-    for entry in WalkDir::new(src).follow_links(false).into_iter() {
-        let entry = entry.map_err(|e| format!("Snapshot walk error: {}", e))?;
-        if entry.file_type().is_symlink() {
-            continue;
-        }
-        let rel = entry
-            .path()
-            .strip_prefix(src)
-            .map_err(|e| format!("Snapshot strip prefix error: {}", e))?;
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let out = dst.join(rel);
-        if entry.file_type().is_dir() {
-            fs::create_dir_all(&out)
-                .map_err(|e| format!("Failed creating snapshot subdir '{}': {}", out.display(), e))?;
-        } else if entry.file_type().is_file() {
-            if let Some(parent) = out.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("Failed creating snapshot parent '{}': {}", parent.display(), e)
-                })?;
-            }
-            fs::copy(entry.path(), &out).map_err(|e| {
-                format!(
-                    "Failed backing up '{}' to snapshot: {}",
-                    entry.path().display(),
-                    e
-                )
-            })?;
-        }
-    }
-
-    Ok(())
-}
-
-pub fn purge_app_sync_in_data_dir(config: &PurgeConfig, data_dir: &Path) -> Result<PurgeResult, String> {
-    let started = Instant::now();
-
-    // Collect & deduplicate filesystem target paths (skipping children if parent is already included)
+fn collect_deduped_purge_paths(config: &PurgeConfig) -> Vec<String> {
     let mut raw_paths: Vec<String> = Vec::new();
     if let Some(ref loc) = config.install_location {
         let trimmed = loc.trim();
@@ -1331,60 +1628,259 @@ pub fn purge_app_sync_in_data_dir(config: &PurgeConfig, data_dir: &Path) -> Resu
             unique_paths.push(p.replace('/', "\\"));
         }
     }
+    unique_paths
+}
 
-    // Create safety backup snapshot under <data_dir>\PurgeBackups\<appId>_<ts> if requested
-    let backup_path = if config.create_backup_snapshot {
-        let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f");
-        let folder_name = format!("{}_{}", sanitize_path_component(&config.app_id), ts);
-        let backup_dir = data_dir.join("PurgeBackups").join(folder_name);
-        fs::create_dir_all(&backup_dir).map_err(|e| {
-            format!(
-                "Failed to create purge backup directory '{}': {}",
-                backup_dir.display(),
-                e
-            )
-        })?;
+fn build_purge_footprint(
+    config: &PurgeConfig,
+    claimed_by_prev_apps: &mut Vec<String>,
+    system_envs: &[EnvVarEntry],
+) -> AppFootprint {
+    let mut app_seen_paths = HashSet::new();
+    let mut this_app_claimed: Vec<String> = Vec::new();
 
-        for (idx, p) in unique_paths.iter().enumerate() {
-            let src = Path::new(p);
-            if fs::symlink_metadata(src).is_err() {
-                continue;
-            }
-            let base = src
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "root".to_string());
-            let snap_target = backup_dir
-                .join("files")
-                .join(format!("{}_{}", idx, sanitize_path_component(&base)));
-            copy_tree_for_snapshot(src, &snap_target)?;
+    let mut try_claim = |raw: &str| -> Option<(String, u64)> {
+        let clean = raw.trim().replace('/', "\\");
+        let key = normalize_win_path(&clean);
+        if key.is_empty() {
+            return None;
         }
-
-        // Export registry keys into backup snapshot if any exist
-        let mut reg_dumps = Vec::new();
-        for raw_key in &config.registry_keys {
-            if let Some((hive, key_path)) = parse_registry_hive_and_path(raw_key) {
-                if registry_key_exists(&hive, &key_path) {
-                    if let Ok(dump) = crate::discovery::registry::export_registry_subtree(&hive, &key_path) {
-                        reg_dumps.push(dump);
-                    }
-                }
-            }
+        if claimed_by_prev_apps
+            .iter()
+            .any(|prev| is_equal_or_inside(&clean, prev))
+        {
+            return None;
         }
-        if !reg_dumps.is_empty() {
-            if let Ok(json) = serde_json::to_string_pretty(&reg_dumps) {
-                let _ = fs::write(backup_dir.join("registry_backup.json"), json);
-            }
+        if !app_seen_paths.insert(key) {
+            return None;
         }
-        if let Ok(meta_json) = serde_json::to_string_pretty(config) {
-            let _ = fs::write(backup_dir.join("purge_manifest.json"), meta_json);
+        let target = Path::new(&clean);
+        if fs::symlink_metadata(target).is_err() {
+            return None;
         }
-
-        Some(backup_dir.to_string_lossy().to_string())
-    } else {
-        None
+        this_app_claimed.push(clean.clone());
+        let bytes = measure_path_bytes(target);
+        Some((clean, bytes))
     };
 
+    let (install_location, runtime_size_bytes) = match config.install_location.as_deref() {
+        Some(loc) => match try_claim(loc) {
+            Some((clean, bytes)) => (Some(clean), bytes),
+            None => (None, 0),
+        },
+        None => (None, 0),
+    };
+
+    let mut memory_items = Vec::new();
+    for (idx, raw) in config.memory_paths.iter().enumerate() {
+        if let Some((clean, bytes)) = try_claim(raw) {
+            let label = Path::new(&clean)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Memory {}", idx + 1));
+            memory_items.push(MemorySubItem {
+                subkey: format!("mem_{}", idx),
+                label,
+                path: clean,
+                size_bytes: bytes,
+                selected_by_default: true,
+                confidence: None,
+                reason: None,
+            });
+        }
+    }
+
+    let mut cache_paths = Vec::new();
+    let app_slug = sanitize_path_component(&config.app_id);
+    for (idx, raw) in config.cache_paths.iter().enumerate() {
+        if let Some((clean, bytes)) = try_claim(raw) {
+            let label = Path::new(&clean)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Cache {}", idx + 1));
+            cache_paths.push(HeavyDirInfo {
+                id: format!("{}_cache_{}", app_slug, idx),
+                label,
+                path: clean,
+                size_bytes: bytes,
+                safety: RelocationSafety::Relocatable,
+                env_var_name: None,
+                description: None,
+                confidence: None,
+                reason: None,
+            });
+        }
+    }
+
+    claimed_by_prev_apps.extend(this_app_claimed);
+
+    let mut seen_reg = HashSet::new();
+    let mut registry_keys = Vec::new();
+    for raw_key in &config.registry_keys {
+        if let Some((hive, key_path)) = parse_registry_hive_and_path(raw_key) {
+            let reg_dedup = format!("{}\\{}", hive, key_path).to_ascii_lowercase();
+            if seen_reg.insert(reg_dedup) && registry_key_exists(&hive, &key_path) {
+                registry_keys.push(RegistryEntry {
+                    hive,
+                    key_path,
+                    value_count: 0,
+                    tokenized_path: None,
+                    confidence: None,
+                    reason: None,
+                });
+            }
+        }
+    }
+
+    let mut seen_env = HashSet::new();
+    let mut env_vars = Vec::new();
+    for env_name in &config.env_var_names {
+        let trimmed = env_name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for entry in system_envs
+            .iter()
+            .filter(|e| e.name.eq_ignore_ascii_case(trimmed))
+        {
+            if seen_env.insert((
+                entry.scope.to_ascii_lowercase(),
+                entry.name.to_ascii_uppercase(),
+            )) {
+                env_vars.push(entry.clone());
+            }
+        }
+    }
+
+    let total_size_bytes = runtime_size_bytes
+        .saturating_add(memory_items.iter().map(|m| m.size_bytes).sum::<u64>())
+        .saturating_add(cache_paths.iter().map(|c| c.size_bytes).sum::<u64>());
+
+    AppFootprint {
+        app_id: config.app_id.clone(),
+        app_name: config.app_id.clone(),
+        version: None,
+        icon_base64: None,
+        install_location,
+        runtime_size_bytes,
+        memory_items,
+        cache_paths,
+        registry_keys,
+        shortcuts: Vec::new(),
+        env_vars,
+        linked_app_ids: Vec::new(),
+        total_size_bytes,
+        relocation_items: Vec::new(),
+        portability: None,
+    }
+}
+
+fn resolve_purge_backup_archive_path(
+    explicit_archive_path: Option<&str>,
+    backup_output_dir: Option<&str>,
+    use_vault_backup: bool,
+    file_stem: &str,
+    data_dir: &Path,
+    vault_dir_override: Option<&Path>,
+) -> PathBuf {
+    if let Some(explicit) = explicit_archive_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(explicit);
+        let lower = explicit.to_ascii_lowercase();
+        if lower.ends_with(".clonebox") {
+            return p;
+        }
+        if lower.ends_with(".exe") {
+            return p.with_extension("clonebox");
+        }
+        return PathBuf::from(format!("{}.clonebox", explicit));
+    }
+
+    let target_dir = if let Some(custom) = backup_output_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        PathBuf::from(custom)
+    } else if use_vault_backup {
+        if let Some(ov) = vault_dir_override {
+            ov.to_path_buf()
+        } else {
+            let settings_path = vault::get_settings_path_in_dir(data_dir);
+            if settings_path.is_file() {
+                PathBuf::from(vault::load_settings_from_path(&settings_path).vault_dir)
+            } else {
+                data_dir.join("Vault")
+            }
+        }
+    } else {
+        data_dir.join("PurgeBackups")
+    };
+
+    let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f");
+    target_dir.join(format!("CloneBox_{}_{}.clonebox", file_stem, ts))
+}
+
+fn create_purge_backup_archive(
+    archive_path: &Path,
+    package_name: &str,
+    footprints: &[AppFootprint],
+    free_space_override: Option<(&str, u64)>,
+) -> Result<String, String> {
+    if let Some(parent) = archive_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format_io_err(
+                    &format!("Failed to create purge backup directory '{}'", parent.display()),
+                    e,
+                )
+            })?;
+        }
+    }
+
+    let pack_cfg = PackConfig {
+        package_name: package_name.to_string(),
+        output_path: archive_path.to_string_lossy().to_string(),
+        app_ids: footprints.iter().map(|fp| fp.app_id.clone()).collect(),
+        extra_paths: Vec::new(),
+        extra_registry_keys: Vec::new(),
+        extra_env_vars: Vec::new(),
+        include_runtime: true,
+        selected_memory_subkeys: HashMap::new(),
+        include_cache: true,
+        include_linked_components: false,
+        compression_level: 3,
+        password: None,
+        export_sfx_exe: false,
+        output_mode: Some(PackOutputMode::CloneboxOnly),
+        exclusion_globs: Vec::new(),
+        include_runtime_snapshot: false,
+        footprint_overrides: HashMap::new(),
+        app_layer_selections: HashMap::new(),
+        turbo_mode: true,
+    };
+
+    let res = crate::archive::packer::pack_bundle_with_options(
+        &pack_cfg,
+        footprints,
+        None,
+        None,
+        &format!("purge-backup-{}", uuid::Uuid::new_v4()),
+        crate::archive::packer::DEFAULT_STREAMING_PART_RAW_LIMIT,
+        free_space_override,
+    )?;
+
+    Ok(res.package_path)
+}
+
+fn execute_single_app_purge_cleanup(
+    config: &PurgeConfig,
+    current_envs: &[EnvVarEntry],
+) -> (Vec<String>, Vec<String>, u64, bool, Vec<String>) {
+    let unique_paths = collect_deduped_purge_paths(config);
     let mut removed_paths: Vec<String> = Vec::new();
     let mut removed_registry_keys: Vec<String> = Vec::new();
     let mut freed_bytes: u64 = 0;
@@ -1421,10 +1917,15 @@ pub fn purge_app_sync_in_data_dir(config: &PurgeConfig, data_dir: &Path) -> Resu
         }
     }
 
+    let mut env_removed = false;
     if !config.env_var_names.is_empty() {
-        let current_envs = crate::discovery::registry::read_env_vars();
-        let mut env_removed = false;
-
+        let mut purge_path_roots: Vec<String> = removed_paths.clone();
+        if let Some(ref inst) = config.install_location {
+            let trimmed_inst = inst.trim();
+            if !trimmed_inst.is_empty() && !purge_path_roots.iter().any(|p| p.eq_ignore_ascii_case(trimmed_inst)) {
+                purge_path_roots.push(trimmed_inst.to_string());
+            }
+        }
         for env_name in &config.env_var_names {
             let trimmed = env_name.trim();
             if trimmed.is_empty() {
@@ -1440,6 +1941,23 @@ pub fn purge_app_sync_in_data_dir(config: &PurgeConfig, data_dir: &Path) -> Resu
                 continue;
             }
             for scope in matching_scopes {
+                if crate::discovery::registry::is_protected_env_var(trimmed) {
+                    if trimmed.eq_ignore_ascii_case("PATH") && !purge_path_roots.is_empty() {
+                        match crate::discovery::registry::remove_path_env_segments(
+                            &scope,
+                            trimmed,
+                            &purge_path_roots,
+                        ) {
+                            Ok(true) => env_removed = true,
+                            Ok(false) => {}
+                            Err(e) => errors.push(tag_admin_required_if_denied(format!(
+                                "ENV PATH cleanup '{}' ({}): {}",
+                                trimmed, scope, e
+                            ))),
+                        }
+                    }
+                    continue;
+                }
                 match crate::discovery::registry::remove_env_var(&scope, trimmed) {
                     Ok(()) => env_removed = true,
                     Err(e) => errors.push(tag_admin_required_if_denied(format!(
@@ -1449,10 +1967,59 @@ pub fn purge_app_sync_in_data_dir(config: &PurgeConfig, data_dir: &Path) -> Resu
                 }
             }
         }
+    }
 
-        if env_removed {
-            crate::discovery::registry::broadcast_env_change();
-        }
+    (
+        removed_paths,
+        removed_registry_keys,
+        freed_bytes,
+        env_removed,
+        errors,
+    )
+}
+
+fn purge_app_sync_internal(
+    config: &PurgeConfig,
+    data_dir: &Path,
+    vault_dir_override: Option<&Path>,
+    free_space_override: Option<(&str, u64)>,
+) -> Result<PurgeResult, String> {
+    let started = Instant::now();
+    let current_envs = if config.env_var_names.is_empty() {
+        Vec::new()
+    } else {
+        crate::discovery::registry::read_env_vars()
+    };
+
+    // Create real .clonebox backup archive BEFORE deleting anything; abort on failure/insufficient space
+    let backup_path = if config.create_backup_snapshot {
+        let mut claimed = Vec::new();
+        let fp = build_purge_footprint(config, &mut claimed, &current_envs);
+        let archive_path = resolve_purge_backup_archive_path(
+            None,
+            config.backup_output_dir.as_deref(),
+            config.use_vault_backup,
+            &sanitize_path_component(&config.app_id),
+            data_dir,
+            vault_dir_override,
+        );
+        let pkg_name = format!("Purge Backup - {}", config.app_id);
+        let created = create_purge_backup_archive(
+            &archive_path,
+            &pkg_name,
+            &[fp],
+            free_space_override,
+        )?;
+        Some(created)
+    } else {
+        None
+    };
+
+    let (removed_paths, removed_registry_keys, freed_bytes, env_removed, errors) =
+        execute_single_app_purge_cleanup(config, &current_envs);
+
+    if env_removed {
+        crate::discovery::registry::broadcast_env_change();
     }
 
     let success = errors.is_empty();
@@ -1494,8 +2061,18 @@ pub fn purge_app_sync_in_data_dir(config: &PurgeConfig, data_dir: &Path) -> Resu
     })
 }
 
+pub fn purge_app_sync_in_data_dir(config: &PurgeConfig, data_dir: &Path) -> Result<PurgeResult, String> {
+    purge_app_sync_internal(config, data_dir, None, None)
+}
+
 pub fn purge_app_sync(config: &PurgeConfig) -> Result<PurgeResult, String> {
-    purge_app_sync_in_data_dir(config, &vault::get_clonebox_data_dir())
+    let vault_dir = vault::load_settings_default().vault_dir;
+    purge_app_sync_internal(
+        config,
+        &vault::get_clonebox_data_dir(),
+        Some(Path::new(&vault_dir)),
+        None,
+    )
 }
 
 #[tauri::command]
@@ -1503,6 +2080,189 @@ pub async fn purge_app(config: PurgeConfig) -> Result<PurgeResult, String> {
     tauri::async_runtime::spawn_blocking(move || purge_app_sync(&config))
         .await
         .map_err(|e| format!("Purge task panicked: {}", e))?
+}
+
+fn purge_apps_batch_sync_internal(
+    config: &BatchPurgeConfig,
+    data_dir: &Path,
+    vault_dir_override: Option<&Path>,
+    free_space_override: Option<(&str, u64)>,
+) -> Result<BatchPurgeResult, String> {
+    let started = Instant::now();
+    if config.apps.is_empty() {
+        return Err("No applications selected for batch purge.".to_string());
+    }
+
+    // 1. Collect & deduplicate all target paths across selected apps and check locks first
+    let mut seen_lock_paths = HashSet::new();
+    let mut all_lock_paths: Vec<String> = Vec::new();
+    for app_cfg in &config.apps {
+        for p in collect_deduped_purge_paths(app_cfg) {
+            let key = normalize_win_path(&p);
+            if !key.is_empty() && seen_lock_paths.insert(key) && fs::symlink_metadata(Path::new(&p)).is_ok() {
+                all_lock_paths.push(p);
+            }
+        }
+    }
+
+    if !all_lock_paths.is_empty() {
+        let locking = check_locking_processes_sync(&all_lock_paths)?;
+        if !locking.is_empty() {
+            let summary = locking
+                .iter()
+                .map(|p| format!("{} (PID {})", p.name, p.pid))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "Selected path(s) are locked by running process(es): {}. Terminate them before purging.",
+                summary
+            ));
+        }
+    }
+
+    let needs_envs = config.apps.iter().any(|a| !a.env_var_names.is_empty());
+    let current_envs = if needs_envs {
+        crate::discovery::registry::read_env_vars()
+    } else {
+        Vec::new()
+    };
+
+    // 2. Pack all selected apps into a single deduplicated .clonebox archive BEFORE deleting anything
+    let backup_path = if config.create_backup_snapshot {
+        let mut claimed_by_prev_apps: Vec<String> = Vec::new();
+        let footprints: Vec<AppFootprint> = config
+            .apps
+            .iter()
+            .map(|app_cfg| build_purge_footprint(app_cfg, &mut claimed_by_prev_apps, &current_envs))
+            .collect();
+
+        let fallback_custom_dir = config.apps.iter().find_map(|a| {
+            a.backup_output_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        let effective_backup_dir = config
+            .backup_output_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(fallback_custom_dir);
+
+        let archive_path = resolve_purge_backup_archive_path(
+            config.single_archive_path.as_deref(),
+            effective_backup_dir,
+            true,
+            "BatchPurge",
+            data_dir,
+            vault_dir_override,
+        );
+        let pkg_name = format!("Batch Purge Backup ({} apps)", config.apps.len());
+        let created = create_purge_backup_archive(
+            &archive_path,
+            &pkg_name,
+            &footprints,
+            free_space_override,
+        )?;
+        Some(created)
+    } else {
+        None
+    };
+
+    // 3. Safely remove files, registry keys, and env vars per app
+    let mut results: Vec<BatchPurgeAppResult> = Vec::with_capacity(config.apps.len());
+    let mut total_freed_bytes: u64 = 0;
+    let mut any_env_removed = false;
+    let mut batch_errors: Vec<String> = Vec::new();
+
+    for app_cfg in &config.apps {
+        let (removed_paths, removed_registry_keys, freed_bytes, env_removed, errors) =
+            execute_single_app_purge_cleanup(app_cfg, &current_envs);
+        if env_removed {
+            any_env_removed = true;
+        }
+        total_freed_bytes = total_freed_bytes.saturating_add(freed_bytes);
+        let app_success = errors.is_empty();
+        let app_err = if app_success {
+            None
+        } else {
+            let joined = errors.join("; ");
+            batch_errors.push(format!("{}: {}", app_cfg.app_id, joined));
+            Some(joined)
+        };
+        results.push(BatchPurgeAppResult {
+            app_id: app_cfg.app_id.clone(),
+            success: app_success,
+            removed_paths,
+            removed_registry_keys,
+            freed_bytes,
+            error: app_err,
+        });
+    }
+
+    if any_env_removed {
+        crate::discovery::registry::broadcast_env_change();
+    }
+
+    let overall_success = batch_errors.is_empty();
+    let error = if overall_success {
+        None
+    } else {
+        Some(batch_errors.join(" | "))
+    };
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    let _ = vault::append_activity_log_in_dir(
+        data_dir,
+        make_activity_entry(
+            "purge",
+            format!("Batch Clean Purge ({} apps)", config.apps.len()),
+            if overall_success { "success" } else { "failed" },
+            format!(
+                "Purged {} app(s), freed {} bytes{}",
+                results.len(),
+                total_freed_bytes,
+                backup_path
+                    .as_ref()
+                    .map(|b| format!(", backup={}", b))
+                    .unwrap_or_default()
+            ),
+            total_freed_bytes,
+            duration_ms,
+        ),
+    );
+
+    Ok(BatchPurgeResult {
+        success: overall_success,
+        results,
+        total_freed_bytes,
+        backup_path,
+        error,
+    })
+}
+
+pub fn purge_apps_batch_sync_in_data_dir(
+    config: &BatchPurgeConfig,
+    data_dir: &Path,
+) -> Result<BatchPurgeResult, String> {
+    purge_apps_batch_sync_internal(config, data_dir, None, None)
+}
+
+pub fn purge_apps_batch_sync(config: &BatchPurgeConfig) -> Result<BatchPurgeResult, String> {
+    let vault_dir = vault::load_settings_default().vault_dir;
+    purge_apps_batch_sync_internal(
+        config,
+        &vault::get_clonebox_data_dir(),
+        Some(Path::new(&vault_dir)),
+        None,
+    )
+}
+
+#[tauri::command]
+pub async fn purge_apps_batch(config: BatchPurgeConfig) -> Result<BatchPurgeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || purge_apps_batch_sync(&config))
+        .await
+        .map_err(|e| format!("Batch purge task panicked: {}", e))?
 }
 
 #[cfg(test)]
@@ -1670,6 +2430,8 @@ mod tests {
             registry_keys: Vec::new(),
             env_var_names: Vec::new(),
             create_backup_snapshot: true,
+            backup_output_dir: None,
+            use_vault_backup: true,
         };
 
         let res = purge_app_sync_in_data_dir(&cfg, &data_dir).expect("purge succeeds");
@@ -1679,10 +2441,19 @@ mod tests {
         assert!(!install_dir.exists());
         assert!(!cache_dir.exists());
 
-        let backup_dir = PathBuf::from(res.backup_path.expect("backup path created"));
-        assert!(backup_dir.is_dir());
-        assert!(backup_dir.join("purge_manifest.json").is_file());
-        assert!(backup_dir.join("files").is_dir());
+        let backup_str = res.backup_path.expect("backup path created");
+        let backup_file = PathBuf::from(&backup_str);
+        assert!(backup_file.is_file());
+        assert!(backup_str.ends_with(".clonebox"));
+        let fname = backup_file.file_name().unwrap().to_string_lossy();
+        assert!(fname.starts_with("CloneBox_sample_purge_app_"));
+
+        let inspected = crate::archive::inspect_package_sync(&backup_str, None)
+            .expect("backup .clonebox must be inspectable");
+        let manifest = inspected.manifest.expect("manifest present");
+        assert_eq!(manifest.app_ids, vec!["sample_purge_app".to_string()]);
+        assert!(inspected.blocks.iter().any(|b| b.layer == "runtime"));
+        assert!(inspected.blocks.iter().any(|b| b.layer == "cache"));
 
         let logs = vault::read_activity_logs_in_dir(&data_dir).expect("read purge activity log");
         assert_eq!(logs.len(), 1);
@@ -1690,6 +2461,245 @@ mod tests {
         assert_eq!(logs[0].bytes_processed, 1536);
 
         let _ = remove_path_robust(&root);
+    }
+
+    #[test]
+    fn purge_with_custom_backup_dir_and_aborts_on_insufficient_space() {
+        let root = make_temp_dir("purge_custom_abort");
+        let data_dir = root.join("AppDataCloneBox");
+        let custom_dir = root.join("CustomVault");
+        let install_dir = root.join("AppInstall");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(install_dir.join("payload.bin"), vec![11u8; 4096]).unwrap();
+
+        let cfg = PurgeConfig {
+            app_id: "custom_dir_app".to_string(),
+            install_location: Some(install_dir.to_string_lossy().to_string()),
+            memory_paths: Vec::new(),
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            env_var_names: Vec::new(),
+            create_backup_snapshot: true,
+            backup_output_dir: Some(custom_dir.to_string_lossy().to_string()),
+            use_vault_backup: true,
+        };
+
+        // Insufficient disk space must abort purge WITHOUT deleting install_dir
+        let err = purge_app_sync_internal(&cfg, &data_dir, None, Some(("C:", 1)))
+            .expect_err("purge must abort when disk space is insufficient");
+        assert!(err.contains("INSUFFICIENT_DISK_SPACE"));
+        assert!(install_dir.join("payload.bin").is_file());
+
+        // With sufficient space, backup goes into custom_dir
+        let res = purge_app_sync_in_data_dir(&cfg, &data_dir).expect("purge succeeds");
+        assert!(res.success);
+        let backup_file = PathBuf::from(res.backup_path.expect("backup created"));
+        assert!(backup_file.starts_with(&custom_dir));
+        assert!(backup_file.is_file());
+        assert!(!install_dir.exists());
+
+        let _ = remove_path_robust(&root);
+    }
+
+    #[test]
+    fn batch_purge_packs_deduped_clonebox_and_purges_multiple_apps() {
+        let root = make_temp_dir("batch_purge");
+        let data_dir = root.join("AppDataCloneBox");
+        let vault_dir = root.join("VaultDir");
+        let app1_dir = root.join("AppOne");
+        let app2_dir = root.join("AppTwo");
+        let shared_cache = root.join("SharedCache");
+        fs::create_dir_all(&app1_dir).unwrap();
+        fs::create_dir_all(&app2_dir).unwrap();
+        fs::create_dir_all(&shared_cache).unwrap();
+
+        fs::write(app1_dir.join("one.bin"), vec![1u8; 1000]).unwrap();
+        fs::write(app2_dir.join("two.bin"), vec![2u8; 2000]).unwrap();
+        fs::write(shared_cache.join("shared.dat"), vec![3u8; 500]).unwrap();
+
+        let batch_cfg = BatchPurgeConfig {
+            apps: vec![
+                PurgeConfig {
+                    app_id: "app_one".to_string(),
+                    install_location: Some(app1_dir.to_string_lossy().to_string()),
+                    memory_paths: Vec::new(),
+                    cache_paths: vec![shared_cache.to_string_lossy().to_string()],
+                    registry_keys: Vec::new(),
+                    env_var_names: Vec::new(),
+                    create_backup_snapshot: true,
+                    backup_output_dir: None,
+                    use_vault_backup: true,
+                },
+                PurgeConfig {
+                    app_id: "app_two".to_string(),
+                    install_location: Some(app2_dir.to_string_lossy().to_string()),
+                    memory_paths: Vec::new(),
+                    cache_paths: vec![shared_cache.to_string_lossy().to_string()],
+                    registry_keys: Vec::new(),
+                    env_var_names: Vec::new(),
+                    create_backup_snapshot: true,
+                    backup_output_dir: None,
+                    use_vault_backup: true,
+                },
+            ],
+            single_archive_path: None,
+            backup_output_dir: Some(vault_dir.to_string_lossy().to_string()),
+            create_backup_snapshot: true,
+        };
+
+        // First verify insufficient disk space aborts batch purge without deleting anything
+        let abort_err = purge_apps_batch_sync_internal(
+            &batch_cfg,
+            &data_dir,
+            Some(&vault_dir),
+            Some(("C:", 1)),
+        )
+        .expect_err("batch purge must abort on insufficient space");
+        assert!(abort_err.contains("INSUFFICIENT_DISK_SPACE"));
+        assert!(app1_dir.exists());
+        assert!(app2_dir.exists());
+        assert!(shared_cache.exists());
+
+        // Now run real batch purge
+        let res = purge_apps_batch_sync_internal(&batch_cfg, &data_dir, Some(&vault_dir), None)
+            .expect("batch purge succeeds");
+        assert!(res.success);
+        assert_eq!(res.results.len(), 2);
+        assert_eq!(res.total_freed_bytes, 3500);
+        assert!(!app1_dir.exists());
+        assert!(!app2_dir.exists());
+        assert!(!shared_cache.exists());
+
+        let backup_str = res.backup_path.expect("batch backup path");
+        let backup_path = PathBuf::from(&backup_str);
+        assert!(backup_path.starts_with(&vault_dir));
+        assert!(backup_path.is_file());
+
+        let inspected = crate::archive::inspect_package_sync(&backup_str, None)
+            .expect("inspect batch backup");
+        let manifest = inspected.manifest.expect("manifest");
+        assert_eq!(
+            manifest.app_ids,
+            vec!["app_one".to_string(), "app_two".to_string()]
+        );
+        // SharedCache was deduplicated: only app_one should have a cache block
+        let cache_blocks: Vec<_> = inspected
+            .blocks
+            .iter()
+            .filter(|b| b.layer == "cache")
+            .collect();
+        assert_eq!(cache_blocks.len(), 1);
+        assert_eq!(cache_blocks[0].app_id, "app_one");
+
+        let _ = remove_path_robust(&root);
+    }
+
+    #[test]
+    fn move_preserves_internal_junction_and_rewrites_target_to_dst() {
+        let root = make_temp_dir("move_internal_junction");
+        let src = root.join("SourceWithJunction");
+        let dst = root.join("MovedTarget").join("SourceWithJunction");
+        fs::create_dir_all(src.join("versions").join("v2")).unwrap();
+        fs::write(src.join("versions").join("v2").join("engine.dat"), b"v2-engine-ok").unwrap();
+
+        let src_junction = src.join("current");
+        create_ntfs_junction(&src_junction, &src.join("versions").join("v2"))
+            .expect("create internal junction");
+
+        let cfg = MoveLocalConfig {
+            app_id: Some("junction_preserve_app".to_string()),
+            source_path: src.to_string_lossy().to_string(),
+            target_path: dst.to_string_lossy().to_string(),
+            strategy: MoveStrategy::Remap,
+            registry_keys: Vec::new(),
+            env_var_names: Vec::new(),
+        };
+
+        let res = move_local_app_sync(&cfg, None, None).expect("move succeeds");
+        assert!(res.success);
+        assert!(!src.exists());
+
+        let dst_junction = dst.join("current");
+        let meta = fs::symlink_metadata(&dst_junction).expect("dst junction exists");
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read(dst_junction.join("engine.dat")).expect("read through relocated junction"),
+            b"v2-engine-ok"
+        );
+
+        let raw_link_target = fs::read_link(&dst_junction).expect("read relocated junction target");
+        let clean_target = strip_win_verbatim(&raw_link_target);
+        assert!(
+            extract_rel_within_root(&dst, &clean_target).is_some(),
+            "relocated junction target {:?} must point inside dst {:?}",
+            clean_target,
+            dst
+        );
+
+        let _ = remove_path_robust(&dst_junction);
+        let _ = remove_path_robust(&root);
+    }
+
+    #[test]
+    fn symlink_target_resolution_handles_internal_relative_and_external_links() {
+        let src_root = Path::new(r"C:\Apps\MyApp");
+        let dst_root = Path::new(r"D:\Moved\MyApp");
+
+        // 1. Internal relative file symlink: bin\tool.dll -> ..\lib\tool.dll
+        let planned_rel = plan_relocated_link(
+            src_root,
+            dst_root,
+            &src_root.join("bin").join("tool.dll"),
+            Path::new(r"bin\tool.dll"),
+            false,
+            Path::new(r"..\lib\tool.dll"),
+        );
+        assert_eq!(
+            planned_rel.target,
+            RelocatedLinkTarget::Relative(PathBuf::from(r"..\lib\tool.dll"))
+        );
+
+        // 2. Internal relative dir symlink pointing outside src_root: shared -> ..\SharedRuntime
+        let planned_ext_rel = plan_relocated_link(
+            src_root,
+            dst_root,
+            &src_root.join("shared"),
+            Path::new("shared"),
+            true,
+            Path::new(r"..\SharedRuntime"),
+        );
+        assert_eq!(
+            planned_ext_rel.target,
+            RelocatedLinkTarget::Absolute(PathBuf::from(r"C:\Apps\SharedRuntime"))
+        );
+
+        // 3. Internal absolute junction with \\?\ prefix and mixed case
+        let planned_abs_int = plan_relocated_link(
+            src_root,
+            dst_root,
+            &src_root.join("current"),
+            Path::new("current"),
+            true,
+            Path::new(r"\\?\c:\apps\myapp\versions\v2"),
+        );
+        assert_eq!(
+            planned_abs_int.target,
+            RelocatedLinkTarget::Absolute(PathBuf::from(r"D:\Moved\MyApp\versions\v2"))
+        );
+
+        // 4. External absolute junction
+        let planned_abs_ext = plan_relocated_link(
+            src_root,
+            dst_root,
+            &src_root.join("ext"),
+            Path::new("ext"),
+            true,
+            Path::new(r"C:\ProgramData\Common"),
+        );
+        assert_eq!(
+            planned_abs_ext.target,
+            RelocatedLinkTarget::Absolute(PathBuf::from(r"C:\ProgramData\Common"))
+        );
     }
 
     #[test]

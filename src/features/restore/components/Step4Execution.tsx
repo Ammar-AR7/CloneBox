@@ -4,6 +4,7 @@ import {
   Archive,
   CheckCircle2,
   Clock,
+  Cpu,
   FileCheck2,
   KeyRound,
   Link2,
@@ -392,6 +393,61 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
                       • {w}
                     </p>
                   ))}
+                </div>
+              )}
+
+              {/* Post-Restore PE DLL Dependency Diagnostics */}
+              {(result.dllDiagnostics?.length ?? 0) > 0 && (
+                <div
+                  data-testid="restore-dll-diagnostics"
+                  className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 space-y-2.5"
+                >
+                  <div className="flex items-center gap-2 text-xs font-extrabold text-amber-900 dark:text-amber-200">
+                    <Cpu className="w-4 h-4 text-amber-500 shrink-0" />
+                    <span>
+                      {language === 'ar'
+                        ? 'تشخيص مكتبات التشغيل المفقودة (Missing DLL Diagnostics)'
+                        : 'Missing Runtime DLL Diagnostics'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
+                    {language === 'ar'
+                      ? 'تم استعادة الملفات بنجاح، لكن البرامج التالية تحتاج إلى حزم تشغيل إضافية على هذا الجهاز لتعمل دون أخطاء DLL:'
+                      : 'Files were restored cleanly, but the executables below require additional system runtime DLLs on this PC:'}
+                  </p>
+                  <div className="space-y-2">
+                    {result.dllDiagnostics!.map((diag, idx) => (
+                      <div
+                        key={`${diag.appId}-${idx}`}
+                        className="rounded-lg border border-amber-500/30 bg-[var(--surface-card,#FFFFFF)] p-2.5 space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+                            {manifest?.apps.find((a) => a.id === diag.appId)?.name ?? diag.appId}
+                          </span>
+                          {diag.suggestedRuntime && (
+                            <Badge variant="warning" className="text-[10px]">
+                              {language === 'ar' ? 'الحزمة المقترحة:' : 'Install:'}{' '}
+                              {diag.suggestedRuntime}
+                            </Badge>
+                          )}
+                        </div>
+                        <p
+                          dir="ltr"
+                          className="text-[10px] font-mono text-[var(--color-muted,#475E7A)] truncate"
+                        >
+                          {diag.executablePath}
+                        </p>
+                        <div className="flex flex-wrap gap-1.5" dir="ltr">
+                          {diag.missingDlls.map((dll) => (
+                            <Badge key={dll} variant="danger" className="font-mono text-[10px]">
+                              {dll}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

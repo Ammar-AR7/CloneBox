@@ -1,11 +1,14 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
   Archive,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
   Database,
+  FolderOpen,
   FolderX,
   KeyRound,
   PackageX,
@@ -16,14 +19,30 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 import { Badge, Button, Card, Input, Modal, Switch } from '@/shared/ui';
-import { cloneboxApi } from '@/core/ipc/cloneboxApi';
+import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
-import type { AppFootprint, InstalledApp, PurgeResult } from '@/types/clonebox';
+import type {
+  AppFootprint,
+  BatchPurgeResult,
+  CatalogScanMeta,
+  InstalledApp,
+  PurgeConfig,
+  PurgeResult,
+} from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
 import { formatBytes } from '../utils/format';
+import {
+  CATALOG_META_QUERY_KEY,
+  CATALOG_STALE_TIME_MS,
+  fetchInstalledAppsCatalog,
+  getPortabilityFlags,
+  INSTALLED_APPS_QUERY_KEY,
+  refreshInstalledAppsCatalog,
+} from '@/features/explorer/utils';
 
 function pathRequiresAdmin(paths: string[], regKeys: string[]): boolean {
   const protectedRoots = [
@@ -54,6 +73,33 @@ function isAdminRequiredError(errText?: string | null): boolean {
   );
 }
 
+const PROTECTED_ENV_NAMES = new Set([
+  'PATH',
+  'PATHEXT',
+  'COMSPEC',
+  'SYSTEMROOT',
+  'SYSTEMDRIVE',
+  'WINDIR',
+  'OS',
+  'TEMP',
+  'TMP',
+  'USERPROFILE',
+  'USERNAME',
+  'USERDOMAIN',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'PROGRAMDATA',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'PSMODULEPATH',
+]);
+
+function isProtectedEnvName(name: string): boolean {
+  return PROTECTED_ENV_NAMES.has(name.trim().toUpperCase());
+}
+
 export const CleanPurgeTab: React.FC = () => {
   const language = useUIStore((s) => s.language);
   const isRtl = language === 'ar';
@@ -77,33 +123,148 @@ export const CleanPurgeTab: React.FC = () => {
   const [selectedRegKeys, setSelectedRegKeys] = useState<string[]>([]);
   const [selectedEnvVars, setSelectedEnvVars] = useState<string[]>([]);
   const [createBackupSnapshot, setCreateBackupSnapshot] = useState(true);
+  const [backupOutputDir, setBackupOutputDir] = useState('');
+
+  // Batch Multi-Select Purge state
+  const [batchSelectedIds, setBatchSelectedIds] = useState<Set<string>>(() => new Set());
+  const [batchFootprints, setBatchFootprints] = useState<Record<string, AppFootprint>>({});
+  const [batchInspecting, setBatchInspecting] = useState(false);
+  const [batchConfirmOpen, setBatchConfirmOpen] = useState(false);
+  const [batchResult, setBatchResult] = useState<BatchPurgeResult | null>(null);
+  const batchSeqRef = useRef(0);
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [purgeResult, setPurgeResult] = useState<PurgeResult | null>(null);
+  const [forceRefreshing, setForceRefreshing] = useState(false);
+
+  const settingsQuery = useQuery({
+    queryKey: ['pack', 'settings'],
+    queryFn: async () => (await cloneboxApi.getAppSettings()) ?? null,
+    staleTime: CATALOG_STALE_TIME_MS,
+    retry: false,
+  });
 
   const {
     data: installedApps = [],
     isLoading: appsLoading,
+    isFetching: appsFetching,
     error: appsError,
     refetch: refetchApps,
   } = useQuery({
-    queryKey: ['installed-apps'],
-    queryFn: () => cloneboxApi.scanInstalledApps(),
+    queryKey: INSTALLED_APPS_QUERY_KEY,
+    queryFn: () => fetchInstalledAppsCatalog(queryClient, false),
+    staleTime: CATALOG_STALE_TIME_MS,
     retry: 1,
   });
 
+  const catalogMetaQuery = useQuery<CatalogScanMeta | null>({
+    queryKey: CATALOG_META_QUERY_KEY,
+    queryFn: () =>
+      queryClient.getQueryData<CatalogScanMeta>(CATALOG_META_QUERY_KEY) ?? null,
+    enabled: false,
+  });
+
+  const catalogMeta = catalogMetaQuery.data;
+  const vaultDir = settingsQuery.data?.vaultDir || '';
+
   const filteredApps = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    if (!q) return installedApps.slice(0, 60);
-    return installedApps
-      .filter(
-        (a) =>
-          a.name.toLowerCase().includes(q) ||
-          a.publisher.toLowerCase().includes(q) ||
-          a.installLocation.toLowerCase().includes(q)
-      )
-      .slice(0, 60);
+    if (!q) return installedApps;
+    return installedApps.filter(
+      (a) =>
+        a.name.toLowerCase().includes(q) ||
+        a.publisher.toLowerCase().includes(q) ||
+        a.installLocation.toLowerCase().includes(q) ||
+        a.id.toLowerCase().includes(q)
+    );
   }, [installedApps, searchTerm]);
+
+  const batchSelectedApps = useMemo(
+    () => installedApps.filter((a) => batchSelectedIds.has(a.id)),
+    [installedApps, batchSelectedIds]
+  );
+
+  // Inspect footprints whenever 2+ apps are selected for batch purge
+  useEffect(() => {
+    const ids = Array.from(batchSelectedIds);
+    if (ids.length < 2) {
+      setBatchInspecting(false);
+      return;
+    }
+    const missing = ids.filter((id) => !batchFootprints[id]);
+    if (missing.length === 0) return;
+
+    const seq = ++batchSeqRef.current;
+    setBatchInspecting(true);
+    void cloneboxApi
+      .inspectAppFootprint({ appIds: missing })
+      .then((fps) => {
+        if (seq !== batchSeqRef.current) return;
+        setBatchFootprints((prev) => {
+          const next = { ...prev };
+          for (const fp of fps ?? []) {
+            next[fp.appId] = fp;
+          }
+          return next;
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (seq === batchSeqRef.current) setBatchInspecting(false);
+      });
+  }, [batchSelectedIds, batchFootprints]);
+
+  const handleRefreshApps = async () => {
+    setForceRefreshing(true);
+    try {
+      await refreshInstalledAppsCatalog(queryClient);
+    } catch {
+      await refetchApps();
+    } finally {
+      setForceRefreshing(false);
+    }
+  };
+
+  const toggleBatchSelect = (appId: string) => {
+    setBatchResult(null);
+    setBatchSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(appId)) next.delete(appId);
+      else next.add(appId);
+      return next;
+    });
+  };
+
+  const handleSelectAllFiltered = () => {
+    setBatchResult(null);
+    setBatchSelectedIds((prev) => {
+      const next = new Set(prev);
+      const allSelected =
+        filteredApps.length > 0 && filteredApps.every((a) => next.has(a.id));
+      if (allSelected) {
+        for (const a of filteredApps) next.delete(a.id);
+      } else {
+        for (const a of filteredApps) next.add(a.id);
+      }
+      return next;
+    });
+  };
+
+  const handleBrowseBackupDir = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: backupOutputDir || vaultDir || undefined,
+      });
+      if (typeof picked === 'string' && picked.trim()) {
+        setBackupOutputDir(picked.trim());
+      }
+    } catch {
+      // Cancelled
+    }
+  };
 
   const handlePickApp = async (app: InstalledApp) => {
     const seq = ++inspectSeqRef.current;
@@ -134,7 +295,9 @@ export const CleanPurgeTab: React.FC = () => {
         setSelectedMemoryPaths(fp.memoryItems.map((m) => m.path));
         setSelectedCachePaths(fp.cachePaths.map((c) => c.path));
         setSelectedRegKeys(fp.registryKeys.map((r) => `${r.hive}\\${r.keyPath}`));
-        setSelectedEnvVars(fp.envVars.map((e) => e.name));
+        setSelectedEnvVars(
+          fp.envVars.map((e) => e.name).filter((name) => !isProtectedEnvName(name))
+        );
       } else {
         setPurgeInstallDir(Boolean(app.installLocation));
         setSelectedMemoryPaths([]);
@@ -210,6 +373,7 @@ export const CleanPurgeTab: React.FC = () => {
       const installLoc = purgeInstallDir
         ? footprint?.installLocation || selectedApp.installLocation || undefined
         : undefined;
+      const cleanBackupDir = backupOutputDir.trim() || undefined;
       return cloneboxApi.purgeApp({
         config: {
           appId: selectedApp.id,
@@ -219,6 +383,8 @@ export const CleanPurgeTab: React.FC = () => {
           registryKeys: selectedRegKeys,
           envVarNames: selectedEnvVars,
           createBackupSnapshot,
+          ...(cleanBackupDir ? { backupOutputDir: cleanBackupDir } : {}),
+          useVaultBackup: !cleanBackupDir,
         },
       });
     },
@@ -227,7 +393,8 @@ export const CleanPurgeTab: React.FC = () => {
       setPurgeResult(res);
       void queryClient.invalidateQueries({ queryKey: ['system-drives'] });
       void queryClient.invalidateQueries({ queryKey: ['activity-logs'] });
-      void queryClient.invalidateQueries({ queryKey: ['installed-apps'] });
+      void queryClient.invalidateQueries({ queryKey: INSTALLED_APPS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: ['clonebox-vault-packages'] });
       if (res.success) {
         addToast({
           title: isRtl ? 'تم الحذف النظيف بنجاح' : 'Clean Purge Completed',
@@ -274,6 +441,108 @@ export const CleanPurgeTab: React.FC = () => {
     },
   });
 
+  const batchTargetsSummary = useMemo(() => {
+    let totalBytes = 0;
+    const allPaths: string[] = [];
+    const allRegKeys: string[] = [];
+    const cleanBackupDir = backupOutputDir.trim() || undefined;
+    const appConfigs: PurgeConfig[] = batchSelectedApps.map((app) => {
+      const fp = batchFootprints[app.id];
+      const installLocation = fp?.installLocation || app.installLocation || undefined;
+      const memoryPaths = fp?.memoryItems.map((m) => m.path) ?? [];
+      const cachePaths = fp?.cachePaths.map((c) => c.path) ?? [];
+      const registryKeys = fp
+        ? fp.registryKeys.map((r) => `${r.hive}\\${r.keyPath}`)
+        : app.registryKey
+          ? [app.registryKey]
+          : [];
+      const envVarNames = (fp?.envVars.map((e) => e.name) ?? []).filter(
+        (name) => !isProtectedEnvName(name)
+      );
+      totalBytes += fp?.totalSizeBytes ?? (app.estimatedSizeBytes || 0);
+      if (installLocation) allPaths.push(installLocation);
+      allPaths.push(...memoryPaths, ...cachePaths);
+      allRegKeys.push(...registryKeys);
+      return {
+        appId: app.id,
+        installLocation,
+        memoryPaths,
+        cachePaths,
+        registryKeys,
+        envVarNames,
+        createBackupSnapshot,
+        ...(cleanBackupDir ? { backupOutputDir: cleanBackupDir } : {}),
+        useVaultBackup: !cleanBackupDir,
+      };
+    });
+    return {
+      totalBytes,
+      requiresAdmin: pathRequiresAdmin(allPaths, allRegKeys),
+      appConfigs,
+    };
+  }, [batchSelectedApps, batchFootprints, backupOutputDir, createBackupSnapshot]);
+
+  const batchPurgeMutation = useMutation({
+    mutationFn: () => {
+      if (batchTargetsSummary.appConfigs.length === 0) {
+        throw new Error('No apps selected for batch purge');
+      }
+      const cleanBackupDir = backupOutputDir.trim() || undefined;
+      return cloneboxApi.purgeAppsBatch({
+        config: {
+          apps: batchTargetsSummary.appConfigs,
+          ...(cleanBackupDir ? { backupOutputDir: cleanBackupDir } : {}),
+          createBackupSnapshot,
+        },
+      });
+    },
+    onSuccess: (res) => {
+      setBatchConfirmOpen(false);
+      setBatchResult(res);
+      void queryClient.invalidateQueries({ queryKey: ['system-drives'] });
+      void queryClient.invalidateQueries({ queryKey: ['activity-logs'] });
+      void queryClient.invalidateQueries({ queryKey: INSTALLED_APPS_QUERY_KEY });
+      void queryClient.invalidateQueries({ queryKey: ['clonebox-vault-packages'] });
+      if (res.success) {
+        setBatchSelectedIds(new Set());
+        addToast({
+          title: isRtl ? 'تم الحذف النظيف الجماعي بنجاح' : 'Batch Clean Purge Completed',
+          description: isRtl
+            ? `تم تحرير ${formatBytes(res.totalFreedBytes, true)}.`
+            : `Freed ${formatBytes(res.totalFreedBytes, false)}.`,
+          variant: 'success',
+        });
+      } else {
+        addToast({
+          title: isAdminRequiredError(res.error)
+            ? isRtl
+              ? 'يتطلب الحذف صلاحيات المسؤول (UAC)'
+              : 'Administrator Privileges Required (UAC)'
+            : isRtl
+              ? 'تعذر إكمال بعض عناصر الحذف الجماعي'
+              : 'Batch Clean Purge Partial/Failed',
+          description: res.error || '',
+          variant: 'danger',
+        });
+      }
+    },
+    onError: (err) => {
+      setBatchConfirmOpen(false);
+      const msg = err instanceof Error ? err.message : String(err);
+      setBatchResult({
+        success: false,
+        results: [],
+        totalFreedBytes: 0,
+        error: msg,
+      });
+      addToast({
+        title: isRtl ? 'خطأ في الحذف الجماعي' : 'Batch Purge Error',
+        description: msg,
+        variant: 'danger',
+      });
+    },
+  });
+
   const footprintMatchesSelected =
     Boolean(selectedApp) && (!footprint || footprint.appId === selectedApp!.id);
 
@@ -313,15 +582,65 @@ export const CleanPurgeTab: React.FC = () => {
                 : 'Clean Purge inspects runtime files, AppData memory remnants, caches, registry keys, and ENV vars.'}
             </p>
           </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void refetchApps()}
-            loading={appsLoading}
-          >
-            {!appsLoading && <RefreshCw className="w-3.5 h-3.5" />}
-            <span>{isRtl ? 'تحديث القائمة' : 'Refresh Apps'}</span>
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {catalogMeta && (
+              <Badge
+                variant={catalogMeta.fromCache ? 'neutral' : 'success'}
+                className="text-[10px] tabular-nums"
+              >
+                {catalogMeta.fromCache
+                  ? isRtl
+                    ? `مخزن مؤقت • ${catalogMeta.lastScanMs}ms`
+                    : `Cached • ${catalogMeta.lastScanMs}ms`
+                  : isRtl
+                    ? `محدّث • ${catalogMeta.lastScanMs}ms`
+                    : `Fresh • ${catalogMeta.lastScanMs}ms`}
+              </Badge>
+            )}
+            <Badge variant="neutral" className="text-[10px] tabular-nums">
+              {isRtl
+                ? `عرض ${filteredApps.length} من ${installedApps.length}`
+                : `${filteredApps.length} / ${installedApps.length}`}
+            </Badge>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleSelectAllFiltered}
+              disabled={filteredApps.length === 0}
+            >
+              <CheckSquare className="w-3.5 h-3.5" />
+              <span>
+                {isRtl
+                  ? `تحديد الكل (${filteredApps.length})`
+                  : `Select All Filtered (${filteredApps.length})`}
+              </span>
+            </Button>
+            {batchSelectedIds.size > 0 && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setBatchSelectedIds(new Set())}
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>
+                  {isRtl
+                    ? `إلغاء (${batchSelectedIds.size})`
+                    : `Clear (${batchSelectedIds.size})`}
+                </span>
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void handleRefreshApps()}
+              loading={appsLoading || appsFetching || forceRefreshing}
+            >
+              {!(appsLoading || appsFetching || forceRefreshing) && (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>{isRtl ? 'تحديث القائمة' : 'Refresh Apps'}</span>
+            </Button>
+          </div>
         </div>
 
         <div className="relative">
@@ -348,40 +667,243 @@ export const CleanPurgeTab: React.FC = () => {
             ))}
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pe-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-72 overflow-y-auto pe-1">
             {filteredApps.map((app) => {
               const active = selectedApp?.id === app.id;
+              const isBatchChecked = batchSelectedIds.has(app.id);
               return (
-                <button
+                <div
                   key={app.id}
-                  type="button"
-                  onClick={() => void handlePickApp(app)}
-                  className={`text-start rounded-xl border p-2.5 transition-all flex items-center justify-between gap-2 min-w-0 ${
-                    active
+                  className={`rounded-xl border p-2.5 transition-all flex items-center gap-2 min-w-0 ${
+                    active || isBatchChecked
                       ? 'border-rose-500 bg-rose-500/10'
                       : 'border-[var(--surface-border,#DDE7F3)] hover:border-[var(--color-primary,#00A0FF)]/50 bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40'
                   }`}
                 >
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
-                      {app.name}
-                    </p>
-                    <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
-                      {app.publisher || app.installLocation || app.version}
-                    </p>
-                  </div>
-                  <Badge variant="neutral" className="text-[10px] shrink-0 tabular-nums">
-                    <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
-                  </Badge>
-                </button>
+                  <input
+                    type="checkbox"
+                    checked={isBatchChecked}
+                    onChange={() => toggleBatchSelect(app.id)}
+                    aria-label={
+                      isRtl
+                        ? `تحديد ${app.name} للحذف الجماعي`
+                        : `Select ${app.name} for batch purge`
+                    }
+                    className="w-4 h-4 accent-rose-500 shrink-0 cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handlePickApp(app)}
+                    className="text-start flex items-center justify-between gap-2 min-w-0 flex-1"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <p className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
+                          {app.name}
+                        </p>
+                        {app.isCustom && (
+                          <Badge variant="warning" className="text-[9px] px-1.5 py-0 shrink-0">
+                            {isRtl ? 'مضاف' : 'Custom'}
+                          </Badge>
+                        )}
+                        {app.isRunning && (
+                          <Badge variant="success" className="text-[9px] px-1.5 py-0 shrink-0">
+                            {isRtl ? 'شغال' : 'Running'}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
+                        {app.publisher || app.installLocation || app.version}
+                      </p>
+                    </div>
+                    <Badge variant="neutral" className="text-[10px] shrink-0 tabular-nums">
+                      <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
+                    </Badge>
+                  </button>
+                </div>
               );
             })}
           </div>
         )}
       </Card>
 
+      {/* Batch Multi-Select Purge Panel (when 2+ apps checked) */}
+      {batchSelectedApps.length >= 2 && (
+        <Card
+          data-testid="batch-purge-panel"
+          className="p-4 sm:p-5 space-y-4 border-rose-500/35 bg-rose-500/[0.03]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <PackageX className="w-5 h-5 text-rose-500 shrink-0" />
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-[var(--color-title,#0E284D)]">
+                  {isRtl
+                    ? `حذف نظيف جماعي لعدد ${batchSelectedApps.length} برامج`
+                    : `Batch Clean Purge (${batchSelectedApps.length} Apps Selected)`}
+                </h3>
+                <p className="text-xs text-[var(--color-muted,#475E7A)]">
+                  {isRtl ? 'إجمالي المساحة التقديرية:' : 'Total estimated space to free:'}{' '}
+                  <BidiBytes bytes={batchTargetsSummary.totalBytes} lang={language} className="font-bold" />
+                </p>
+              </div>
+            </div>
+
+            {batchInspecting && (
+              <Badge variant="primary">
+                <Sparkles className="w-3 h-3 animate-spin" />
+                <span>{isRtl ? 'جاري فحص بصمات المحدد...' : 'Inspecting selected footprints...'}</span>
+              </Badge>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {batchSelectedApps.map((app) => (
+              <Badge key={app.id} variant="neutral" className="gap-1.5 py-1">
+                <span>{app.name}</span>
+                <button
+                  type="button"
+                  onClick={() => toggleBatchSelect(app.id)}
+                  className="hover:text-rose-500"
+                  aria-label={`Remove ${app.name}`}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </Badge>
+            ))}
+          </div>
+
+          {batchTargetsSummary.requiresAdmin && !isAdmin && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/12 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2 min-w-0">
+                <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                <p className="text-xs text-amber-800 dark:text-amber-200">
+                  {isRtl
+                    ? 'تتضمن البرامج المحددة مسارات نظام محمية أو مفاتيح HKLM وتحتاج صلاحيات المسؤول.'
+                    : 'Selected apps include protected Program Files paths or HKLM keys and require Administrator privileges.'}
+                </p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                loading={isElevating}
+                onClick={() => void handleRestartAsAdmin()}
+                className="shrink-0"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>{isRtl ? 'إعادة التشغيل كمسؤول (UAC)' : 'Restart as Admin (UAC)'}</span>
+              </Button>
+            </div>
+          )}
+
+          {/* Vault .clonebox Backup Snapshot Options */}
+          <div className="rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] p-3 space-y-2.5">
+            <Switch
+              checked={createBackupSnapshot}
+              onChange={setCreateBackupSnapshot}
+              label={
+                isRtl
+                  ? 'حفظ نسخة احتياطية مجمعة بصيغة .clonebox في خزنة Box Vault قبل الحذف'
+                  : 'Package combined .clonebox Backup Snapshot into Box Vault before purging'
+              }
+              description={
+                isRtl
+                  ? `يتم تغليف البرامج المحددة معاً في حزمة واحدة داخل ${backupOutputDir.trim() || vaultDir || 'Box Vault'}، ويلغى الحذف تماماً إذا فشل التغليف.`
+                  : `Bundles all selected apps into one .clonebox archive inside ${backupOutputDir.trim() || vaultDir || 'Box Vault'}; purge aborts safely if packing fails.`
+              }
+            />
+            {createBackupSnapshot && (
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
+                <Input
+                  dir="ltr"
+                  value={backupOutputDir}
+                  onChange={(e) => setBackupOutputDir(e.target.value)}
+                  placeholder={vaultDir || (isRtl ? 'مسار الخزنة الافتراضي (Box Vault)' : 'Default Box Vault directory')}
+                  className="font-mono text-xs h-8 flex-1"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void handleBrowseBackupDir()}
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>{isRtl ? 'تغيير مجلد الحفظ' : 'Browse Folder'}</span>
+                </Button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex justify-end">
+            <Button
+              variant="danger"
+              size="md"
+              disabled={batchInspecting || batchPurgeMutation.isPending}
+              loading={batchPurgeMutation.isPending}
+              onClick={() => setBatchConfirmOpen(true)}
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>
+                {isRtl
+                  ? `حذف المحدد نظيفاً (${batchSelectedApps.length})`
+                  : `Batch Clean Purge (${batchSelectedApps.length})`}
+              </span>
+            </Button>
+          </div>
+        </Card>
+      )}
+
+      {/* Batch Purge Result */}
+      {batchResult && (
+        <Card
+          data-testid="batch-purge-result"
+          className={`p-4 space-y-3 border ${
+            batchResult.success
+              ? 'border-emerald-500/35 bg-emerald-500/10'
+              : 'border-rose-500/35 bg-rose-500/10'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CheckCircle2
+                className={`w-5 h-5 ${batchResult.success ? 'text-emerald-500' : 'text-rose-500'}`}
+              />
+              <span className="text-sm font-bold">
+                {batchResult.success
+                  ? isRtl
+                    ? `تم إتمام الحذف الجماعي وتحرير ${formatBytes(batchResult.totalFreedBytes, true)}`
+                    : `Batch Purge Complete — Freed ${formatBytes(batchResult.totalFreedBytes, false)}`
+                  : isRtl
+                    ? 'تعذر إتمام بعض عمليات الحذف الجماعي'
+                    : 'Batch Clean Purge Completed with Errors'}
+              </span>
+            </div>
+            <Badge variant={batchResult.success ? 'success' : 'danger'}>
+              {batchResult.results.filter((r) => r.success).length}/{batchResult.results.length}
+            </Badge>
+          </div>
+          {batchResult.backupPath && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span dir="ltr" className="font-mono text-[var(--color-muted,#475E7A)] break-all">
+                {batchResult.backupPath}
+              </span>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void cloneboxApi.openInExplorer({ path: batchResult.backupPath! })}
+              >
+                {isRtl ? 'عرض في المستكشف' : 'Show in Explorer'}
+              </Button>
+            </div>
+          )}
+          {batchResult.error && (
+            <p className="text-xs text-rose-600 dark:text-rose-400 break-words">{batchResult.error}</p>
+          )}
+        </Card>
+      )}
+
       {/* Footprint Selection */}
-      {selectedApp && (
+      {selectedApp && batchSelectedApps.length < 2 && (
         <Card className="p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
@@ -410,6 +932,24 @@ export const CleanPurgeTab: React.FC = () => {
               {inspectError}
             </div>
           )}
+
+          {(() => {
+            const portFlags = getPortabilityFlags(footprint?.portability, language);
+            if (portFlags.length === 0) return null;
+            return (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 flex flex-wrap items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                <span className="text-[11px] font-bold text-amber-800 dark:text-amber-200">
+                  {isRtl ? 'مؤشرات النظام:' : 'System Indicators:'}
+                </span>
+                {portFlags.map((flag) => (
+                  <Badge key={flag.key} variant={flag.variant} className="text-[10px]">
+                    {flag.label}
+                  </Badge>
+                ))}
+              </div>
+            );
+          })()}
 
           {/* Install Location */}
           {(footprint?.installLocation || selectedApp.installLocation) && (
@@ -661,43 +1201,66 @@ export const CleanPurgeTab: React.FC = () => {
           )}
 
           {/* Safety Snapshot Toggle & Execute */}
-          <div className="pt-3 border-t border-[var(--surface-border,#DDE7F3)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex-1 min-w-0">
-              <Switch
-                checked={createBackupSnapshot}
-                onChange={setCreateBackupSnapshot}
-                label={
-                  isRtl
-                    ? 'إنشاء نسخة احتياطية .clonebox قبل الحذف (موصى به)'
-                    : 'Create .clonebox Backup Snapshot before purging (Recommended)'
+          <div className="pt-3 border-t border-[var(--surface-border,#DDE7F3)] flex flex-col gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex-1 min-w-0">
+                <Switch
+                  checked={createBackupSnapshot}
+                  onChange={setCreateBackupSnapshot}
+                  label={
+                    isRtl
+                      ? 'إنشاء نسخة احتياطية .clonebox حقيقية في Box Vault قبل الحذف (موصى به)'
+                      : 'Create real .clonebox Vault Backup Snapshot before purging (Recommended)'
+                  }
+                  description={
+                    isRtl
+                      ? `يتم التغليف داخل ${backupOutputDir.trim() || vaultDir || 'Box Vault'}، ويُمنع الحذف إذا فشل إنشاء النسخة الاحتياطية.`
+                      : `Packs into ${backupOutputDir.trim() || vaultDir || 'Box Vault'} before deleting anything; purge aborts if backup fails.`
+                  }
+                />
+              </div>
+
+              <Button
+                variant="danger"
+                size="md"
+                disabled={
+                  isInspecting ||
+                  !footprintMatchesSelected ||
+                  totalSelectedTargets === 0 ||
+                  purgeMutation.isPending
                 }
-                description={
-                  isRtl
-                    ? 'يحفظ الحزمة في خزنة Box Vault للرجوع إليها عند الحاجة.'
-                    : 'Saves an instant recovery snapshot inside your Box Vault before deletion.'
-                }
-              />
+                loading={purgeMutation.isPending}
+                onClick={() => {
+                  if (!isInspecting && footprintMatchesSelected) {
+                    setConfirmOpen(true);
+                  }
+                }}
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>{isRtl ? 'تنفيذ الحذف النظيف' : 'Run Clean Purge'}</span>
+              </Button>
             </div>
 
-            <Button
-              variant="danger"
-              size="md"
-              disabled={
-                isInspecting ||
-                !footprintMatchesSelected ||
-                totalSelectedTargets === 0 ||
-                purgeMutation.isPending
-              }
-              loading={purgeMutation.isPending}
-              onClick={() => {
-                if (!isInspecting && footprintMatchesSelected) {
-                  setConfirmOpen(true);
-                }
-              }}
-            >
-              <Trash2 className="w-4 h-4" />
-              <span>{isRtl ? 'تنفيذ الحذف النظيف' : 'Run Clean Purge'}</span>
-            </Button>
+            {createBackupSnapshot && (
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <Input
+                  dir="ltr"
+                  value={backupOutputDir}
+                  onChange={(e) => setBackupOutputDir(e.target.value)}
+                  placeholder={vaultDir || (isRtl ? 'مجلد Box Vault الافتراضي' : 'Default Box Vault directory')}
+                  className="font-mono text-xs h-8 flex-1"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void handleBrowseBackupDir()}
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>{isRtl ? 'تغيير مجلد النسخة' : 'Browse Backup Dir'}</span>
+                </Button>
+              </div>
+            )}
           </div>
         </Card>
       )}
@@ -860,6 +1423,45 @@ export const CleanPurgeTab: React.FC = () => {
               </span>
             </div>
           )}
+        </div>
+      </Modal>
+      {/* Batch Confirmation Modal */}
+      <Modal
+        open={batchConfirmOpen}
+        onClose={() => setBatchConfirmOpen(false)}
+        title={isRtl ? 'تأكيد الحذف النظيف الجماعي' : 'Confirm Batch Clean Purge'}
+        description={
+          isRtl
+            ? `سيتم حذف ${batchSelectedApps.length} برامج وبصماتها من القرص والريجستري.`
+            : `${batchSelectedApps.length} selected apps and their footprints will be permanently removed.`
+        }
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setBatchConfirmOpen(false)}>
+              {isRtl ? 'إلغاء' : 'Cancel'}
+            </Button>
+            <Button
+              variant="danger"
+              loading={batchPurgeMutation.isPending}
+              onClick={() => batchPurgeMutation.mutate()}
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>{isRtl ? 'تأكيد الحذف الجماعي' : 'Confirm Batch Purge'}</span>
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          <p className="font-semibold">
+            {isRtl
+              ? `النسخة الاحتياطية .clonebox: ${createBackupSnapshot ? 'مفعّلة (حزمة موحدة في Box Vault)' : 'معطّلة ⚠️'}`
+              : `.clonebox Vault Backup: ${createBackupSnapshot ? 'Enabled (Single Combined Bundle)' : 'Disabled ⚠️'}`}
+          </p>
+          <ul className="list-disc list-inside space-y-0.5 text-[var(--color-muted,#475E7A)]">
+            {batchSelectedApps.map((a) => (
+              <li key={a.id}>{a.name}</li>
+            ))}
+          </ul>
         </div>
       </Modal>
     </div>

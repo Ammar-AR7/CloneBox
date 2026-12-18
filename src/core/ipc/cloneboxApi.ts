@@ -5,12 +5,17 @@ import type {
   AppFootprint,
   AppFootprintOverride,
   AppSettings,
+  BatchPurgeConfig,
+  BatchPurgeResult,
+  CatalogScanResult,
   CompressionEstimateReport,
   CustomAppEntry,
   CustomAppProbeResult,
   CustomDevStack,
   DevStack,
   DriveInfo,
+  EditPackageConfig,
+  EditPackageResult,
   FileAssociationStatus,
   HealthCheckItem,
   HealthCheckResult,
@@ -78,11 +83,28 @@ export const cloneboxApi = {
   scanInstalledApps: (): Promise<InstalledApp[]> =>
     safeInvoke<InstalledApp[]>('scan_installed_apps'),
 
+  scanInstalledAppsWithOptions: (params?: { forceRefresh?: boolean }): Promise<CatalogScanResult> =>
+    safeInvoke<CatalogScanResult>('scan_installed_apps_with_options', {
+      forceRefresh: params?.forceRefresh ?? false,
+    }),
+
   scanDevStacks: (): Promise<DevStack[]> =>
     safeInvoke<DevStack[]>('scan_dev_stacks'),
 
   inspectAppFootprint: (params: { appIds: string[] }): Promise<AppFootprint[]> =>
     safeInvoke<AppFootprint[]>('inspect_app_footprint', params),
+
+  inspectAppFootprintWithOptions: (params: {
+    appIds: string[];
+    forceRefresh?: boolean;
+  }): Promise<AppFootprint[]> =>
+    safeInvoke<AppFootprint[]>('inspect_app_footprint_with_options', {
+      appIds: params.appIds,
+      forceRefresh: params.forceRefresh ?? false,
+    }),
+
+  invalidateDiscoveryCache: (): Promise<void> =>
+    safeInvoke<void>('invalidate_discovery_cache'),
 
   addCustomDevStack: (params: { stack: CustomDevStack }): Promise<DevStack[]> =>
     safeInvoke<DevStack[]>('add_custom_dev_stack', params),
@@ -135,6 +157,9 @@ export const cloneboxApi = {
   exportSfxExe: (params: { packagePath: string; outputExePath: string }): Promise<string> =>
     safeInvoke<string>('export_sfx_exe', params),
 
+  editPackageBundle: (params: { config: EditPackageConfig }): Promise<EditPackageResult> =>
+    safeInvoke<EditPackageResult>('edit_package_bundle', params),
+
   // Restoration & Health Checks
   preflightRestore: (params: { config: RestoreConfig }): Promise<PreflightReport> =>
     safeInvoke<PreflightReport>('preflight_restore', params),
@@ -154,6 +179,9 @@ export const cloneboxApi = {
 
   purgeApp: (params: { config: PurgeConfig }): Promise<PurgeResult> =>
     safeInvoke<PurgeResult>('purge_app', params),
+
+  purgeAppsBatch: (params: { config: BatchPurgeConfig }): Promise<BatchPurgeResult> =>
+    safeInvoke<BatchPurgeResult>('purge_apps_batch', params),
 
   // Process Guard
   checkLockingProcesses: (params: { paths: string[] }): Promise<LockingProcessInfo[]> =>

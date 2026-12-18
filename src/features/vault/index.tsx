@@ -15,6 +15,7 @@ import {
   Layers,
   Lock,
   PackagePlus,
+  Pencil,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -42,11 +43,13 @@ import { InspectModal } from './components/InspectModal';
 import { VerifyReportModal } from './components/VerifyReportModal';
 import { VaultPasswordModal } from './components/VaultPasswordModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
+import { PackageEditorModal } from './components/PackageEditorModal';
 
 type VaultFilter = 'all' | 'encrypted' | 'multi_app';
 type PendingPasswordAction =
   | { kind: 'inspect'; pkg: VaultPackageSummary }
-  | { kind: 'verify'; pkg: VaultPackageSummary };
+  | { kind: 'verify'; pkg: VaultPackageSummary }
+  | { kind: 'edit'; pkg: VaultPackageSummary };
 
 const RESTORE_HANDOFF_KEY = 'clonebox:restore-handoff';
 
@@ -66,6 +69,11 @@ export const VaultPage: React.FC = () => {
 
   // Modals state
   const [inspectResult, setInspectResult] = useState<PackageInspection | null>(null);
+  const [editTarget, setEditTarget] = useState<{
+    pkg: VaultPackageSummary;
+    inspection: PackageInspection;
+    password?: string;
+  } | null>(null);
   const [verifyResult, setVerifyResult] = useState<VerifyPackageResult | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<VaultPackageSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -181,6 +189,51 @@ export const VaultPage: React.FC = () => {
       const msg = err instanceof Error ? err.message : String(err);
       if (isPasswordErrorMessage(msg)) {
         setPendingAction({ kind: 'inspect', pkg });
+        setPasswordError(isPasswordRetry ? txt.passwordModal.wrongPassword : null);
+      } else {
+        addToast({
+          title: t.common.error,
+          description: msg,
+          variant: 'danger',
+        });
+      }
+    } finally {
+      setBusyAction(null);
+      setPasswordLoading(false);
+    }
+  };
+
+  const runEdit = async (pkg: VaultPackageSummary, password?: string) => {
+    const isPasswordRetry = password !== undefined;
+    if (isPasswordRetry) {
+      setPasswordLoading(true);
+    } else {
+      setBusyAction({ path: pkg.path, kind: 'edit' });
+    }
+
+    try {
+      const pwdToUse = password ?? cachedPasswords[pkg.path];
+      const res = await cloneboxApi.inspectPackage({
+        path: pkg.path,
+        password: pwdToUse || undefined,
+      });
+
+      if (res.requiresPassword || !res.manifest) {
+        setPendingAction({ kind: 'edit', pkg });
+        setPasswordError(isPasswordRetry ? txt.passwordModal.wrongPassword : null);
+        return;
+      }
+
+      if (pwdToUse) {
+        setCachedPasswords((prev) => ({ ...prev, [pkg.path]: pwdToUse }));
+      }
+      setPendingAction(null);
+      setPasswordError(null);
+      setEditTarget({ pkg, inspection: res, password: pwdToUse });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isPasswordErrorMessage(msg)) {
+        setPendingAction({ kind: 'edit', pkg });
         setPasswordError(isPasswordRetry ? txt.passwordModal.wrongPassword : null);
       } else {
         addToast({
@@ -478,6 +531,8 @@ export const VaultPage: React.FC = () => {
           {filteredPackages.map((pkg) => {
             const isInspecting =
               busyAction?.path === pkg.path && busyAction.kind === 'inspect';
+            const isEditing =
+              busyAction?.path === pkg.path && busyAction.kind === 'edit';
             const isVerifying =
               busyAction?.path === pkg.path && busyAction.kind === 'verify';
             const isExportingSfx =
@@ -585,6 +640,16 @@ export const VaultPage: React.FC = () => {
                     <Button
                       size="sm"
                       variant="outline"
+                      loading={isEditing}
+                      onClick={() => void runEdit(pkg)}
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      {txt.card.actions.edit}
+                    </Button>
+
+                    <Button
+                      size="sm"
+                      variant="outline"
                       loading={isVerifying}
                       onClick={() => void runVerify(pkg)}
                     >
@@ -665,6 +730,8 @@ export const VaultPage: React.FC = () => {
           if (!pendingAction) return;
           if (pendingAction.kind === 'inspect') {
             void runInspect(pendingAction.pkg, pwd);
+          } else if (pendingAction.kind === 'edit') {
+            void runEdit(pendingAction.pkg, pwd);
           } else {
             void runVerify(pendingAction.pkg, pwd);
           }
@@ -673,6 +740,16 @@ export const VaultPage: React.FC = () => {
           setPendingAction(null);
           setPasswordError(null);
         }}
+      />
+
+      {/* Incremental Package Editor Modal */}
+      <PackageEditorModal
+        open={Boolean(editTarget)}
+        language={language}
+        pkg={editTarget?.pkg ?? null}
+        inspection={editTarget?.inspection ?? null}
+        initialPassword={editTarget?.password}
+        onClose={() => setEditTarget(null)}
       />
 
       {/* Delete Confirmation Modal */}

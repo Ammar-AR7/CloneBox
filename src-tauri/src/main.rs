@@ -73,10 +73,33 @@ fn hide_to_tray(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn write_structured_crash_log(event_kind: &str, details: &str) {
+    let log_path = std::env::temp_dir().join("clonebox_crash.log");
+    let ts = chrono::Utc::now().to_rfc3339();
+    let payload = format!(
+        "{{\"timestamp\":\"{}\",\"appVersion\":\"{}\",\"kind\":\"{}\",\"details\":{}}}\n",
+        ts,
+        env!("CARGO_PKG_VERSION"),
+        event_kind,
+        serde_json::to_string(details).unwrap_or_else(|_| "\"<unserializable>\"".to_string())
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        let _ = f.write_all(payload.as_bytes());
+    }
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
-        let log_path = std::env::temp_dir().join("clonebox_crash.log");
-        let _ = std::fs::write(log_path, format!("PANIC: {:?}\n", info));
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = format!("{} @ {}", info, loc);
+        write_structured_crash_log("panic", &msg);
     }));
 
     #[cfg(target_os = "windows")]
@@ -146,8 +169,11 @@ fn main() {
         ))
         .invoke_handler(tauri::generate_handler![
             discovery::scan_installed_apps,
+            discovery::scan_installed_apps_with_options,
             discovery::scan_dev_stacks,
             discovery::inspect_app_footprint,
+            discovery::inspect_app_footprint_with_options,
+            discovery::invalidate_discovery_cache,
             discovery::add_custom_dev_stack,
             discovery::remove_custom_dev_stack,
             discovery::probe_custom_app_source,
@@ -160,12 +186,14 @@ fn main() {
             archive::inspect_package,
             archive::verify_package_integrity,
             archive::export_sfx_exe,
+            archive::edit_package_bundle,
             archive::preflight_restore,
             archive::restore_bundle,
             archive::health_check_stack,
             archive::cancel_job,
             mover::move_local_app,
             mover::purge_app,
+            mover::purge_apps_batch,
             process_guard::check_locking_processes,
             process_guard::terminate_processes,
             vault::list_vault_packages,
@@ -297,10 +325,7 @@ fn main() {
             }
 
             if let Err(e) = tray_builder.build(app) {
-                let _ = std::fs::write(
-                    std::env::temp_dir().join("clonebox_tray_err.log"),
-                    format!("Tray build error: {:?}", e),
-                );
+                write_structured_crash_log("tray_build_error", &format!("{:?}", e));
             }
 
             Ok(())
@@ -309,10 +334,7 @@ fn main() {
     let app = match builder.build(tauri::generate_context!()) {
         Ok(app) => app,
         Err(e) => {
-            let _ = std::fs::write(
-                std::env::temp_dir().join("clonebox_build_err.log"),
-                format!("App build error: {:?}", e),
-            );
+            write_structured_crash_log("app_build_error", &format!("{:?}", e));
             return;
         }
     };

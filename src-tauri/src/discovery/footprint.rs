@@ -1,7 +1,7 @@
 use crate::models::{
-    AppCategory, AppFootprint, AppFootprintOverride, CustomAppEntry, CustomAppProbeResult,
-    DevStack, EnvVarEntry, HeavyDirInfo, InstalledApp, MemorySubItem, RegistryEntry,
-    RelocationSafety, ShortcutEntry,
+    AppCategory, AppFootprint, AppFootprintOverride, ConfidenceLevel, CustomAppEntry,
+    CustomAppProbeResult, DevStack, EnvVarEntry, HeavyDirInfo, InstalledApp, MemorySubItem,
+    PortabilityAssessment, PortabilityWarning, RegistryEntry, RelocationSafety, ShortcutEntry,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -605,6 +605,7 @@ pub struct DiscoveryRoots {
     pub documents: Vec<PathBuf>,
     pub public_documents: Option<PathBuf>,
     pub steam_userdata_roots: Vec<PathBuf>,
+    pub common_files_dirs: Vec<PathBuf>,
 }
 
 #[cfg(target_os = "windows")]
@@ -732,6 +733,19 @@ impl DiscoveryRoots {
             );
         }
 
+        let mut common_files_dirs: Vec<PathBuf> = Vec::new();
+        for cf_env in ["CommonProgramFiles", "CommonProgramFiles(x86)"] {
+            if let Ok(cf) = std::env::var(cf_env) {
+                push_unique_dir(&mut common_files_dirs, PathBuf::from(cf));
+            }
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            push_unique_dir(&mut common_files_dirs, PathBuf::from(pf).join("Common Files"));
+        }
+        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+            push_unique_dir(&mut common_files_dirs, PathBuf::from(pf86).join("Common Files"));
+        }
+
         Self {
             appdata,
             localappdata,
@@ -741,14 +755,21 @@ impl DiscoveryRoots {
             documents,
             public_documents,
             steam_userdata_roots,
+            common_files_dirs,
         }
     }
+}
+
+fn default_selected_for_confidence(conf: ConfidenceLevel) -> bool {
+    !matches!(conf, ConfidenceLevel::Possible)
 }
 
 fn process_unreal_saved_subdir(
     saved_dir: &Path,
     root_label: &str,
     cand_label: &str,
+    conf: ConfidenceLevel,
+    reason_prefix: &str,
     memory_items: &mut Vec<MemorySubItem>,
     cache_paths: &mut Vec<HeavyDirInfo>,
     subkey_counts: &mut HashMap<String, usize>,
@@ -758,6 +779,7 @@ fn process_unreal_saved_subdir(
         Ok(e) => e,
         Err(_) => return,
     };
+    let sel = default_selected_for_confidence(conf);
 
     for entry in entries.flatten() {
         let child = entry.path();
@@ -780,6 +802,8 @@ fn process_unreal_saved_subdir(
                 safety: RelocationSafety::Relocatable,
                 env_var_name: None,
                 description: Some(format!("Unreal {} cache directory", root_label)),
+                confidence: Some(conf),
+                reason: Some(format!("{} (Unreal Saved/{})", reason_prefix, child_name)),
             });
         } else if lower == "savegames" || lower == "config" {
             covered.push(child.clone());
@@ -800,7 +824,9 @@ fn process_unreal_saved_subdir(
                 label: format!("{}/Saved/{} ({})", cand_label, child_name, root_label),
                 path: child.to_string_lossy().to_string(),
                 size_bytes: dir_size_safe(&child),
-                selected_by_default: true,
+                selected_by_default: sel,
+                confidence: Some(conf),
+                reason: Some(format!("{} (Unreal Saved/{})", reason_prefix, child_name)),
             });
         }
     }
@@ -821,12 +847,130 @@ fn process_unreal_saved_subdir(
                 label: format!("{}/Saved ({})", cand_label, root_label),
                 path: saved_dir.to_string_lossy().to_string(),
                 size_bytes: rem,
-                selected_by_default: true,
+                selected_by_default: sel,
+                confidence: Some(conf),
+                reason: Some(format!("{} (Unreal Saved)", reason_prefix)),
             });
         }
     }
 }
 
+fn ingest_matched_app_dir(
+    candidate_path: &Path,
+    root_label: &str,
+    cand_label: &str,
+    conf: ConfidenceLevel,
+    reason: &str,
+    memory_items: &mut Vec<MemorySubItem>,
+    cache_paths: &mut Vec<HeavyDirInfo>,
+    seen_paths: &mut HashSet<String>,
+    subkey_counts: &mut HashMap<String, usize>,
+) {
+    if !candidate_path.is_dir()
+        || is_broad_system_root(candidate_path)
+        || is_reparse_point(candidate_path)
+    {
+        return;
+    }
+    let norm = normalize_path_lower(candidate_path);
+    if norm.is_empty() || !seen_paths.insert(norm) {
+        return;
+    }
+
+    let sel = default_selected_for_confidence(conf);
+    let mut covered_children: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(candidate_path) {
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if !child.is_dir() || is_reparse_point(&child) {
+                continue;
+            }
+            let child_name = entry.file_name().to_string_lossy().to_string();
+            let lower_child = child_name.to_ascii_lowercase();
+            if is_cache_folder_name(&child_name) {
+                covered_children.push(child.clone());
+                let sz = dir_size_safe(&child);
+                let cache_id = format!(
+                    "cache_{}_{}",
+                    root_label.to_ascii_lowercase(),
+                    super::registry::make_app_id(&child_name)
+                );
+                cache_paths.push(HeavyDirInfo {
+                    id: cache_id,
+                    label: format!("{} ({})", child_name, root_label),
+                    path: child.to_string_lossy().to_string(),
+                    size_bytes: sz,
+                    safety: RelocationSafety::Relocatable,
+                    env_var_name: None,
+                    description: Some(format!("{} cache directory", root_label)),
+                    confidence: Some(conf),
+                    reason: Some(format!("{} ({})", reason, child_name)),
+                });
+            } else if lower_child == "saved" {
+                covered_children.push(child.clone());
+                process_unreal_saved_subdir(
+                    &child,
+                    root_label,
+                    cand_label,
+                    conf,
+                    reason,
+                    memory_items,
+                    cache_paths,
+                    subkey_counts,
+                );
+            } else if lower_child.contains("setting")
+                || lower_child.contains("config")
+                || lower_child.contains("extension")
+                || lower_child.contains("profile")
+                || lower_child.contains("save")
+                || lower_child == "user"
+                || lower_child == "data"
+            {
+                covered_children.push(child.clone());
+                let (base_sub, label, _) = classify_memory_subkey_label(&child_name);
+                let idx = subkey_counts.entry(base_sub.clone()).or_insert(0);
+                *idx += 1;
+                let subkey = if *idx == 1 {
+                    base_sub
+                } else {
+                    format!("{}_{}", base_sub, root_label)
+                };
+                memory_items.push(MemorySubItem {
+                    subkey,
+                    label: format!("{} [{}]", label, root_label),
+                    path: child.to_string_lossy().to_string(),
+                    size_bytes: dir_size_safe(&child),
+                    selected_by_default: sel,
+                    confidence: Some(conf),
+                    reason: Some(format!("{} ({})", reason, child_name)),
+                });
+            }
+        }
+    }
+
+    if covered_children.is_empty() || has_uncovered_entries(candidate_path, &covered_children) {
+        let remaining_bytes = dir_size_excluding_children(candidate_path, &covered_children);
+        let base_sub = format!("Data_{}", root_label);
+        let idx = subkey_counts.entry(base_sub.clone()).or_insert(0);
+        *idx += 1;
+        let subkey = if *idx == 1 {
+            base_sub
+        } else {
+            format!("Data_{}_{}", root_label, idx)
+        };
+        memory_items.push(MemorySubItem {
+            subkey,
+            label: format!("{} ({})", cand_label, root_label),
+            path: candidate_path.to_string_lossy().to_string(),
+            size_bytes: remaining_bytes,
+            selected_by_default: sel,
+            confidence: Some(conf),
+            reason: Some(reason.to_string()),
+        });
+    }
+}
+
+#[cfg(test)]
 fn scan_appdata_layers_in_roots(
     base_roots: Vec<(&str, PathBuf)>,
     app_name: &str,
@@ -844,113 +988,33 @@ fn scan_appdata_layers_in_roots(
         }
         for cand in &candidates {
             let candidate_path = root_dir.join(cand);
-            if !candidate_path.is_dir()
-                || is_broad_system_root(&candidate_path)
-                || is_reparse_point(&candidate_path)
-            {
-                continue;
-            }
-            let norm = candidate_path
-                .to_string_lossy()
-                .replace('/', "\\")
-                .to_ascii_lowercase();
-            if !seen_paths.insert(norm) {
-                continue;
-            }
-
-            // Separate cache, Unreal `Saved/*`, & explicit granular folders, while preserving
-            // ALL root files (e.g. db.sqlite, settings.ini) and remaining subdirectories.
-            let mut covered_children: Vec<PathBuf> = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(&candidate_path) {
-                for entry in entries.flatten() {
-                    let child = entry.path();
-                    if !child.is_dir() || is_reparse_point(&child) {
-                        continue;
-                    }
-                    let child_name = entry.file_name().to_string_lossy().to_string();
-                    let lower_child = child_name.to_ascii_lowercase();
-                    if is_cache_folder_name(&child_name) {
-                        covered_children.push(child.clone());
-                        let sz = dir_size_safe(&child);
-                        let cache_id = format!(
-                            "cache_{}_{}",
-                            root_label.to_ascii_lowercase(),
-                            super::registry::make_app_id(&child_name)
-                        );
-                        cache_paths.push(HeavyDirInfo {
-                            id: cache_id,
-                            label: format!("{} ({})", child_name, root_label),
-                            path: child.to_string_lossy().to_string(),
-                            size_bytes: sz,
-                            safety: RelocationSafety::Relocatable,
-                            env_var_name: None,
-                            description: Some(format!("{} cache directory", root_label)),
-                        });
-                    } else if lower_child == "saved" {
-                        covered_children.push(child.clone());
-                        process_unreal_saved_subdir(
-                            &child,
-                            root_label,
-                            cand,
-                            memory_items,
-                            cache_paths,
-                            &mut subkey_counts,
-                        );
-                    } else if lower_child.contains("setting")
-                        || lower_child.contains("config")
-                        || lower_child.contains("extension")
-                        || lower_child.contains("profile")
-                        || lower_child.contains("save")
-                        || lower_child == "user"
-                        || lower_child == "data"
-                    {
-                        covered_children.push(child.clone());
-                        let (base_sub, label, sel) = classify_memory_subkey_label(&child_name);
-                        let idx = subkey_counts.entry(base_sub.clone()).or_insert(0);
-                        *idx += 1;
-                        let subkey = if *idx == 1 {
-                            base_sub
-                        } else {
-                            format!("{}_{}", base_sub, root_label)
-                        };
-                        memory_items.push(MemorySubItem {
-                            subkey,
-                            label: format!("{} [{}]", label, root_label),
-                            path: child.to_string_lossy().to_string(),
-                            size_bytes: dir_size_safe(&child),
-                            selected_by_default: sel,
-                        });
-                    }
-                }
-            }
-
-            if covered_children.is_empty() || has_uncovered_entries(&candidate_path, &covered_children) {
-                let remaining_bytes =
-                    dir_size_excluding_children(&candidate_path, &covered_children);
-                let base_sub = format!("Data_{}", root_label);
-                let idx = subkey_counts.entry(base_sub.clone()).or_insert(0);
-                *idx += 1;
-                let subkey = if *idx == 1 {
-                    base_sub
-                } else {
-                    format!("Data_{}_{}", root_label, idx)
-                };
-                memory_items.push(MemorySubItem {
-                    subkey,
-                    label: format!("{} ({})", cand, root_label),
-                    path: candidate_path.to_string_lossy().to_string(),
-                    size_bytes: remaining_bytes,
-                    selected_by_default: true,
-                });
-            }
+            let conf = if cand.contains('\\') && !publisher.trim().is_empty() {
+                ConfidenceLevel::Confirmed
+            } else {
+                ConfidenceLevel::Probable
+            };
+            let reason = format!("AppData {} folder match ({})", root_label, cand);
+            ingest_matched_app_dir(
+                &candidate_path,
+                root_label,
+                cand,
+                conf,
+                &reason,
+                memory_items,
+                cache_paths,
+                seen_paths,
+                &mut subkey_counts,
+            );
         }
     }
 }
 
-fn try_add_memory_dir(
+fn try_add_memory_dir_with_confidence(
     path: &Path,
     subkey: String,
     label: String,
+    conf: ConfidenceLevel,
+    reason: String,
     memory_items: &mut Vec<MemorySubItem>,
     seen_paths: &mut HashSet<String>,
 ) {
@@ -970,7 +1034,9 @@ fn try_add_memory_dir(
         label,
         path: path.to_string_lossy().to_string(),
         size_bytes,
-        selected_by_default: true,
+        selected_by_default: default_selected_for_confidence(conf),
+        confidence: Some(conf),
+        reason: Some(reason),
     });
 }
 
@@ -1057,11 +1123,306 @@ fn scan_in_folder_game_saves(
             path: dir_path.to_string_lossy().to_string(),
             size_bytes: size,
             selected_by_default: true,
+            confidence: Some(ConfidenceLevel::Confirmed),
+            reason: Some(format!("In-folder save directory ({})", rel_label)),
         });
         found_paths.push(dir_path.to_path_buf());
     }
 
     found_paths
+}
+
+fn is_broad_vendor_dir_name(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "microsoft"
+            | "windows"
+            | "packages"
+            | "temp"
+            | "tmp"
+            | "cache"
+            | "crashdumps"
+            | "d3dscache"
+            | "squirreltemp"
+            | "programs"
+            | "common files"
+            | "internet explorer"
+            | "windows defender"
+            | "connecteddevicesplatform"
+            | "comms"
+            | "diagnostics"
+            | "licensing"
+            | "assembly"
+            | "winsxs"
+            | "installer"
+            | "nvidia"
+            | "nvidia corporation"
+            | "amd"
+            | "intel"
+            | "realtek"
+            | "system32"
+            | "syswow64"
+    )
+}
+
+fn collect_exact_match_tokens(app_name: &str, extra_aliases: &[String]) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let clean_name = app_name.trim();
+    let short_name = clean_name
+        .split(&['(', '['][..])
+        .next()
+        .unwrap_or(clean_name)
+        .trim();
+    let no_spaces: String = short_name.chars().filter(|c| !c.is_whitespace()).collect();
+    for t in [clean_name, short_name, no_spaces.as_str()] {
+        if t.len() >= 3 && !tokens.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            tokens.push(t.to_ascii_lowercase());
+        }
+    }
+    for alias in extra_aliases {
+        let t = alias.trim();
+        if t.len() >= 3 && !tokens.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            tokens.push(t.to_ascii_lowercase());
+        }
+    }
+    tokens
+}
+
+fn scan_vendor_nested_2level(
+    roots_list: &[(&str, PathBuf)],
+    match_tokens: &[String],
+    is_appdata_style: bool,
+    memory_items: &mut Vec<MemorySubItem>,
+    cache_paths: &mut Vec<HeavyDirInfo>,
+    seen_paths: &mut HashSet<String>,
+    subkey_counts: &mut HashMap<String, usize>,
+) {
+    if match_tokens.is_empty() {
+        return;
+    }
+    for (root_label, root_dir) in roots_list {
+        if !root_dir.is_dir() {
+            continue;
+        }
+        let Ok(vendor_entries) = std::fs::read_dir(root_dir) else {
+            continue;
+        };
+        for vendor_ent in vendor_entries.flatten() {
+            let vendor_path = vendor_ent.path();
+            if !vendor_path.is_dir() || is_reparse_point(&vendor_path) {
+                continue;
+            }
+            let vendor_name = vendor_ent.file_name().to_string_lossy().to_string();
+            let vendor_lower = vendor_name.to_ascii_lowercase();
+            if is_broad_vendor_dir_name(&vendor_lower) {
+                continue;
+            }
+
+            let Ok(app_entries) = std::fs::read_dir(&vendor_path) else {
+                continue;
+            };
+            for app_ent in app_entries.flatten() {
+                let app_path = app_ent.path();
+                if !app_path.is_dir() || is_reparse_point(&app_path) {
+                    continue;
+                }
+                let app_dir_name = app_ent.file_name().to_string_lossy().to_string();
+                let app_lower = app_dir_name.to_ascii_lowercase();
+                let exact = match_tokens.iter().any(|t| *t == app_lower);
+                let fuzzy = !exact
+                    && app_lower.len() >= 5
+                    && match_tokens
+                        .iter()
+                        .any(|t| t.len() >= 5 && (app_lower.contains(t) || t.contains(&app_lower)));
+                if !exact && !fuzzy {
+                    continue;
+                }
+
+                let (conf, reason) = if exact {
+                    (
+                        ConfidenceLevel::Probable,
+                        format!(
+                            "2-level vendor folder match ({}\\{} in {})",
+                            vendor_name, app_dir_name, root_label
+                        ),
+                    )
+                } else {
+                    (
+                        ConfidenceLevel::Possible,
+                        format!(
+                            "Possible 2-level vendor folder match ({}\\{} in {})",
+                            vendor_name, app_dir_name, root_label
+                        ),
+                    )
+                };
+
+                let label = format!("{}\\{}", vendor_name, app_dir_name);
+                if is_appdata_style {
+                    ingest_matched_app_dir(
+                        &app_path,
+                        root_label,
+                        &label,
+                        conf,
+                        &reason,
+                        memory_items,
+                        cache_paths,
+                        seen_paths,
+                        subkey_counts,
+                    );
+                } else {
+                    let idx = subkey_counts.entry(root_label.to_string()).or_insert(0);
+                    *idx += 1;
+                    let subkey = if *idx == 1 {
+                        format!("{}_Vendor", root_label)
+                    } else {
+                        format!("{}_Vendor_{}", root_label, idx)
+                    };
+                    try_add_memory_dir_with_confidence(
+                        &app_path,
+                        subkey,
+                        format!("{} ({})", label, root_label),
+                        conf,
+                        reason,
+                        memory_items,
+                        seen_paths,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn scan_windows_integration_dirs(
+    roots: &DiscoveryRoots,
+    app_name: &str,
+    publisher: &str,
+    install_location: Option<&Path>,
+    match_tokens: &[String],
+    memory_items: &mut Vec<MemorySubItem>,
+    seen_paths: &mut HashSet<String>,
+) {
+    // 1. %LOCALAPPDATA%\VirtualStore (UAC redirected writes to Program Files / ProgramData)
+    if let Some(ref local) = roots.localappdata {
+        let vstore = local.join("VirtualStore");
+        if vstore.is_dir() {
+            // Mirror relative path from install_location (e.g. C:\Program Files\App -> VirtualStore\Program Files\App)
+            if let Some(inst) = install_location {
+                let inst_str = inst.to_string_lossy().replace('/', "\\");
+                if let Some(rest) = inst_str.get(3..) {
+                    let mirrored = vstore.join(rest);
+                    try_add_memory_dir_with_confidence(
+                        &mirrored,
+                        "VirtualStore_Install".to_string(),
+                        format!("VirtualStore ({})", rest),
+                        ConfidenceLevel::Confirmed,
+                        "Windows UAC VirtualStore mirror of install directory".to_string(),
+                        memory_items,
+                        seen_paths,
+                    );
+                }
+            }
+            // Scan VirtualStore\Program Files*, VirtualStore\ProgramData for app/vendor folders
+            let vstore_bases = [
+                vstore.join("Program Files"),
+                vstore.join("Program Files (x86)"),
+                vstore.join("ProgramData"),
+            ];
+            let mut vs_idx = 0usize;
+            for base in vstore_bases {
+                if !base.is_dir() {
+                    continue;
+                }
+                let Ok(entries) = std::fs::read_dir(&base) else {
+                    continue;
+                };
+                for ent in entries.flatten() {
+                    let direct = ent.path();
+                    if !direct.is_dir() {
+                        continue;
+                    }
+                    let dir_name = ent.file_name().to_string_lossy().to_string();
+                    let dir_lower = dir_name.to_ascii_lowercase();
+                    if match_tokens.iter().any(|tok| *tok == dir_lower) {
+                        vs_idx += 1;
+                        let subkey = if vs_idx == 1 {
+                            "VirtualStore".to_string()
+                        } else {
+                            format!("VirtualStore_{}", vs_idx)
+                        };
+                        try_add_memory_dir_with_confidence(
+                            &direct,
+                            subkey,
+                            format!("VirtualStore ({})", dir_name),
+                            ConfidenceLevel::Probable,
+                            "Windows UAC VirtualStore app folder".to_string(),
+                            memory_items,
+                            seen_paths,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. C:\Program Files\Common Files\<Vendor|App>
+    let mut cf_idx = 0usize;
+    let candidates = candidate_folder_names(app_name, publisher);
+    for cf_dir in &roots.common_files_dirs {
+        if !cf_dir.is_dir() {
+            continue;
+        }
+        for cand in &candidates {
+            let p = cf_dir.join(cand);
+            if p.is_dir() {
+                cf_idx += 1;
+                try_add_memory_dir_with_confidence(
+                    &p,
+                    format!("CommonFiles_{}", cf_idx),
+                    format!("Common Files ({})", cand),
+                    ConfidenceLevel::Probable,
+                    "Shared app folder in Program Files\\Common Files".to_string(),
+                    memory_items,
+                    seen_paths,
+                );
+            }
+        }
+        for tok in match_tokens {
+            let p = cf_dir.join(tok);
+            if p.is_dir() {
+                cf_idx += 1;
+                try_add_memory_dir_with_confidence(
+                    &p,
+                    format!("CommonFiles_{}", cf_idx),
+                    format!("Common Files ({})", tok),
+                    ConfidenceLevel::Probable,
+                    "Shared app folder in Program Files\\Common Files".to_string(),
+                    memory_items,
+                    seen_paths,
+                );
+            }
+        }
+        let pub_short = publisher
+            .split(&[',', '('][..])
+            .next()
+            .unwrap_or(publisher)
+            .trim();
+        let pub_lower = pub_short.to_ascii_lowercase();
+        if pub_short.len() >= 4 && !is_broad_vendor_dir_name(&pub_lower) {
+            let p = cf_dir.join(pub_short);
+            if p.is_dir() {
+                cf_idx += 1;
+                try_add_memory_dir_with_confidence(
+                    &p,
+                    format!("CommonFilesVendor_{}", cf_idx),
+                    format!("Common Files Vendor ({})", pub_short),
+                    ConfidenceLevel::Possible,
+                    "Shared vendor folder in Program Files\\Common Files".to_string(),
+                    memory_items,
+                    seen_paths,
+                );
+            }
+        }
+    }
 }
 
 pub fn scan_deep_layers_in_roots(
@@ -1074,6 +1435,205 @@ pub fn scan_deep_layers_in_roots(
     cache_paths: &mut Vec<HeavyDirInfo>,
     seen_paths: &mut HashSet<String>,
 ) -> Vec<PathBuf> {
+    let mut explicit_reg = Vec::new();
+    scan_deep_layers_with_meta(
+        roots,
+        app_name,
+        publisher,
+        install_location,
+        steam_app_id,
+        &[],
+        memory_items,
+        cache_paths,
+        seen_paths,
+        &mut explicit_reg,
+    )
+}
+
+pub fn scan_deep_layers_with_meta(
+    roots: &DiscoveryRoots,
+    app_name: &str,
+    publisher: &str,
+    install_location: Option<&Path>,
+    steam_app_id: Option<&str>,
+    extra_aliases: &[String],
+    memory_items: &mut Vec<MemorySubItem>,
+    cache_paths: &mut Vec<HeavyDirInfo>,
+    seen_paths: &mut HashSet<String>,
+    explicit_registry_keys: &mut Vec<(String, String)>,
+) -> Vec<PathBuf> {
+    let mut subkey_counts: HashMap<String, usize> = HashMap::new();
+    let mut effective_publisher = publisher.to_string();
+
+    // 1. Engine-specific metadata discovery from install_location (Unity, Unreal, Electron, Godot)
+    if let Some(inst) = install_location {
+        // 1a. Unity app.info / globalgamemanagers
+        if let Some(unity) = parse_unity_app_info(inst, Some(app_name)) {
+            if effective_publisher.trim().is_empty() {
+                effective_publisher = unity.company_name.clone();
+            }
+            if let Some(ref locallow) = roots.locallow {
+                let save_dir = locallow.join(&unity.company_name).join(&unity.product_name);
+                ingest_matched_app_dir(
+                    &save_dir,
+                    "LocalLow",
+                    &format!("{}\\{}", unity.company_name, unity.product_name),
+                    ConfidenceLevel::Confirmed,
+                    &format!(
+                        "Unity {} ({}\\{})",
+                        unity.source, unity.company_name, unity.product_name
+                    ),
+                    memory_items,
+                    cache_paths,
+                    seen_paths,
+                    &mut subkey_counts,
+                );
+            }
+            explicit_registry_keys.push((
+                format!("HKCU\\Software\\{}\\{}", unity.company_name, unity.product_name),
+                format!("Unity {} registry key", unity.source),
+            ));
+        }
+
+        // 1b. Unreal Engine *.uproject / sibling project next to Engine\
+        for ue_proj in parse_unreal_project_names(inst) {
+            if let Some(ref local) = roots.localappdata {
+                let saved_dir = local.join(&ue_proj).join("Saved");
+                if saved_dir.is_dir() {
+                    let norm = normalize_path_lower(&saved_dir);
+                    if seen_paths.insert(norm) {
+                        process_unreal_saved_subdir(
+                            &saved_dir,
+                            "Local",
+                            &ue_proj,
+                            ConfidenceLevel::Confirmed,
+                            &format!("Unreal Engine project ({})", ue_proj),
+                            memory_items,
+                            cache_paths,
+                            &mut subkey_counts,
+                        );
+                    }
+                }
+            }
+            for doc_dir in &roots.documents {
+                let my_games_ue = doc_dir.join("My Games").join(&ue_proj);
+                try_add_memory_dir_with_confidence(
+                    &my_games_ue,
+                    format!("MyGames_UE_{}", super::registry::make_app_id(&ue_proj)),
+                    format!("{} (My Games)", ue_proj),
+                    ConfidenceLevel::Probable,
+                    format!("Unreal Engine My Games folder ({})", ue_proj),
+                    memory_items,
+                    seen_paths,
+                );
+            }
+        }
+
+        // 1c. Electron / Chromium package.json / app.asar
+        if let Some(elec) = parse_electron_app_info(inst) {
+            let mut elec_names: Vec<String> = Vec::new();
+            if let Some(n) = elec.name {
+                elec_names.push(n);
+            }
+            if let Some(pn) = elec.product_name {
+                if !elec_names.iter().any(|x| x.eq_ignore_ascii_case(&pn)) {
+                    elec_names.push(pn);
+                }
+            }
+            for en in elec_names {
+                if let Some(ref roaming) = roots.appdata {
+                    ingest_matched_app_dir(
+                        &roaming.join(&en),
+                        "Roaming",
+                        &en,
+                        ConfidenceLevel::Confirmed,
+                        &format!("Electron package.json ({})", en),
+                        memory_items,
+                        cache_paths,
+                        seen_paths,
+                        &mut subkey_counts,
+                    );
+                }
+                if let Some(ref local) = roots.localappdata {
+                    ingest_matched_app_dir(
+                        &local.join(&en),
+                        "Local",
+                        &en,
+                        ConfidenceLevel::Confirmed,
+                        &format!("Electron package.json ({})", en),
+                        memory_items,
+                        cache_paths,
+                        seen_paths,
+                        &mut subkey_counts,
+                    );
+                }
+            }
+        }
+
+        // 1d. Godot (*.pck / project.godot)
+        if let Some(godot_proj) = detect_godot_project_name(inst) {
+            for (lbl, path) in
+                super::games_db::godot_save_candidates(app_name, Some(&godot_proj), roots)
+            {
+                try_add_memory_dir_with_confidence(
+                    &path,
+                    format!("Godot_{}", super::registry::make_app_id(&lbl)),
+                    format!("Godot app_userdata ({})", lbl),
+                    ConfidenceLevel::Confirmed,
+                    format!("Godot project save directory ({})", lbl),
+                    memory_items,
+                    seen_paths,
+                );
+            }
+        }
+    }
+
+    // 2. Curated offline Games DB (PCGamingWiki / Ludusavi-style)
+    for rule in super::games_db::lookup_game_saves(steam_app_id, app_name) {
+        for tmpl in rule.save_paths {
+            for (root_label, resolved_path) in super::games_db::resolve_save_template(tmpl, roots)
+            {
+                if !resolved_path.is_dir() {
+                    continue;
+                }
+                let leaf = resolved_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(app_name);
+                if matches!(root_label, "Roaming" | "Local" | "LocalLow" | "ProgramData") {
+                    ingest_matched_app_dir(
+                        &resolved_path,
+                        root_label,
+                        leaf,
+                        ConfidenceLevel::Confirmed,
+                        "Curated games save database match",
+                        memory_items,
+                        cache_paths,
+                        seen_paths,
+                        &mut subkey_counts,
+                    );
+                } else {
+                    try_add_memory_dir_with_confidence(
+                        &resolved_path,
+                        format!("GamesDB_{}", super::registry::make_app_id(leaf)),
+                        format!("{} ({})", leaf, root_label),
+                        ConfidenceLevel::Confirmed,
+                        "Curated games save database match".to_string(),
+                        memory_items,
+                        seen_paths,
+                    );
+                }
+            }
+        }
+        for rk in rule.registry_keys {
+            explicit_registry_keys.push((
+                rk.to_string(),
+                "Curated games database registry key".to_string(),
+            ));
+        }
+    }
+
+    // 3. Direct AppData / ProgramData candidate matches (including PE aliases like `sqlitebrowser`)
     let mut base_roots: Vec<(&str, PathBuf)> = Vec::new();
     if let Some(ref r) = roots.appdata {
         base_roots.push(("Roaming", r.clone()));
@@ -1087,16 +1647,53 @@ pub fn scan_deep_layers_in_roots(
     if let Some(ref pd) = roots.programdata {
         base_roots.push(("ProgramData", pd.clone()));
     }
-    scan_appdata_layers_in_roots(
-        base_roots,
-        app_name,
-        publisher,
-        memory_items,
-        cache_paths,
-        seen_paths,
-    );
 
-    // Windows Saved Games, Documents, My Games, and Public Documents candidate folders
+    let mut direct_candidates = candidate_folder_names(app_name, &effective_publisher);
+    for alias in extra_aliases {
+        let trimmed = alias.trim();
+        if trimmed.len() >= 3
+            && !direct_candidates
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(trimmed))
+        {
+            direct_candidates.push(trimmed.to_string());
+        }
+    }
+
+    for (root_label, root_dir) in &base_roots {
+        if !root_dir.is_dir() {
+            continue;
+        }
+        for cand in &direct_candidates {
+            let candidate_path = root_dir.join(cand);
+            let conf = if cand.contains('\\') && !effective_publisher.trim().is_empty() {
+                ConfidenceLevel::Confirmed
+            } else {
+                ConfidenceLevel::Probable
+            };
+            let reason = if extra_aliases
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(cand))
+            {
+                format!("PE metadata alias match ({} in {})", cand, root_label)
+            } else {
+                format!("AppData {} folder match ({})", root_label, cand)
+            };
+            ingest_matched_app_dir(
+                &candidate_path,
+                root_label,
+                cand,
+                conf,
+                &reason,
+                memory_items,
+                cache_paths,
+                seen_paths,
+                &mut subkey_counts,
+            );
+        }
+    }
+
+    // 4. Windows Saved Games, Documents, My Games, and Public Documents candidate folders
     let mut doc_roots: Vec<(&str, PathBuf)> = Vec::new();
     if let Some(ref sg) = roots.saved_games {
         doc_roots.push(("SavedGames", sg.clone()));
@@ -1112,13 +1709,12 @@ pub fn scan_deep_layers_in_roots(
         doc_roots.push(("PublicDocs", pub_docs.clone()));
     }
 
-    let candidates = candidate_folder_names(app_name, publisher);
     let mut doc_idx = 0usize;
-    for (root_label, root_dir) in doc_roots {
+    for (root_label, root_dir) in &doc_roots {
         if !root_dir.is_dir() {
             continue;
         }
-        for cand in &candidates {
+        for cand in &direct_candidates {
             let candidate_path = root_dir.join(cand);
             doc_idx += 1;
             let subkey = if doc_idx == 1 {
@@ -1126,17 +1722,51 @@ pub fn scan_deep_layers_in_roots(
             } else {
                 format!("{}_{}", root_label, doc_idx)
             };
-            try_add_memory_dir(
+            try_add_memory_dir_with_confidence(
                 &candidate_path,
                 subkey,
                 format!("{} ({})", cand, root_label),
+                ConfidenceLevel::Probable,
+                format!("{} folder match ({})", root_label, cand),
                 memory_items,
                 seen_paths,
             );
         }
     }
 
-    // Scene / Emulator / Steam userdata save locations keyed by Steam AppID
+    // 5. 2-level vendor-nested scan (<Root>\<Vendor>\<App>) across AppData & Documents roots
+    let match_tokens = collect_exact_match_tokens(app_name, extra_aliases);
+    scan_vendor_nested_2level(
+        &base_roots,
+        &match_tokens,
+        true,
+        memory_items,
+        cache_paths,
+        seen_paths,
+        &mut subkey_counts,
+    );
+    scan_vendor_nested_2level(
+        &doc_roots,
+        &match_tokens,
+        false,
+        memory_items,
+        cache_paths,
+        seen_paths,
+        &mut subkey_counts,
+    );
+
+    // 6. Windows integration paths (VirtualStore & Program Files\Common Files)
+    scan_windows_integration_dirs(
+        roots,
+        app_name,
+        &effective_publisher,
+        install_location,
+        &match_tokens,
+        memory_items,
+        seen_paths,
+    );
+
+    // 7. Scene / Emulator / Steam userdata save locations keyed by Steam AppID
     if let Some(app_id_num) = steam_app_id.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(ref roaming) = roots.appdata {
             let roaming_emu_roots = [
@@ -1148,10 +1778,12 @@ pub fn scan_deep_layers_in_roots(
                 ("OnlineFixSaves", "OnlineFix Saves", roaming.join("OnlineFix").join(app_id_num)),
             ];
             for (sub, lbl, path) in roaming_emu_roots {
-                try_add_memory_dir(
+                try_add_memory_dir_with_confidence(
                     &path,
                     sub.to_string(),
                     format!("{} ({})", lbl, app_id_num),
+                    ConfidenceLevel::Confirmed,
+                    format!("Steam AppID {} save directory ({})", app_id_num, lbl),
                     memory_items,
                     seen_paths,
                 );
@@ -1173,10 +1805,12 @@ pub fn scan_deep_layers_in_roots(
                 ));
             }
             for (sub, lbl, path) in pub_emu_roots {
-                try_add_memory_dir(
+                try_add_memory_dir_with_confidence(
                     &path,
                     sub.to_string(),
                     format!("{} ({})", lbl, app_id_num),
+                    ConfidenceLevel::Confirmed,
+                    format!("Steam AppID {} save directory ({})", app_id_num, lbl),
                     memory_items,
                     seen_paths,
                 );
@@ -1192,10 +1826,12 @@ pub fn scan_deep_layers_in_roots(
                     }
                     let steam_id3 = entry.file_name().to_string_lossy().to_string();
                     let save_dir = steam_user_dir.join(app_id_num);
-                    try_add_memory_dir(
+                    try_add_memory_dir_with_confidence(
                         &save_dir,
                         format!("SteamCloudSaves_{}", steam_id3),
                         format!("Steam Userdata {} ({})", steam_id3, app_id_num),
+                        ConfidenceLevel::Confirmed,
+                        format!("Steam userdata folder for AppID {}", app_id_num),
                         memory_items,
                         seen_paths,
                     );
@@ -1234,14 +1870,23 @@ fn match_env_vars_for_target(
 
     all_env
         .iter()
-        .filter(|ev| {
+        .filter_map(|ev| {
             if recipe_env_names
                 .iter()
                 .any(|n| n.eq_ignore_ascii_case(&ev.name))
             {
-                return true;
+                return Some(ev.clone());
             }
             if let Some(ref inst) = inst_lower {
+                if ev.name.eq_ignore_ascii_case("PATH") {
+                    let scoped = super::registry::filter_matching_path_segments(&ev.value, inst);
+                    if !scoped.is_empty() {
+                        let mut cloned = ev.clone();
+                        cloned.value = scoped;
+                        return Some(cloned);
+                    }
+                    return None;
+                }
                 let segments = ev.value.split(';');
                 for seg in segments {
                     let seg_norm = seg
@@ -1251,16 +1896,18 @@ fn match_env_vars_for_target(
                         .trim_end_matches('\\')
                         .to_ascii_lowercase();
                     if !seg_norm.is_empty() && path_starts_with_dir(&seg_norm, inst) {
-                        return true;
+                        return Some(ev.clone());
                     }
                 }
             }
-            if short_name.len() >= 4 && ev.name.to_ascii_lowercase().contains(&short_name) {
-                return true;
+            if short_name.len() >= 4
+                && !super::registry::is_protected_env_var(&ev.name)
+                && ev.name.to_ascii_lowercase().contains(&short_name)
+            {
+                return Some(ev.clone());
             }
-            false
+            None
         })
-        .cloned()
         .collect()
 }
 
@@ -1423,6 +2070,8 @@ pub fn apply_footprint_override(
                     safety: RelocationSafety::Relocatable,
                     env_var_name: None,
                     description: Some("User-added cache path".to_string()),
+                    confidence: Some(ConfidenceLevel::Confirmed),
+                    reason: Some("User-configured cache path".to_string()),
                 };
                 fp.cache_paths.push(info.clone());
                 if !fp
@@ -1455,6 +2104,8 @@ pub fn apply_footprint_override(
                 path: trimmed_path.to_string(),
                 size_bytes,
                 selected_by_default: true,
+                confidence: Some(ConfidenceLevel::Confirmed),
+                reason: Some("User-configured memory path".to_string()),
             });
         }
     }
@@ -1472,6 +2123,8 @@ pub fn apply_footprint_override(
                         key_path: sub.clone(),
                         value_count: 0,
                         tokenized_path: Some(format!("{}\\{}", hive, sub)),
+                        confidence: Some(ConfidenceLevel::Confirmed),
+                        reason: Some("User-configured extra registry key".to_string()),
                     });
                 }
             }
@@ -1507,6 +2160,473 @@ pub struct PeVersionMeta {
     pub product_name: Option<String>,
     pub company_name: Option<String>,
     pub file_version: Option<String>,
+    pub internal_name: Option<String>,
+    pub original_filename: Option<String>,
+    pub file_description: Option<String>,
+}
+
+/// Extracts folder/registry alias names from PE version metadata and executable filename
+/// (e.g. `sqlitebrowser` from `InternalName`/`OriginalFilename` for `DB Browser for SQLite`).
+pub fn extract_pe_alias_names(pe: &PeVersionMeta, exe_path: Option<&Path>) -> Vec<String> {
+    let mut aliases: Vec<String> = Vec::new();
+    let is_generic = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.len() < 3
+            || matches!(
+                lower.as_str(),
+                "setup"
+                    | "install"
+                    | "installer"
+                    | "uninstall"
+                    | "unins000"
+                    | "launcher"
+                    | "bootstrapper"
+                    | "main"
+                    | "app"
+                    | "client"
+                    | "game"
+                    | "updater"
+                    | "update"
+                    | "unityplayer"
+            )
+    };
+    let mut push_alias = |raw: &str| {
+        let mut s = raw.trim().to_string();
+        for ext in [".exe", ".dll", ".EXE", ".DLL"] {
+            if let Some(stripped) = s.strip_suffix(ext) {
+                s = stripped.trim().to_string();
+                break;
+            }
+        }
+        if !is_generic(&s) && !aliases.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+            aliases.push(s);
+        }
+    };
+
+    if let Some(ref v) = pe.internal_name {
+        push_alias(v);
+    }
+    if let Some(ref v) = pe.original_filename {
+        push_alias(v);
+    }
+    if let Some(ref v) = pe.product_name {
+        push_alias(v);
+    }
+    if let Some(ref v) = pe.file_description {
+        if v.len() <= 45 {
+            push_alias(v);
+        }
+    }
+    if let Some(ep) = exe_path {
+        if let Some(stem) = ep.file_stem().and_then(|s| s.to_str()) {
+            push_alias(stem);
+        }
+    }
+    aliases
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnityAppInfo {
+    pub company_name: String,
+    pub product_name: String,
+    pub source: &'static str,
+}
+
+fn is_valid_unity_meta_str(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.len() < 2 || s.len() > 100 {
+        return false;
+    }
+    if s.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    !lower.ends_with(".dll")
+        && !lower.ends_with(".exe")
+        && !lower.ends_with(".asset")
+        && !lower.ends_with(".shader")
+        && !lower.ends_with(".cginc")
+        && !lower.ends_with(".png")
+        && !lower.ends_with(".json")
+        && !lower.ends_with(".xml")
+}
+
+fn normalize_alnum_lower(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn parse_unity_globalgamemanagers(path: &Path, hint_norm: &str) -> Option<UnityAppInfo> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(4 * 1024 * 1024).read_to_end(&mut buf).ok()?;
+    if buf.len() < 32 {
+        return None;
+    }
+
+    let read_aligned_str = |offset: usize| -> Option<(String, usize)> {
+        if offset + 4 > buf.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]]) as usize;
+        if !(2..=80).contains(&len) || offset + 4 + len > buf.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&buf[offset + 4..offset + 4 + len]).ok()?;
+        if !is_valid_unity_meta_str(s) {
+            return None;
+        }
+        let pad = (4 - (len % 4)) % 4;
+        let next = offset + 4 + len + pad;
+        if next > buf.len() {
+            return None;
+        }
+        // Verify padding bytes are zeroed
+        if buf[offset + 4 + len..next].iter().any(|&b| b != 0) {
+            return None;
+        }
+        Some((s.trim().to_string(), next))
+    };
+
+    let mut fallback_pair: Option<UnityAppInfo> = None;
+    let mut i = 0usize;
+    while i + 16 < buf.len() {
+        if let Some((company, next_off)) = read_aligned_str(i) {
+            if let Some((product, _)) = read_aligned_str(next_off) {
+                if !company.eq_ignore_ascii_case(&product) && !company.starts_with("Unity") {
+                    let prod_norm = normalize_alnum_lower(&product);
+                    if !hint_norm.is_empty() && prod_norm == hint_norm {
+                        return Some(UnityAppInfo {
+                            company_name: company,
+                            product_name: product,
+                            source: "globalgamemanagers",
+                        });
+                    }
+                    if fallback_pair.is_none()
+                        && company != "DefaultCompany"
+                        && !hint_norm.is_empty()
+                        && (prod_norm.contains(hint_norm) || hint_norm.contains(&prod_norm))
+                        && prod_norm.len() >= 4
+                    {
+                        fallback_pair = Some(UnityAppInfo {
+                            company_name: company,
+                            product_name: product,
+                            source: "globalgamemanagers",
+                        });
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+    fallback_pair
+}
+
+/// Parses Unity `<Game>_Data\app.info` (2 lines: CompanyName, ProductName) with fallback
+/// to `<Game>_Data\globalgamemanagers`.
+pub fn parse_unity_app_info(install_dir: &Path, app_name_hint: Option<&str>) -> Option<UnityAppInfo> {
+    if !install_dir.is_dir() {
+        return None;
+    }
+    let mut data_dirs: Vec<PathBuf> = Vec::new();
+    if install_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with("_data"))
+    {
+        data_dirs.push(install_dir.to_path_buf());
+    }
+    for entry in walkdir::WalkDir::new(install_dir)
+        .max_depth(2)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if entry.file_type().is_dir()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("_data")
+        {
+            data_dirs.push(entry.path().to_path_buf());
+        }
+    }
+
+    for data_dir in &data_dirs {
+        let app_info_path = data_dir.join("app.info");
+        if app_info_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&app_info_path) {
+                let clean = raw.trim_start_matches('\u{feff}');
+                let lines: Vec<String> = clean
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if lines.len() >= 2
+                    && is_valid_unity_meta_str(&lines[0])
+                    && is_valid_unity_meta_str(&lines[1])
+                {
+                    return Some(UnityAppInfo {
+                        company_name: lines[0].clone(),
+                        product_name: lines[1].clone(),
+                        source: "app.info",
+                    });
+                }
+            }
+        }
+    }
+
+    let data_stem = data_dirs.first().and_then(|d| {
+        d.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.strip_suffix("_Data").or_else(|| s.strip_suffix("_data")))
+    });
+    let hint_norm = app_name_hint
+        .or(data_stem)
+        .map(normalize_alnum_lower)
+        .unwrap_or_default();
+
+    for data_dir in &data_dirs {
+        let ggm = data_dir.join("globalgamemanagers");
+        if ggm.is_file() {
+            if let Some(info) = parse_unity_globalgamemanagers(&ggm, &hint_norm) {
+                return Some(info);
+            }
+        }
+    }
+    None
+}
+
+/// Parses Unreal Engine project names from `*.uproject`, folders next to `Engine\`,
+/// `DefaultGame.ini`, or `*-Win64-Shipping.exe` executables.
+pub fn parse_unreal_project_names(install_dir: &Path) -> Vec<String> {
+    let mut projects: Vec<String> = Vec::new();
+    let mut push_proj = |raw: &str| {
+        let s = raw.trim();
+        if s.len() >= 2
+            && !s.eq_ignore_ascii_case("engine")
+            && !projects.iter().any(|p| p.eq_ignore_ascii_case(s))
+        {
+            projects.push(s.to_string());
+        }
+    };
+
+    if !install_dir.is_dir() {
+        return projects;
+    }
+
+    let has_engine_dir = install_dir.join("Engine").is_dir();
+    if let Ok(entries) = std::fs::read_dir(install_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if p.is_file() && lower.ends_with(".uproject") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    push_proj(stem);
+                }
+            } else if p.is_dir()
+                && has_engine_dir
+                && !matches!(
+                    lower.as_str(),
+                    "engine" | "redist" | "_commonredist" | "directx" | "dotnet" | ".egstore"
+                )
+            {
+                if p.join("Content").is_dir()
+                    || p.join("Config").is_dir()
+                    || p.join("Binaries").is_dir()
+                    || p.join("Saved").is_dir()
+                {
+                    push_proj(&name);
+                }
+                let default_game_ini = p.join("Config").join("DefaultGame.ini");
+                if default_game_ini.is_file() {
+                    if let Ok(txt) = std::fs::read_to_string(&default_game_ini) {
+                        for line in txt.lines() {
+                            if let Some((k, v)) = line.split_once('=') {
+                                if k.trim().eq_ignore_ascii_case("ProjectName") {
+                                    push_proj(v.trim());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for entry in walkdir::WalkDir::new(install_dir)
+        .max_depth(3)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        let p = entry.path();
+        if entry.file_type().is_file() {
+            let fname = entry.file_name().to_string_lossy();
+            let lower = fname.to_ascii_lowercase();
+            if lower.ends_with(".uproject") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    push_proj(stem);
+                }
+            } else if lower.ends_with("-win64-shipping.exe") {
+                push_proj(&fname[..fname.len() - "-Win64-Shipping.exe".len()]);
+            } else if lower.ends_with("-win32-shipping.exe") {
+                push_proj(&fname[..fname.len() - "-Win32-Shipping.exe".len()]);
+            }
+        }
+    }
+
+    projects
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ElectronAppInfo {
+    pub name: Option<String>,
+    pub product_name: Option<String>,
+    pub is_electron: bool,
+}
+
+fn parse_electron_package_json_bytes(bytes: &[u8]) -> Option<ElectronAppInfo> {
+    let val: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let product_name = val
+        .get("productName")
+        .or_else(|| val.get("build").and_then(|b| b.get("productName")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if name.is_none() && product_name.is_none() {
+        return None;
+    }
+    Some(ElectronAppInfo {
+        name,
+        product_name,
+        is_electron: true,
+    })
+}
+
+fn read_package_json_from_asar(asar_path: &Path) -> Option<ElectronAppInfo> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(asar_path).ok()?;
+    let mut hdr_prefix = [0u8; 16];
+    file.read_exact(&mut hdr_prefix).ok()?;
+
+    let header_size = u32::from_le_bytes([hdr_prefix[4], hdr_prefix[5], hdr_prefix[6], hdr_prefix[7]]) as usize;
+    let json_len = u32::from_le_bytes([hdr_prefix[12], hdr_prefix[13], hdr_prefix[14], hdr_prefix[15]]) as usize;
+    if json_len == 0 || json_len > 8 * 1024 * 1024 || header_size < json_len + 8 {
+        return None;
+    }
+
+    let mut json_buf = vec![0u8; json_len];
+    file.read_exact(&mut json_buf).ok()?;
+    let index: serde_json::Value = serde_json::from_slice(&json_buf).ok()?;
+    let pkg_entry = index.get("files")?.get("package.json")?;
+    let size = pkg_entry.get("size")?.as_u64()? as usize;
+    if size == 0 || size > 1024 * 1024 {
+        return None;
+    }
+    let offset_u64 = match pkg_entry.get("offset")? {
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok()?,
+        serde_json::Value::Number(n) => n.as_u64()?,
+        _ => return None,
+    };
+    let data_start = 8u64.saturating_add(header_size as u64);
+    file.seek(SeekFrom::Start(data_start.saturating_add(offset_u64)))
+        .ok()?;
+    let mut pkg_bytes = vec![0u8; size];
+    file.read_exact(&mut pkg_bytes).ok()?;
+    parse_electron_package_json_bytes(&pkg_bytes)
+}
+
+/// Parses Electron/Chromium app metadata from `resources\app\package.json` or `resources\app.asar`.
+pub fn parse_electron_app_info(install_dir: &Path) -> Option<ElectronAppInfo> {
+    if !install_dir.is_dir() {
+        return None;
+    }
+    let pkg_candidates = [
+        install_dir.join("resources").join("app").join("package.json"),
+        install_dir
+            .join("resources")
+            .join("app.asar.unpacked")
+            .join("package.json"),
+    ];
+    for p in pkg_candidates {
+        if p.is_file() {
+            if let Ok(bytes) = std::fs::read(&p) {
+                if let Some(info) = parse_electron_package_json_bytes(&bytes) {
+                    return Some(info);
+                }
+            }
+        }
+    }
+    let asar_path = install_dir.join("resources").join("app.asar");
+    if asar_path.is_file() {
+        if let Some(info) = read_package_json_from_asar(&asar_path) {
+            return Some(info);
+        }
+        return Some(ElectronAppInfo {
+            name: None,
+            product_name: None,
+            is_electron: true,
+        });
+    }
+    if install_dir.join("resources").join("electron.asar").is_file()
+        || install_dir.join("chrome_100_percent.pak").is_file()
+    {
+        return Some(ElectronAppInfo {
+            name: None,
+            product_name: None,
+            is_electron: true,
+        });
+    }
+    None
+}
+
+pub fn detect_godot_project_name(install_dir: &Path) -> Option<String> {
+    if !install_dir.is_dir() {
+        return None;
+    }
+    let godot_cfg = install_dir.join("project.godot");
+    if godot_cfg.is_file() {
+        if let Ok(txt) = std::fs::read_to_string(&godot_cfg) {
+            for line in txt.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("config/name=") {
+                    let clean = rest.trim().trim_matches('"').trim();
+                    if !clean.is_empty() {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(install_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pck"))
+            {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    return Some(stem.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn clean_pe_string(raw: &str) -> Option<String> {
@@ -1621,6 +2741,15 @@ pub fn read_pe_version_info(exe_path: &Path) -> PeVersionMeta {
             }
             if meta.file_version.is_none() {
                 meta.file_version = query_str(block, &format!(r"{}\FileVersion", prefix));
+            }
+            if meta.internal_name.is_none() {
+                meta.internal_name = query_str(block, &format!(r"{}\InternalName", prefix));
+            }
+            if meta.original_filename.is_none() {
+                meta.original_filename = query_str(block, &format!(r"{}\OriginalFilename", prefix));
+            }
+            if meta.file_description.is_none() {
+                meta.file_description = query_str(block, &format!(r"{}\FileDescription", prefix));
             }
         }
         meta
@@ -2032,18 +3161,48 @@ pub fn probe_custom_app_source_with_roots(
     let install_location_str = install_dir.to_string_lossy().to_string();
 
     let pe_meta = read_pe_version_info(&primary_exe);
+    let unity_info = parse_unity_app_info(&install_dir, pe_meta.product_name.as_deref());
+    let electron_info = parse_electron_app_info(&install_dir);
+    let godot_proj = detect_godot_project_name(&install_dir);
+    let unreal_projs = parse_unreal_project_names(&install_dir);
+
     let fallback_name = install_dir
         .file_name()
         .or_else(|| primary_exe.file_stem())
         .and_then(|n| n.to_str())
         .unwrap_or("Custom App")
         .to_string();
-    let name = pe_meta.product_name.unwrap_or(fallback_name);
-    let publisher = pe_meta.company_name.unwrap_or_default();
+    let name = pe_meta
+        .product_name
+        .or_else(|| unity_info.as_ref().map(|u| u.product_name.clone()))
+        .or_else(|| {
+            electron_info
+                .as_ref()
+                .and_then(|e| e.product_name.clone().or_else(|| e.name.clone()))
+        })
+        .unwrap_or(fallback_name);
+    let publisher = pe_meta
+        .company_name
+        .or_else(|| unity_info.as_ref().map(|u| u.company_name.clone()))
+        .unwrap_or_default();
     let version = pe_meta.file_version.unwrap_or_default();
     let icon_base64 = super::icons::extract_icon_base64(&primary_exe_str, &install_location_str);
 
-    let fp_info = parse_game_fingerprints(&install_dir, &detected_exes);
+    let mut fp_info = parse_game_fingerprints(&install_dir, &detected_exes);
+    if fp_info.engine_hint.as_deref() == Some("portable") || fp_info.engine_hint.is_none() {
+        if unity_info.is_some() {
+            fp_info.engine_hint = Some("unity".to_string());
+            fp_info.is_game = true;
+        } else if !unreal_projs.is_empty() {
+            fp_info.engine_hint = Some("unreal".to_string());
+            fp_info.is_game = true;
+        } else if godot_proj.is_some() {
+            fp_info.engine_hint = Some("godot".to_string());
+            fp_info.is_game = true;
+        } else if electron_info.is_some() {
+            fp_info.engine_hint = Some("electron".to_string());
+        }
+    }
     let app_group = if fp_info.is_game {
         "games".to_string()
     } else {
@@ -2109,6 +3268,283 @@ pub fn probe_custom_app_source_with_roots(
 pub fn probe_custom_app_source_sync(source_path: &str) -> Result<CustomAppProbeResult, String> {
     let roots = DiscoveryRoots::from_system_env();
     probe_custom_app_source_with_roots(source_path, &roots)
+}
+
+fn bytes_contain_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn check_exe_dpapi_hint(exe_path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(exe_path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(6 * 1024 * 1024).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    bytes_contain_subslice(&buf, b"CryptProtectData")
+        || bytes_contain_subslice(&buf, b"CryptUnprotectData")
+}
+
+fn check_local_state_dpapi(dir: &Path) -> bool {
+    use std::io::Read;
+    for candidate in [
+        dir.join("Local State"),
+        dir.join("User Data").join("Local State"),
+    ] {
+        if candidate.is_file() {
+            if let Ok(file) = std::fs::File::open(&candidate) {
+                let mut buf = Vec::new();
+                if file.take(32 * 1024).read_to_end(&mut buf).is_ok() {
+                    let s = String::from_utf8_lossy(&buf);
+                    if s.contains("os_crypt") || s.contains("encrypted_key") || s.contains("DPAPI") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for sens in ["Login Data", "Cookies", "key4.db"] {
+        if dir.join(sens).is_file() || dir.join("Default").join(sens).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluates portability risks (DPAPI machine-bound keys, drivers/anti-cheat, Windows Services,
+/// COM/CLSID registration, UWP/WindowsApps sandboxing, MSI/VS instance bindings, and Admin elevation).
+pub fn assess_portability(
+    install_location: Option<&str>,
+    primary_exe: Option<&Path>,
+    memory_items: &[MemorySubItem],
+    registry_keys: &[RegistryEntry],
+) -> PortabilityAssessment {
+    assess_portability_with_recipe(install_location, primary_exe, memory_items, registry_keys, None)
+}
+
+/// Evaluates portability risks with optional DevStack recipe context.
+pub fn assess_portability_with_recipe(
+    install_location: Option<&str>,
+    primary_exe: Option<&Path>,
+    memory_items: &[MemorySubItem],
+    registry_keys: &[RegistryEntry],
+    recipe_id_hint: Option<&str>,
+) -> PortabilityAssessment {
+    let mut warnings: Vec<PortabilityWarning> = Vec::new();
+
+    let inst_lower = install_location
+        .map(|s| s.replace('/', "\\").to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_uwp = inst_lower.contains(r"\windowsapps\")
+        || inst_lower.contains(r"\local\packages\")
+        || registry_keys.iter().any(|r| {
+            let kp = r.key_path.to_ascii_lowercase();
+            kp.contains(r"\appx\") || kp.contains(r"\activatableclassid\")
+        });
+
+    let has_services = registry_keys.iter().any(|r| {
+        r.hive.eq_ignore_ascii_case("HKLM")
+            && r.key_path
+                .to_ascii_lowercase()
+                .starts_with(r"system\currentcontrolset\services\")
+    });
+
+    let has_com = registry_keys.iter().any(|r| {
+        let kp = r.key_path.to_ascii_lowercase();
+        kp.contains(r"\classes\clsid\") || kp.starts_with(r"software\classes\")
+    });
+
+    let mut has_drivers = false;
+    if let Some(inst) = install_location {
+        let inst_path = Path::new(inst);
+        if inst_path.is_dir() {
+            for entry in walkdir::WalkDir::new(inst_path)
+                .max_depth(3)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if entry.file_type().is_file() && fname.ends_with(".sys") {
+                    has_drivers = true;
+                    break;
+                }
+                if matches!(
+                    fname.as_str(),
+                    "easyanticheat"
+                        | "battleye"
+                        | "riot vanguard"
+                        | "gameguard"
+                        | "vgk.sys"
+                        | "winring0.sys"
+                        | "winring0x64.sys"
+                        | "mhyprot2.sys"
+                ) || fname.starts_with("easyanticheat")
+                    || fname.starts_with("battleye")
+                {
+                    has_drivers = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut has_dpapi = memory_items
+        .iter()
+        .any(|m| check_local_state_dpapi(Path::new(&m.path)));
+    if !has_dpapi {
+        if let Some(exe) = primary_exe {
+            if exe.is_file() && check_exe_dpapi_hint(exe) {
+                has_dpapi = true;
+            }
+        }
+    }
+
+    let is_msi_bound = recipe_id_hint == Some("visual_studio")
+        || inst_lower.contains(r"\microsoft visual studio\")
+        || inst_lower.contains(r"\windows kits\")
+        || registry_keys.iter().any(|r| {
+            let kp = r.key_path.to_ascii_lowercase();
+            kp.contains(r"\visualstudio\setup")
+                || kp.contains(r"\windows kits\installed roots")
+                || kp.contains(r"\visualstudio\sxs\")
+        });
+
+    let requires_admin = has_services
+        || has_drivers
+        || is_msi_bound
+        || inst_lower.contains(r"\program files\")
+        || inst_lower.contains(r"\program files (x86)\")
+        || inst_lower.contains(r"\programdata\")
+        || inst_lower.contains(r"\windows\")
+        || registry_keys
+            .iter()
+            .any(|r| r.hive.eq_ignore_ascii_case("HKLM"));
+
+    if is_msi_bound {
+        warnings.push(PortabilityWarning {
+            code: "vs_msi_instance_bound".to_string(),
+            severity: "danger".to_string(),
+            message: "Visual Studio / Windows Kits rely on Windows Installer (MSI) bindings, ProgramData\\_instances\\state.json, COM/SxS, and HKLM setup keys. Use identical-path NTFS Junctions (Admin) when moving disks locally, or Visual Studio Installer (.vsconfig) on a target PC.".to_string(),
+        });
+    }
+    if is_uwp {
+        warnings.push(PortabilityWarning {
+            code: "uwp_sandbox".to_string(),
+            severity: "high".to_string(),
+            message: "Packaged as a UWP/WindowsApps app; Microsoft Store filesystem permissions may prevent full portable copying.".to_string(),
+        });
+    }
+    if has_drivers {
+        warnings.push(PortabilityWarning {
+            code: "kernel_driver_anticheat".to_string(),
+            severity: "high".to_string(),
+            message: "Includes kernel drivers (.sys) or anti-cheat modules that require native installation and cannot migrate purely as portable files.".to_string(),
+        });
+    }
+    if has_services {
+        warnings.push(PortabilityWarning {
+            code: "windows_service".to_string(),
+            severity: "high".to_string(),
+            message: "Registers Windows Service entries tied to its install path.".to_string(),
+        });
+    }
+    if has_dpapi {
+        warnings.push(PortabilityWarning {
+            code: "dpapi_machine_bound".to_string(),
+            severity: "high".to_string(),
+            message: "Uses Windows DPAPI encryption (e.g. Chromium Local State / CryptProtectData); saved logins or tokens may require re-authentication on another PC.".to_string(),
+        });
+    }
+    if has_com {
+        warnings.push(PortabilityWarning {
+            code: "com_clsid".to_string(),
+            severity: "medium".to_string(),
+            message: "Registers COM/CLSID or ProgID entries bound to absolute file paths.".to_string(),
+        });
+    }
+    if requires_admin {
+        warnings.push(PortabilityWarning {
+            code: "requires_admin".to_string(),
+            severity: "medium".to_string(),
+            message: "Modifies machine-wide locations (Program Files / HKLM / Services) requiring Administrator rights on restore or purge.".to_string(),
+        });
+    }
+
+    let mut effective_has_services = has_services;
+    let mut effective_has_com = has_com;
+    let mut stack_tier_hint: Option<String> = None;
+
+    if let Some(rid) = recipe_id_hint {
+        let stack_port = super::recipes::assess_stack_portability(rid, install_location, &[], false);
+        effective_has_services |= stack_port.has_services;
+        effective_has_com |= stack_port.has_com;
+        stack_tier_hint = Some(stack_port.portability_tier);
+        for w in stack_port.warnings {
+            if !warnings.iter().any(|existing| existing.code == w.code) {
+                warnings.push(w);
+            }
+        }
+    }
+
+    let portability_tier = if is_uwp
+        || has_drivers
+        || is_msi_bound
+        || effective_has_services
+        || stack_tier_hint.as_deref() == Some("system_bound")
+    {
+        "system_bound".to_string()
+    } else if effective_has_com
+        || requires_admin
+        || stack_tier_hint.as_deref() == Some("relocatable_remap")
+    {
+        "relocatable_remap".to_string()
+    } else {
+        "portable".to_string()
+    };
+
+    PortabilityAssessment {
+        warnings,
+        requires_admin,
+        has_dpapi,
+        has_services: effective_has_services,
+        has_com: effective_has_com,
+        is_uwp,
+        has_drivers,
+        is_msi_bound,
+        portability_tier,
+    }
+}
+
+fn extract_exe_path_from_icon_str(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_idx = match trimmed.rfind(',') {
+        Some(idx) if trimmed[idx + 1..].trim().parse::<i32>().is_ok() => &trimmed[..idx],
+        _ => trimmed,
+    };
+    let clean = no_idx.trim().trim_matches('"').trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(clean);
+    if p.is_file()
+        && p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        Some(p)
+    } else {
+        None
+    }
 }
 
 pub fn collect_app_footprint_with_context(
@@ -2203,8 +3639,47 @@ pub fn collect_app_footprint_with_context(
                         path: hd.path.clone(),
                         size_bytes: hd.size_bytes,
                         selected_by_default: true,
+                        confidence: hd.confidence.or(Some(ConfidenceLevel::Confirmed)),
+                        reason: hd
+                            .reason
+                            .clone()
+                            .or_else(|| Some("Dev stack recipe directory".to_string())),
                     });
                 }
+            }
+        }
+    }
+
+    // Resolve primary executable & PE metadata aliases (InternalName, OriginalFilename, FileDescription)
+    let primary_exe_path: Option<PathBuf> = custom_app
+        .and_then(|c| c.executable_path.as_deref())
+        .or_else(|| matched_app.and_then(|a| a.executable_path.as_deref()))
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            matched_app
+                .map(|a| a.display_icon.as_str())
+                .and_then(extract_exe_path_from_icon_str)
+        })
+        .or_else(|| {
+            install_location
+                .as_deref()
+                .and_then(|inst| scan_exes_in_dir(Path::new(inst)).into_iter().next())
+        });
+
+    let mut pe_aliases: Vec<String> = Vec::new();
+    let mut exe_names: Vec<String> = Vec::new();
+    if let Some(ref exe_p) = primary_exe_path {
+        let pe_meta = read_pe_version_info(exe_p);
+        pe_aliases = extract_pe_alias_names(&pe_meta, Some(exe_p));
+        if let Some(fname) = exe_p.file_name().and_then(|n| n.to_str()) {
+            exe_names.push(fname.to_string());
+        }
+        if let Some(ref orig) = pe_meta.original_filename {
+            if orig.to_ascii_lowercase().ends_with(".exe")
+                && !exe_names.iter().any(|x| x.eq_ignore_ascii_case(orig))
+            {
+                exe_names.push(orig.clone());
             }
         }
     }
@@ -2218,17 +3693,44 @@ pub fn collect_app_footprint_with_context(
                 .and_then(|inst| parse_game_fingerprints(Path::new(inst), &[]).steam_app_id)
         });
 
-    // Deep scan: %APPDATA%, %LOCALAPPDATA%, %LOCALAPPDATA%Low, %PROGRAMDATA%,
-    // Saved Games, Documents, My Games, Public Documents, Scene/Emu saves, Steam userdata, In-Folder saves
-    let in_folder_save_paths = scan_deep_layers_in_roots(
+    // Deep scan: Engine parsers (Unity/Unreal/Electron/Godot), Games DB, PE aliases,
+    // 2-level vendor scan, Windows integration (VirtualStore/Common Files), Steam userdata, In-Folder saves
+    let mut explicit_registry_keys: Vec<(String, String)> = Vec::new();
+    let app_lower = app_name.to_ascii_lowercase();
+    let inst_str_lower = install_location
+        .as_deref()
+        .map(|s| s.replace('/', "\\").to_ascii_lowercase())
+        .unwrap_or_default();
+    let matched_recipe_id = matched_recipe.map(|r| r.id.as_str());
+    if matched_recipe_id == Some("visual_studio")
+        || app_lower.contains("visual studio")
+        || inst_str_lower.contains(r"\microsoft visual studio\")
+        || inst_str_lower.contains(r"\windows kits\")
+    {
+        explicit_registry_keys.push((
+            "HKLM".to_string(),
+            r"SOFTWARE\Microsoft\VisualStudio\Setup".to_string(),
+        ));
+        explicit_registry_keys.push((
+            "HKLM".to_string(),
+            r"SOFTWARE\WOW6432Node\Microsoft\VisualStudio\SxS\VS7".to_string(),
+        ));
+        explicit_registry_keys.push((
+            "HKLM".to_string(),
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots".to_string(),
+        ));
+    }
+    let in_folder_save_paths = scan_deep_layers_with_meta(
         roots,
         &app_name,
         &publisher,
         install_location.as_deref().map(Path::new),
         detected_steam_app_id.as_deref(),
+        &pe_aliases,
         &mut memory_items,
         &mut cache_paths,
         &mut seen_paths,
+        &mut explicit_registry_keys,
     );
 
     let runtime_size_bytes = install_location
@@ -2237,10 +3739,17 @@ pub fn collect_app_footprint_with_context(
         .or_else(|| matched_app.map(|a| a.estimated_size_bytes))
         .unwrap_or(0);
 
-    // Registry keys (plus custom stack explicit registry keys if present)
+    // Registry keys (Uninstall + Software + 2-level vendor + App Paths + Services + CLSID + custom stack)
     let primary_reg = matched_app.and_then(|a| a.registry_key.as_deref());
-    let mut registry_keys =
-        super::registry::find_matching_registry_keys(&app_name, &publisher, primary_reg);
+    let mut registry_keys = super::registry::find_matching_registry_keys_deep(
+        &app_name,
+        &publisher,
+        primary_reg,
+        install_location.as_deref(),
+        &exe_names,
+        &pe_aliases,
+        &explicit_registry_keys,
+    );
     let custom_match = matched_stack.and_then(|s| {
         if s.is_custom {
             crate::vault::load_settings_default()
@@ -2263,6 +3772,8 @@ pub fn collect_app_footprint_with_context(
                         key_path: sub.clone(),
                         value_count: 0,
                         tokenized_path: Some(format!("{}\\{}", hive, sub)),
+                        confidence: Some(ConfidenceLevel::Confirmed),
+                        reason: Some("Custom dev stack registry key".to_string()),
                     });
                 }
             }
@@ -2333,6 +3844,8 @@ pub fn collect_app_footprint_with_context(
             safety,
             env_var_name: None,
             description: Some("Primary application installation directory".to_string()),
+            confidence: Some(ConfidenceLevel::Confirmed),
+            reason: Some("Primary application install root".to_string()),
         });
     }
     if let Some(stack) = matched_stack {
@@ -2361,6 +3874,14 @@ pub fn collect_app_footprint_with_context(
         .saturating_add(mem_bytes)
         .saturating_add(cache_bytes);
 
+    let portability = Some(assess_portability_with_recipe(
+        install_location.as_deref(),
+        primary_exe_path.as_deref(),
+        &memory_items,
+        &registry_keys,
+        matched_recipe_id,
+    ));
+
     let mut fp = AppFootprint {
         app_id: app_id.to_string(),
         app_name,
@@ -2376,9 +3897,18 @@ pub fn collect_app_footprint_with_context(
         linked_app_ids,
         total_size_bytes,
         relocation_items,
+        portability,
     };
 
     apply_footprint_override(&mut fp, custom_app, override_cfg);
+    // Re-evaluate portability after custom path overrides (e.g. user added/removed DPAPI profile path)
+    fp.portability = Some(assess_portability_with_recipe(
+        fp.install_location.as_deref(),
+        primary_exe_path.as_deref(),
+        &fp.memory_items,
+        &fp.registry_keys,
+        matched_recipe_id,
+    ));
     Some(fp)
 }
 
@@ -2768,6 +4298,7 @@ mod tests {
             documents: vec![docs],
             public_documents: Some(pub_docs),
             steam_userdata_roots: vec![steam_userdata],
+            ..Default::default()
         };
 
         let mut memory_items = Vec::new();
@@ -2830,6 +4361,8 @@ mod tests {
                     path: auto_mem.to_string_lossy().to_string(),
                     size_bytes: 100,
                     selected_by_default: true,
+                    confidence: Some(ConfidenceLevel::Confirmed),
+                    reason: None,
                 },
                 MemorySubItem {
                     subkey: "WrongOne".to_string(),
@@ -2837,6 +4370,8 @@ mod tests {
                     path: wrong_mem.to_string_lossy().to_string(),
                     size_bytes: 200,
                     selected_by_default: true,
+                    confidence: Some(ConfidenceLevel::Probable),
+                    reason: None,
                 },
             ],
             cache_paths: Vec::new(),
@@ -2846,6 +4381,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: 1300,
             relocation_items: Vec::new(),
+            portability: None,
         };
 
         let mut edits = HashMap::new();
@@ -2868,6 +4404,261 @@ mod tests {
         assert_eq!(fp.cache_paths.len(), 1);
         assert_eq!(fp.cache_paths[0].size_bytes, 300);
         assert_eq!(fp.total_size_bytes, 1000 + 450 + 300);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unity_app_info_and_globalgamemanagers_map_locallow_without_publisher() {
+        let root = make_temp_test_dir("unity_meta");
+        let game_dir = root.join("Hollow Knight");
+        let data_dir = game_dir.join("hollow_knight_Data");
+        let locallow = root.join("LocalLow");
+        let hk_save = locallow.join("Team Cherry").join("Hollow Knight");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&hk_save).unwrap();
+        std::fs::write(game_dir.join("hollow_knight.exe"), b"MZ").unwrap();
+        std::fs::write(data_dir.join("app.info"), "Team Cherry\nHollow Knight\n").unwrap();
+        std::fs::write(hk_save.join("user1.dat"), vec![1u8; 220]).unwrap();
+
+        let roots = DiscoveryRoots {
+            locallow: Some(locallow),
+            ..Default::default()
+        };
+        let probe = probe_custom_app_source_with_roots(&game_dir.to_string_lossy(), &roots)
+            .expect("probe unity app.info");
+        assert_eq!(probe.suggested_app.publisher, "Team Cherry");
+        assert_eq!(probe.suggested_app.engine_hint.as_deref(), Some("unity"));
+        assert!(probe.preview_footprint.memory_items.iter().any(|m| {
+            m.path == hk_save.to_string_lossy()
+                && m.confidence == Some(ConfidenceLevel::Confirmed)
+                && m.selected_by_default
+        }));
+
+        // Fallback to globalgamemanagers when app.info is absent
+        std::fs::remove_file(data_dir.join("app.info")).unwrap();
+        let mut ggm = Vec::new();
+        let push_unity_str = |buf: &mut Vec<u8>, s: &str| {
+            let b = s.as_bytes();
+            buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            buf.extend_from_slice(b);
+            let pad = (4 - (b.len() % 4)) % 4;
+            buf.extend(std::iter::repeat(0u8).take(pad));
+        };
+        ggm.extend_from_slice(&[0u8; 16]);
+        push_unity_str(&mut ggm, "Team Cherry");
+        push_unity_str(&mut ggm, "Hollow Knight");
+        ggm.extend_from_slice(&[0u8; 16]);
+        std::fs::write(data_dir.join("globalgamemanagers"), &ggm).unwrap();
+
+        let ggm_info = parse_unity_app_info(&game_dir, Some("Hollow Knight")).expect("ggm fallback");
+        assert_eq!(ggm_info.company_name, "Team Cherry");
+        assert_eq!(ggm_info.product_name, "Hollow Knight");
+        assert_eq!(ggm_info.source, "globalgamemanagers");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreal_uproject_and_electron_asar_parsers_map_saves_accurately() {
+        let root = make_temp_test_dir("ue_electron");
+
+        // 1. Unreal Engine *.uproject + Engine\ sibling
+        let ue_root = root.join("CoolUEGame");
+        std::fs::create_dir_all(ue_root.join("Engine")).unwrap();
+        std::fs::create_dir_all(ue_root.join("MyProject").join("Content")).unwrap();
+        std::fs::write(
+            ue_root.join("MyProject").join("MyProject.uproject"),
+            br#"{"EngineAssociation":"5.3"}"#,
+        )
+        .unwrap();
+        let local = root.join("Local");
+        let ue_saves = local.join("MyProject").join("Saved").join("SaveGames");
+        let ue_cfg = local.join("MyProject").join("Saved").join("Config");
+        std::fs::create_dir_all(&ue_saves).unwrap();
+        std::fs::create_dir_all(&ue_cfg).unwrap();
+        std::fs::write(ue_saves.join("slot1.sav"), vec![1u8; 120]).unwrap();
+        std::fs::write(ue_cfg.join("Game.ini"), b"[Settings]").unwrap();
+
+        let projs = parse_unreal_project_names(&ue_root);
+        assert!(projs.iter().any(|p| p == "MyProject"));
+
+        // 2. Electron app.asar binary header + package.json
+        let elec_root = root.join("MyElectronApp");
+        std::fs::create_dir_all(elec_root.join("resources")).unwrap();
+        let pkg_bytes = br#"{"name":"my-electron-slug","productName":"My Electron App"}"#;
+        let idx_json = format!(
+            r#"{{"files":{{"package.json":{{"size":{},"offset":"0"}}}}}}"#,
+            pkg_bytes.len()
+        );
+        let idx_bytes = idx_json.as_bytes();
+        let json_len = idx_bytes.len() as u32;
+        let pad = (4 - (idx_bytes.len() % 4)) % 4;
+        let header_size = (8 + idx_bytes.len() + pad) as u32;
+        let mut asar = Vec::new();
+        asar.extend_from_slice(&4u32.to_le_bytes());
+        asar.extend_from_slice(&header_size.to_le_bytes());
+        asar.extend_from_slice(&(header_size - 4).to_le_bytes());
+        asar.extend_from_slice(&json_len.to_le_bytes());
+        asar.extend_from_slice(idx_bytes);
+        asar.extend(std::iter::repeat(0u8).take(pad));
+        asar.extend_from_slice(pkg_bytes);
+        std::fs::write(elec_root.join("resources").join("app.asar"), &asar).unwrap();
+
+        let elec_info = parse_electron_app_info(&elec_root).expect("electron asar");
+        assert_eq!(elec_info.name.as_deref(), Some("my-electron-slug"));
+        assert_eq!(elec_info.product_name.as_deref(), Some("My Electron App"));
+
+        let roaming = root.join("Roaming");
+        let elec_data = roaming.join("my-electron-slug");
+        std::fs::create_dir_all(&elec_data).unwrap();
+        std::fs::write(elec_data.join("config.json"), b"{}").unwrap();
+
+        let roots = DiscoveryRoots {
+            appdata: Some(roaming),
+            localappdata: Some(local),
+            ..Default::default()
+        };
+        let mut mem = Vec::new();
+        let mut cache = Vec::new();
+        let mut seen = HashSet::new();
+        let mut exp_reg = Vec::new();
+        scan_deep_layers_with_meta(
+            &roots,
+            "UnrelatedDisplayTitle",
+            "",
+            Some(&elec_root),
+            None,
+            &[],
+            &mut mem,
+            &mut cache,
+            &mut seen,
+            &mut exp_reg,
+        );
+        assert!(mem
+            .iter()
+            .any(|m| m.path == elec_data.to_string_lossy()
+                && m.confidence == Some(ConfidenceLevel::Confirmed)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vendor_nested_2level_confidence_and_portability_assessment_work() {
+        let root = make_temp_test_dir("vendor_portability");
+        let local = root.join("Local");
+        let vendor_exact = local.join("HiddenStudio").join("Nebula Notes");
+        let vendor_fuzzy = local.join("OtherVendor").join("Nebula Notes Backup");
+        let broad_ms = local.join("Microsoft").join("Nebula Notes");
+        let vstore = local
+            .join("VirtualStore")
+            .join("Program Files")
+            .join("Nebula Notes");
+        std::fs::create_dir_all(&vendor_exact).unwrap();
+        std::fs::create_dir_all(&vendor_fuzzy).unwrap();
+        std::fs::create_dir_all(&broad_ms).unwrap();
+        std::fs::create_dir_all(&vstore).unwrap();
+
+        std::fs::write(vendor_exact.join("Local State"), br#"{"os_crypt":{"encrypted_key":"DPAPIxyz"}}"#).unwrap();
+        std::fs::write(vendor_fuzzy.join("old.dat"), vec![1u8; 50]).unwrap();
+        std::fs::write(broad_ms.join("ignored.dat"), vec![1u8; 50]).unwrap();
+        std::fs::write(vstore.join("user.ini"), b"[u]").unwrap();
+
+        let inst = root.join("Program Files").join("Nebula Notes");
+        std::fs::create_dir_all(&inst).unwrap();
+        std::fs::write(inst.join("nebula.exe"), b"MZ").unwrap();
+        std::fs::write(inst.join("nebula_drv.sys"), b"SYS").unwrap();
+
+        let roots = DiscoveryRoots {
+            localappdata: Some(local),
+            ..Default::default()
+        };
+        let mut mem = Vec::new();
+        let mut cache = Vec::new();
+        let mut seen = HashSet::new();
+        let mut exp_reg = Vec::new();
+        scan_deep_layers_with_meta(
+            &roots,
+            "Nebula Notes",
+            "",
+            Some(&inst),
+            None,
+            &[],
+            &mut mem,
+            &mut cache,
+            &mut seen,
+            &mut exp_reg,
+        );
+
+        let exact_item = mem
+            .iter()
+            .find(|m| m.path == vendor_exact.to_string_lossy())
+            .expect("exact 2-level vendor match");
+        assert_eq!(exact_item.confidence, Some(ConfidenceLevel::Probable));
+        assert!(exact_item.selected_by_default);
+
+        let fuzzy_item = mem
+            .iter()
+            .find(|m| m.path == vendor_fuzzy.to_string_lossy())
+            .expect("fuzzy 2-level vendor match");
+        assert_eq!(fuzzy_item.confidence, Some(ConfidenceLevel::Possible));
+        assert!(!fuzzy_item.selected_by_default);
+
+        assert!(!mem.iter().any(|m| m.path == broad_ms.to_string_lossy()));
+        assert!(mem.iter().any(|m| m.path == vstore.to_string_lossy()));
+
+        let reg = vec![
+            RegistryEntry {
+                hive: "HKLM".to_string(),
+                key_path: r"SYSTEM\CurrentControlSet\Services\NebulaSvc".to_string(),
+                value_count: 2,
+                tokenized_path: None,
+                confidence: Some(ConfidenceLevel::Confirmed),
+                reason: None,
+            },
+            RegistryEntry {
+                hive: "HKCU".to_string(),
+                key_path: r"Software\Classes\CLSID\{11111111-1111-1111-1111-111111111111}".to_string(),
+                value_count: 1,
+                tokenized_path: None,
+                confidence: Some(ConfidenceLevel::Confirmed),
+                reason: None,
+            },
+        ];
+        let port = assess_portability(
+            Some(inst.to_string_lossy().as_ref()),
+            None,
+            &mem,
+            &reg,
+        );
+        assert!(port.has_dpapi);
+        assert!(port.has_drivers);
+        assert!(port.has_services);
+        assert!(port.has_com);
+        assert!(port.requires_admin);
+        assert!(!port.is_uwp);
+        assert!(!port.is_msi_bound);
+        assert_eq!(port.portability_tier, "system_bound");
+        assert!(port.warnings.len() >= 4);
+
+        let vs_port = assess_portability_with_recipe(
+            Some(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"),
+            None,
+            &[],
+            &[],
+            Some("visual_studio"),
+        );
+        assert!(vs_port.is_msi_bound);
+        assert!(vs_port.requires_admin);
+        assert_eq!(vs_port.portability_tier, "system_bound");
+        assert!(vs_port
+            .warnings
+            .iter()
+            .any(|w| w.code == "vs_msi_instance_bound"));
+
+        let portable = assess_portability(Some(r"D:\Games\Hollow Knight"), None, &[], &[]);
+        assert!(!portable.is_msi_bound);
+        assert_eq!(portable.portability_tier, "portable");
 
         let _ = std::fs::remove_dir_all(&root);
     }

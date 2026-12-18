@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.0.4-00A0FF?style=flat-square" alt="Version 1.0.4" />
+    <img src="https://img.shields.io/badge/Version-v1.1.0-00A0FF?style=flat-square" alt="Version 1.1.0" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-00A0FF?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Core-Tauri%20v2%20%2B%20Rust-0E284D?style=flat-square&logo=rust" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20TanStack-00A0FF?style=flat-square&logo=react" alt="React 19 + TanStack" />
@@ -63,10 +63,11 @@
 ### 1. المستكشف الذكي والفلاتر والأيقونات عالية الدقة (`Smart Discovery Engine`)
 - **فلاتر ذكية للبرامج (`Smart App Filters`):** تصفية فورية بأزرار بعدّادات حية لعرض **الشغالة الآن (`Running Now`)** مع نقطة خضراء حية، **الألعاب (`Games`)**، **برامج النظام والتعريفات (`System`)**، **أدوات التطوير (`Dev Tools`)**، **المتصفحات والوسائط (`Browsers & Media`)**، و**البرامج الضخمة (`>500MB`)**.
 - **أيقونات أوضح حتى `96×96` بكسل:** استخراج الأيقونات الحقيقية من `.png` / `.ico` (أعلى إطار دقة) وWin32 `PrivateExtractIconsW` (`96/64/48px`) مع تنعيم RGBA مسبق الضرب بألفا.
-- **21 وصفة مدمجة لبيئات التطوير + بيئات مخصصة (`Custom Dev Stacks`):**
-  - يعرض تبويب **بيئات التطوير** افتراضياً البيئات **المكتشفة فعلياً على جهازك فقط (`Detected on This PC`)** مع إمكانية التبديل لعرض كل الـ 21 بيئة المدعومة.
-  - **البيئات الـ 21 المدعومة:** `Flutter Complete Ecosystem`، `Android Studio & JDK / AVD`، `Android SDK & Gradle`، `Node.js & Node-RED`، `Python & Pip/uv`، `Rust & Cargo`، `Visual Studio Code`، `Developer Dotfiles & Terminal`، إضافةً إلى **`.NET SDK & NuGet`**، **`Java / JDK & Maven`**، **`Go (Golang)`**، **`PHP / Composer / Laragon / XAMPP`**، **`Docker Desktop & Containers`**، **`C/C++ (CMake / MinGW / MSYS2 / vcpkg)`**، **`Visual Studio IDE`**، **`JetBrains IDEs & Toolbox`**، **`Git & GitHub CLI`**، **`Cursor AI IDE`**، **`Ruby & Gems`**، **`Local DB Tools (PostgreSQL/MySQL/MongoDB)`**، و**`Game Dev Engines (Unity/Godot/Unreal)`**.
+- **21 وصفة مدمجة لبيئات التطوير + فحص ضمان النقل + بيئات مخصصة (`DevStacks & Portability Guarantees`):**
+  - يعرض تبويب **بيئات التطوير** افتراضياً البيئات **المكتشفة فعلياً على جهازك فقط (`Detected on This PC`)** مع إمكانية التبديل لعرض كل الـ 21 بيئة المدعومة، وبيان **مستوى ضمان النقل** لكل بيئة (`نقل حر 100%` | `نقل مضمون مع ربط ENV/Junction` | `مرتبط بالنظام/المثبّت MSI/WSL/Services`) مع تحذيرات واضحة لحزم مثل **Visual Studio / Windows Kits** و**Docker WSL2** وقواعد البيانات المحلية لتجنّب كسر الأدوات عند النقل أو الاستنساخ.
+  - **البيئات الـ 21 المدعومة:** `Flutter Complete Ecosystem`، `Android Studio & JDK / AVD`، `Android SDK & Gradle`، `Node.js & Node-RED`، `Python & Pip/uv`، `Rust & Cargo`، `Visual Studio Code`، `Developer Dotfiles & Terminal`، إضافةً إلى **`.NET SDK & NuGet`**، **`Java / JDK & Maven`**، **`Go (Golang)`**، **`PHP / Composer / Laragon / XAMPP`**، **`Docker Desktop & Containers`**، **`C/C++ (CMake / MinGW / MSYS2 / vcpkg)`**، **`Visual Studio IDE & Build Tools`**، **`JetBrains IDEs & Toolbox`**، **`Git & GitHub CLI`**، **`Cursor AI IDE`**، **`Ruby & Gems`**، **`Local DB Tools (PostgreSQL/MySQL/MongoDB)`**، و**`Game Dev Engines (Unity/Godot/Unreal)`**.
   - **بيئات التطوير المخصصة:** أضف أي بيئة عمل خاصة بك، عدّلها أو احذفها، انقلها بين الأقراص، أو غلّفها في `.clonebox`.
+- **تخزين مؤقت دائم وفحص بصمة عميق (`Catalog/Footprint Cache + Engine Parsers` — `v1.1.0`):** حفظ الفهرس والبصمة على القرص (`catalog_cache.json` / `footprint_cache.json`) مع Diff سريع عبر `RegQueryInfoKeyW`، وقراءة ملفات Unity (`app.info`) وUnreal وElectron (`app.asar`) وGodot وPE `InternalName` ومفاتيح `App Paths`/`Services`/`CLSID`/`VirtualStore` وقاعدة ألعاب محلية مدمجة، مع شارات الثقة (`Confirmed` / `Probable` / `Possible`) وتقييم القابلية للنقل (`DPAPI` / `UWP` / `Drivers` / `Services` / `COM` / `MSI-Bound`).
 - **تصنيف أمان نقل المسارات (`Relocation Safety`):** 🟢 آمن للنقل | 🟡 آمن مع تحديث `ENV`/الريجستري | 🔴 مثبّت في مساره.
 
 ### 2. واجهة مريحة، جلسات عمل مستمرة، وجولة تعريفية
@@ -91,7 +92,9 @@
   - **استئناف تلقائي بعد إعادة التشغيل كمسؤول (`Seamless UAC Elevation Resume` — `v1.0.3`):** عند النقر على **«إعادة التشغيل بصلاحيات المسؤول»** داخل خطوة فحص الجاهزية (`Preflight`) في معالج الاستعادة أو `CloneBox Setup` (أو في ناقل الأقراص والحذف النظيف)، يتم حفظ الحالة كاملة واستئنافها فورياً في نفس الخطوة (`Step 3`) وبكافة المسارات والاختيارات مع تشغيل `Preflight` تلقائياً دون إعادة التعيين.
   - تتعرف **خزنة الحزم (`Box Vault`)** ومعالج الاستعادة على ملفات `.exe` المستقلة (`isStandaloneSfx`) حتى بعد حذف ملف `.clonebox`.
 - **مقدّر الضغط المعايَر بالمعالج وبث ETA/% الحي:** يقيس قدرات معالجك فعلياً عبر اختبار مصغّر (`estimate_compression_profile`) ليعرض قبل بدء التغليف **الحجم المضغوط المتوقع والوقت التقريبي** لكل من `Fast (3)` و`Balanced (9)` و`Ultra (17)`، مع بث حي لنسبة الإنجاز (`%`)، نسبة الضغط، الحجم المضغوط الناتج، والوقت المتبقي (`etaSeconds`).
-- **ناقل الأقراص المحلي والحذف النظيف:** نقل البرامج ومجلدات الكاش الثقيلة بين الأقراص (`C:` ← `D:`) عبر `NTFS Directory Junction` أو تحديث الريجستري و`ENV` مع تحقق `SHA-256`، وحارس العمليات المقفولة (`Process Guard`). يتضمن **الحذف النظيف (`Clean Purge`)** حماية من التداخل السريع (`Monotonic Race Guard`) عند التبديل بين البرامج بسرعة، وفحصاً مسبقاً لصلاحيات `UAC` + رصد `[ADMIN_REQUIRED]` مع زر رفع صلاحيات بنقرة واحدة.
+- **محرر الحزم التدريجي بعد التغليف (`Incremental Package Editor` — `v1.1.0`):** عدّل أي حزمة `.clonebox` أو `.exe` ذاتي التشغيل مباشرةً من **خزنة الحزم** لإضافة أو إزالة أو استبدال طبقات الذاكرة والكاش والتشغيل والريجستري ومتغيرات البيئة (وإعادة تعيين التشفير)، مع نسخ الكتل غير المعدلة كما هي (`raw copy`) دون إعادة تغليف من الصفر.
+- **بث ملفات صفري الاستهلاك للرام + حزم `.clonebox` قابلة للاستعادة بالكامل في الحذف المتعدد (`v1.1.0`):** تقطيع الملفات الضخمة (`>= 16 MiB`) على شكل `ENTRY_TYPE_FILE_CHUNK`، حفظ الروابط الرمزية الداخلية (`ENTRY_TYPE_SYMLINK`)، التحقق بعد الفك من مكتبات PE DLL المفقودة (`VCRUNTIME140.dll` إلخ)، ودعم الحذف النظيف المتعدد (`Batch Clean Purge`) لكل البرامج دون بتر القائمة مع إنشاء نسخة `.clonebox` احتياطية كاملة في مسار مخصص أو الخزنة.
+- **ناقل الأقراص المحلي والحذف النظيف:** نقل البرامج ومجلدات الكاش الثقيلة بين الأقراص (`C:` ← `D:`) عبر `NTFS Directory Junction` أو تحديث الريجستري و`ENV` مع تحقق `SHA-256`، وحارس العمليات المقفولة (`Process Guard`). يتضمن **الحذف النظيف (`Clean Purge`)** وحماية التحديد المتعدد وفحص `UAC` + رصد `[ADMIN_REQUIRED]` مع زر رفع صلاحيات بنقرة واحدة.
 - **تكامل Windows الأصلي:** منع فتح التطبيق أكثر من مرة (`Single Instance IPC 127.0.0.1:47839`)، ربط امتداد `.clonebox`، شريط التقدم على شريط المهام (`ITaskbarList3`)، صينية النظام (`System Tray`)، إشعارات `WinRT`، والرفع الذكي لصلاحيات `UAC` مع نافذة حماية تمنع مقاطعة العمليات النشطة.
 
 > للتفاصيل المعمارية الكاملة ومواصفات الصيغة الثنائية وجدول الـ 41 أمر IPC راجع [**DOCUMENTATION.md**](DOCUMENTATION.md).

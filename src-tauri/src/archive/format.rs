@@ -27,6 +27,8 @@ pub const ENTRY_MAGIC: &[u8; 4] = b"CBXE";
 pub const ENTRY_TYPE_FILE: u8 = 0;
 pub const ENTRY_TYPE_DIR: u8 = 1;
 pub const ENTRY_TYPE_META: u8 = 2;
+pub const ENTRY_TYPE_FILE_CHUNK: u8 = 3;
+pub const ENTRY_TYPE_SYMLINK: u8 = 4;
 pub const ROOTS_META_PATH: &str = "__cbx_roots__.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +37,10 @@ pub struct ArchiveIndex {
     pub version: u32,
     pub encrypted: bool,
     pub blocks: Vec<PackageBlockInfo>,
+    #[serde(default)]
+    pub next_nonce_id: Option<u64>,
+    #[serde(default)]
+    pub min_reader_version: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -220,21 +226,94 @@ fn raw_payload_block(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Fast 64 KB probe to detect already-compressed payloads (e.g. `.pak`, `.mp4`, `.zip`, `.png`)
-/// so we don't burn CPU cycles on incompressible assets.
+/// Returns `true` if `rel_path` has a file extension known to already use high-entropy
+/// compression/container encoding (skips zlib probe/compression overhead directly into `CODEC_RAW`).
+pub fn has_incompressible_extension(rel_path: &str) -> bool {
+    let ext = std::path::Path::new(rel_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "pak"
+            | "bdt"
+            | "mp4"
+            | "bik"
+            | "wem"
+            | "bank"
+            | "zip"
+            | "7z"
+            | "png"
+            | "ogg"
+            | "webm"
+            | "rar"
+    )
+}
+
+/// Fast 3-offset probe (start/middle/end, 16 KiB each) to detect already-compressed
+/// payloads (e.g. `.pak`, `.mp4`, `.zip`, `.png`) so we don't burn CPU cycles on incompressible assets.
 fn is_likely_incompressible(data: &[u8]) -> bool {
     const PROBE_THRESHOLD: usize = 256 * 1024;
-    const PROBE_SAMPLE: usize = 64 * 1024;
+    const SLICE_LEN: usize = 16 * 1024;
     if data.len() < PROBE_THRESHOLD {
         return false;
     }
-    let sample = &data[..PROBE_SAMPLE.min(data.len())];
-    let mut probe_out = Vec::with_capacity(PROBE_SAMPLE + 64);
+    let mid_start = (data.len() / 2).saturating_sub(SLICE_LEN / 2);
+    let end_start = data.len().saturating_sub(SLICE_LEN);
+    let slices = [
+        &data[..SLICE_LEN.min(data.len())],
+        &data[mid_start..(mid_start + SLICE_LEN).min(data.len())],
+        &data[end_start..],
+    ];
+
+    let mut incompressible_slices = 0usize;
+    let mut combined = Vec::with_capacity(SLICE_LEN * 3);
+    for slice in slices {
+        combined.extend_from_slice(slice);
+        let mut slice_out = Vec::with_capacity(slice.len() + 64);
+        let mut enc = flate2::write::DeflateEncoder::new(&mut slice_out, flate2::Compression::fast());
+        if enc.write_all(slice).is_ok()
+            && enc.finish().is_ok()
+            && slice_out.len() >= (slice.len() * 98) / 100
+        {
+            incompressible_slices += 1;
+        }
+    }
+    if incompressible_slices >= 2 {
+        return true;
+    }
+
+    let mut probe_out = Vec::with_capacity(combined.len() + 128);
     let mut encoder = flate2::write::DeflateEncoder::new(&mut probe_out, flate2::Compression::fast());
-    if encoder.write_all(sample).is_err() || encoder.finish().is_err() {
+    if encoder.write_all(&combined).is_err() || encoder.finish().is_err() {
         return false;
     }
-    probe_out.len() >= (sample.len() * 98) / 100
+    probe_out.len() >= (combined.len() * 98) / 100
+}
+
+pub fn compress_payload_for_path_with_progress<F>(
+    data: &[u8],
+    path_hint: Option<&str>,
+    level: i32,
+    cancel_check: &dyn Fn() -> bool,
+    mut on_chunk: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(usize, usize),
+{
+    const FAST_SKIP_MIN_BYTES: usize = 4 * 1024;
+    if let Some(hint) = path_hint {
+        if data.len() >= FAST_SKIP_MIN_BYTES && has_incompressible_extension(hint) {
+            if cancel_check() {
+                return Err("Job cancelled by user".to_string());
+            }
+            let out = raw_payload_block(data);
+            on_chunk(data.len(), out.len());
+            return Ok(out);
+        }
+    }
+    compress_payload_with_progress(data, level, cancel_check, on_chunk)
 }
 
 pub fn compress_payload_with_progress<F>(
@@ -525,7 +604,8 @@ pub fn decode_and_verify_raw_block(
             .base_nonce
             .as_ref()
             .ok_or_else(|| "Archive missing base nonce for encrypted block".to_string())?;
-        decrypt_block(k, base_nonce, block_index as u64, &block.key, &raw_bytes)?
+        let effective_nonce_id = block.nonce_id.unwrap_or(block_index as u64);
+        decrypt_block(k, base_nonce, effective_nonce_id, &block.key, &raw_bytes)?
     } else {
         raw_bytes
     };
@@ -575,6 +655,7 @@ pub struct PreparedBlock {
     pub sha256_hex: String,
     pub payload_on_disk: Vec<u8>,
     pub encrypted: bool,
+    pub nonce_id: Option<u64>,
 }
 
 pub struct StreamingArchiveWriter<W: Write + Seek> {
@@ -585,6 +666,7 @@ pub struct StreamingArchiveWriter<W: Write + Seek> {
     cursor: u64,
     index_blocks: Vec<PackageBlockInfo>,
     next_block_index: u64,
+    next_nonce_id: u64,
 }
 
 impl<W: Write + Seek> StreamingArchiveWriter<W> {
@@ -637,7 +719,12 @@ impl<W: Write + Seek> StreamingArchiveWriter<W> {
             cursor,
             index_blocks: Vec::new(),
             next_block_index: 0,
+            next_nonce_id: 0,
         })
+    }
+
+    pub fn set_initial_next_nonce_id(&mut self, next_nonce_id: u64) {
+        self.next_nonce_id = next_nonce_id;
     }
 
     pub fn next_block_index(&self) -> u64 {
@@ -650,6 +737,16 @@ impl<W: Write + Seek> StreamingArchiveWriter<W> {
             .write_all(&blk.payload_on_disk)
             .map_err(|e| format!("Failed to write block '{}': {}", blk.key, e))?;
 
+        let nonce_id = if blk.encrypted || self.encrypted {
+            let nid = blk.nonce_id.unwrap_or(self.next_block_index);
+            if nid >= self.next_nonce_id {
+                self.next_nonce_id = nid + 1;
+            }
+            Some(nid)
+        } else {
+            blk.nonce_id
+        };
+
         self.index_blocks.push(PackageBlockInfo {
             key: blk.key.clone(),
             app_id: blk.app_id.clone(),
@@ -660,6 +757,7 @@ impl<W: Write + Seek> StreamingArchiveWriter<W> {
             uncompressed_size: blk.uncompressed_size,
             blake3: blk.sha256_hex.clone(),
             encrypted: blk.encrypted,
+            nonce_id,
         });
         self.cursor = self
             .cursor
@@ -670,10 +768,17 @@ impl<W: Write + Seek> StreamingArchiveWriter<W> {
     }
 
     pub fn finish(mut self) -> Result<(W, ArchiveIndex), String> {
+        let next_nonce = if self.encrypted {
+            Some(self.next_nonce_id.max(self.index_blocks.len() as u64))
+        } else {
+            None
+        };
         let index = ArchiveIndex {
             version: FORMAT_VERSION,
             encrypted: self.encrypted,
             blocks: self.index_blocks,
+            next_nonce_id: next_nonce,
+            min_reader_version: Some(FORMAT_VERSION),
         };
         let idx_bytes = serde_json::to_vec(&index)
             .map_err(|e| format!("Failed to serialize archive index: {}", e))?;
@@ -763,11 +868,22 @@ pub fn write_archive_at_offset<W: Write + Seek>(
     let mut cursor = header.data_start_offset();
     let mut index_blocks = Vec::with_capacity(blocks.len());
 
-    for blk in blocks {
+    let mut next_nonce = 0u64;
+    for (idx, blk) in blocks.iter().enumerate() {
         let compressed_size = blk.payload_on_disk.len() as u64;
         writer
             .write_all(&blk.payload_on_disk)
             .map_err(|e| format!("Failed to write block '{}': {}", blk.key, e))?;
+
+        let nonce_id = if blk.encrypted || encrypted {
+            let nid = blk.nonce_id.unwrap_or(idx as u64);
+            if nid >= next_nonce {
+                next_nonce = nid + 1;
+            }
+            Some(nid)
+        } else {
+            blk.nonce_id
+        };
 
         index_blocks.push(PackageBlockInfo {
             key: blk.key.clone(),
@@ -779,6 +895,7 @@ pub fn write_archive_at_offset<W: Write + Seek>(
             uncompressed_size: blk.uncompressed_size,
             blake3: blk.sha256_hex.clone(),
             encrypted: blk.encrypted,
+            nonce_id,
         });
         cursor = cursor
             .checked_add(compressed_size)
@@ -789,6 +906,8 @@ pub fn write_archive_at_offset<W: Write + Seek>(
         version: FORMAT_VERSION,
         encrypted,
         blocks: index_blocks,
+        next_nonce_id: if encrypted { Some(next_nonce) } else { None },
+        min_reader_version: Some(FORMAT_VERSION),
     };
     let idx_bytes = serde_json::to_vec(&index)
         .map_err(|e| format!("Failed to serialize archive index: {}", e))?;
@@ -877,7 +996,7 @@ impl ParallelByteBudget {
 
     /// Acquires capacity for an item of `bytes`; allows at least 1 large block at a time to avoid deadlock.
     pub fn acquire(self: &Arc<Self>, bytes: u64) -> Option<ParallelBudgetPermit> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if st.aborted {
                 return None;
@@ -892,19 +1011,19 @@ impl ParallelByteBudget {
                     bytes,
                 });
             }
-            st = self.cv.wait(st).unwrap();
+            st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
         }
     }
 
     /// Signals abort and wakes all blocked acquirers immediately.
     pub fn abort(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.aborted = true;
         self.cv.notify_all();
     }
 
     fn release(&self, bytes: u64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         st.in_flight_bytes = st.in_flight_bytes.saturating_sub(bytes);
         st.in_flight_count = st.in_flight_count.saturating_sub(1);
         self.cv.notify_all();
@@ -936,7 +1055,7 @@ impl<T> ParallelWorkQueue<T> {
     }
 
     pub fn push(&self, item: T) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if g.closed || g.aborted {
             return false;
         }
@@ -946,7 +1065,7 @@ impl<T> ParallelWorkQueue<T> {
     }
 
     pub fn pop(&self) -> Option<T> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if g.aborted {
                 return None;
@@ -957,22 +1076,64 @@ impl<T> ParallelWorkQueue<T> {
             if g.closed {
                 return None;
             }
-            g = self.cv.wait(g).unwrap();
+            g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
         }
     }
 
     pub fn close(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.closed = true;
         self.cv.notify_all();
     }
 
     pub fn abort(&self) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.aborted = true;
         g.closed = true;
         g.items.clear();
         self.cv.notify_all();
+    }
+}
+
+/// 10-second exponential moving average (EMA) speed estimator for smooth ETA reporting.
+pub struct EmaSpeedEstimator {
+    tau_secs: f64,
+    last_elapsed_secs: f64,
+    last_bytes: u64,
+    ema_bps: f64,
+}
+
+impl EmaSpeedEstimator {
+    pub fn new(tau_secs: f64) -> Self {
+        Self {
+            tau_secs: tau_secs.max(0.5),
+            last_elapsed_secs: 0.0,
+            last_bytes: 0,
+            ema_bps: 0.0,
+        }
+    }
+
+    /// Updates the EMA throughput (bytes/sec) at `elapsed_secs` with cumulative `total_bytes`.
+    pub fn sample(&mut self, elapsed_secs: f64, total_bytes: u64) -> f64 {
+        let elapsed = elapsed_secs.max(0.001);
+        let dt = elapsed - self.last_elapsed_secs;
+        if dt >= 0.2 {
+            let delta_bytes = total_bytes.saturating_sub(self.last_bytes);
+            let inst_bps = (delta_bytes as f64) / dt;
+            if self.ema_bps <= 0.0 {
+                self.ema_bps = inst_bps;
+            } else {
+                let alpha = 1.0 - (-dt / self.tau_secs).exp();
+                self.ema_bps += alpha * (inst_bps - self.ema_bps);
+            }
+            self.last_elapsed_secs = elapsed;
+            self.last_bytes = total_bytes;
+        }
+        if self.ema_bps > 0.0 {
+            self.ema_bps
+        } else {
+            (total_bytes as f64) / elapsed
+        }
     }
 }
 
@@ -1070,6 +1231,7 @@ mod tests {
             sha256_hex: sha256_hex(plain),
             payload_on_disk: cipher,
             encrypted: true,
+            nonce_id: Some(0),
         }];
 
         let mut cursor = Cursor::new(Vec::new());
@@ -1142,6 +1304,7 @@ mod tests {
             sha256_hex: sha256_hex(plain),
             payload_on_disk: compressed,
             encrypted: false,
+            nonce_id: None,
         }];
 
         let prefix = b"FAKE_STUB_EXE_BINARY_PREFIX_1234";
@@ -1152,5 +1315,72 @@ mod tests {
         let end_pos = buf.position();
         assert_eq!(end_pos, buf.get_ref().len() as u64);
         assert_eq!(idx.blocks[0].offset, HEADER_SIZE as u64);
+    }
+
+    #[test]
+    fn incompressible_three_offset_probe_and_extension_fast_skip() {
+        assert!(has_incompressible_extension("Content/Paks/game.PAK"));
+        assert!(has_incompressible_extension("movies/intro.bik"));
+        assert!(has_incompressible_extension("sound/voice.wem"));
+        assert!(!has_incompressible_extension("config/settings.ini"));
+
+        // Repeatable payload > 4 KiB with .pak hint skips directly to CODEC_RAW
+        let repeated = vec![b'Z'; 16 * 1024];
+        let fast = compress_payload_for_path_with_progress(
+            &repeated,
+            Some("Content/Paks/chunk0.pak"),
+            17,
+            &|| false,
+            |_, _| {},
+        )
+        .expect("fast-skip raw");
+        assert_eq!(fast[0], CODEC_RAW);
+        assert_eq!(decompress_payload(&fast).expect("decompress"), repeated);
+
+        // Compressible 64 KiB header followed by 256 KiB pseudo-random middle+tail -> caught by 3-offset probe
+        let mut mixed = vec![0u8; 320 * 1024];
+        let mut state: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+        for b in mixed.iter_mut().skip(64 * 1024) {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 32) as u8;
+        }
+        assert!(is_likely_incompressible(&mixed));
+    }
+
+    #[test]
+    fn encrypted_archive_preserves_custom_nonce_id_and_next_nonce_id() {
+        let (salt, base_nonce) = generate_salt_and_nonce().expect("rng");
+        let key = derive_key(&salt, "EditKey#1");
+        let plain = b"custom nonce payload";
+        let compressed = compress_payload(plain, 6).expect("compress");
+        let nonce_id = 42u64;
+        let cipher = encrypt_block(&key, &base_nonce, nonce_id, "app.runtime", &compressed)
+            .expect("encrypt");
+
+        let prepared = vec![PreparedBlock {
+            key: "app.runtime".to_string(),
+            app_id: "app".to_string(),
+            layer: "runtime".to_string(),
+            subkey: None,
+            uncompressed_size: plain.len() as u64,
+            sha256_hex: sha256_hex(plain),
+            payload_on_disk: cipher,
+            encrypted: true,
+            nonce_id: Some(nonce_id),
+        }];
+
+        let mut cursor = Cursor::new(Vec::new());
+        let idx = write_archive(&mut cursor, true, Some((salt, base_nonce)), &prepared)
+            .expect("write archive");
+        assert_eq!(idx.blocks[0].nonce_id, Some(42));
+        assert_eq!(idx.next_nonce_id, Some(43));
+
+        let (hdr, read_idx) = read_archive_metadata(&mut cursor).expect("read metadata");
+        let read_plain =
+            read_block_verified(&mut cursor, &hdr, 0, &read_idx.blocks[0], Some(&*key))
+                .expect("decrypt with nonce_id");
+        assert_eq!(read_plain, plain);
     }
 }

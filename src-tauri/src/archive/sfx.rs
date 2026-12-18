@@ -1107,6 +1107,7 @@ mod tests {
             linked_app_ids: Vec::new(),
             total_size_bytes: total_bytes,
             relocation_items: Vec::new(),
+            portability: None,
         }
     }
 
@@ -1177,6 +1178,7 @@ mod tests {
                 uncompressed_size: 1_000,
                 blake3: "x".into(),
                 encrypted: false,
+                nonce_id: None,
             },
             PackageBlockInfo {
                 key: "a2.runtime".into(),
@@ -1188,6 +1190,7 @@ mod tests {
                 uncompressed_size: 50_000,
                 blake3: "y".into(),
                 encrypted: false,
+                nonce_id: None,
             },
         ];
         let mut extra = HashMap::new();

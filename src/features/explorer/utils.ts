@@ -1,5 +1,156 @@
+import type { QueryClient } from '@tanstack/react-query';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
-import type { InstalledApp, RelocationSafety, SmartAppGroup } from '@/types/clonebox';
+import { cloneboxApi } from '@/core/ipc/cloneboxApi';
+import type {
+  ConfidenceLevel,
+  InstalledApp,
+  PortabilityAssessment,
+  RelocationSafety,
+  SmartAppGroup,
+} from '@/types/clonebox';
+
+export const INSTALLED_APPS_QUERY_KEY = ['explorer', 'installed-apps'] as const;
+export const DEV_STACKS_QUERY_KEY = ['explorer', 'dev-stacks'] as const;
+export const CATALOG_META_QUERY_KEY = ['explorer', 'catalog-meta'] as const;
+export const CATALOG_STALE_TIME_MS = 5 * 60 * 1000;
+
+export async function fetchInstalledAppsCatalog(
+  queryClient: QueryClient,
+  forceRefresh = false
+): Promise<InstalledApp[]> {
+  if (typeof cloneboxApi.scanInstalledAppsWithOptions === 'function') {
+    const res = await cloneboxApi.scanInstalledAppsWithOptions({ forceRefresh });
+    if (res && Array.isArray(res.apps)) {
+      queryClient.setQueryData(CATALOG_META_QUERY_KEY, res.meta);
+      return res.apps;
+    }
+  }
+  return (await cloneboxApi.scanInstalledApps()) ?? [];
+}
+
+export async function refreshInstalledAppsCatalog(
+  queryClient: QueryClient
+): Promise<InstalledApp[]> {
+  const apps = await fetchInstalledAppsCatalog(queryClient, true);
+  queryClient.setQueryData(INSTALLED_APPS_QUERY_KEY, apps);
+  return apps;
+}
+
+export function getConfidenceMeta(
+  confidence: ConfidenceLevel | undefined,
+  lang: SupportedLanguage
+): {
+  label: string;
+  variant: 'success' | 'primary' | 'warning';
+} | null {
+  if (!confidence) return null;
+  const isAr = lang === 'ar';
+  if (confidence === 'confirmed') {
+    return { label: isAr ? 'مؤكد' : 'Confirmed', variant: 'success' };
+  }
+  if (confidence === 'probable') {
+    return { label: isAr ? 'مرجّح' : 'Probable', variant: 'primary' };
+  }
+  return { label: isAr ? 'محتمل' : 'Possible', variant: 'warning' };
+}
+
+export function getPortabilityFlags(
+  portability: PortabilityAssessment | undefined,
+  lang: SupportedLanguage
+): Array<{ key: string; label: string; variant: 'warning' | 'danger' | 'primary' }> {
+  if (!portability) return [];
+  const isAr = lang === 'ar';
+  const list: Array<{ key: string; label: string; variant: 'warning' | 'danger' | 'primary' }> = [];
+  if (portability.hasDpapi) {
+    list.push({
+      key: 'dpapi',
+      label: isAr ? 'تشفير DPAPI مرتبط بالجهاز' : 'DPAPI Machine-Bound',
+      variant: 'warning',
+    });
+  }
+  if (portability.hasServices) {
+    list.push({
+      key: 'services',
+      label: isAr ? 'خدمات ويندوز (Services)' : 'Windows Services',
+      variant: 'warning',
+    });
+  }
+  if (portability.hasCom) {
+    list.push({
+      key: 'com',
+      label: isAr ? 'مكونات COM / CLSID' : 'COM / CLSID',
+      variant: 'primary',
+    });
+  }
+  if (portability.isUwp) {
+    list.push({
+      key: 'uwp',
+      label: isAr ? 'تطبيق متجر UWP' : 'UWP / Store App',
+      variant: 'danger',
+    });
+  }
+  if (portability.hasDrivers) {
+    list.push({
+      key: 'drivers',
+      label: isAr ? 'تعريفات نواة / Anti-Cheat' : 'Kernel Driver / Anti-Cheat',
+      variant: 'danger',
+    });
+  }
+  if (portability.isMsiBound) {
+    list.push({
+      key: 'msi_bound',
+      label: isAr ? 'مرتبط بـ MSI / المثبّت' : 'MSI / Installer-Bound',
+      variant: 'danger',
+    });
+  }
+  if (portability.requiresAdmin) {
+    list.push({
+      key: 'admin',
+      label: isAr ? 'يتطلب صلاحيات مسؤول' : 'Admin Privileges',
+      variant: 'warning',
+    });
+  }
+  return list;
+}
+
+export function getPortabilityTierMeta(
+  portability: PortabilityAssessment | undefined,
+  lang: SupportedLanguage
+): {
+  tier: 'portable' | 'relocatable_remap' | 'system_bound';
+  label: string;
+  variant: 'success' | 'warning' | 'danger';
+} | null {
+  if (!portability) return null;
+  const isAr = lang === 'ar';
+  const tier =
+    portability.portabilityTier ??
+    (portability.isMsiBound || portability.isUwp || portability.hasDrivers || portability.hasServices
+      ? 'system_bound'
+      : portability.requiresAdmin || portability.hasCom
+        ? 'relocatable_remap'
+        : 'portable');
+
+  if (tier === 'system_bound') {
+    return {
+      tier,
+      label: isAr ? 'مرتبط بالنظام / المثبّت (تحذير نقل)' : 'System / MSI-Bound',
+      variant: 'danger',
+    };
+  }
+  if (tier === 'relocatable_remap') {
+    return {
+      tier,
+      label: isAr ? 'نقل مضمون مع ربط ENV/Junction' : 'Portable with ENV Remap',
+      variant: 'warning',
+    };
+  }
+  return {
+    tier,
+    label: isAr ? 'نقل حر 100%' : '100% Portable',
+    variant: 'success',
+  };
+}
 
 export type SmartFilterKey =
   | 'all'
@@ -264,6 +415,8 @@ export function getExplorerCopy(lang: SupportedLanguage) {
       desktop: isAr ? 'سطح المكتب' : 'Desktop',
       startMenu: isAr ? 'قائمة ابدأ' : 'Start Menu',
       emptySection: isAr ? 'لا توجد عناصر مسجلة في هذا القسم' : 'No items found in this section',
+      portabilitySection: isAr ? 'تقييم القابلية للنقل والتوافق' : 'Portability Health & Warnings',
+      refreshFootprint: isAr ? 'إعادة فحص البصمة' : 'Rescan Footprint',
     },
     states: {
       scanningApps: isAr ? 'جاري مسح البرامج المثبتة...' : 'Scanning installed applications...',

@@ -1,5 +1,5 @@
-import React from 'react';
-import { useQuery } from '@tanstack/react-query';
+import React, { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import {
   AlertTriangle,
@@ -22,7 +22,10 @@ import { useUIStore } from '@/core/store/useUIStore';
 import type { AppFootprint } from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
 import {
+  getConfidenceMeta,
   getExplorerCopy,
+  getPortabilityFlags,
+  getPortabilityTierMeta,
   getSafetyMeta,
   normalizeIconSrc,
   writeMoverHandoff,
@@ -51,7 +54,9 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
 }) => {
   const language = useUIStore((s) => s.language);
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const copy = getExplorerCopy(language);
+  const [rescanning, setRescanning] = useState(false);
 
   const footprintQuery = useQuery({
     queryKey: ['explorer', 'footprint', target?.id],
@@ -63,6 +68,29 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
     enabled: Boolean(target),
     staleTime: 1000 * 60 * 3,
   });
+
+  const handleForceRescan = async () => {
+    if (!target) return;
+    setRescanning(true);
+    try {
+      const list =
+        typeof cloneboxApi.inspectAppFootprintWithOptions === 'function'
+          ? await cloneboxApi.inspectAppFootprintWithOptions({
+              appIds: [target.id],
+              forceRefresh: true,
+            })
+          : await cloneboxApi.inspectAppFootprint({ appIds: [target.id] });
+      if (Array.isArray(list)) {
+        queryClient.setQueryData(['explorer', 'footprint', target.id], list[0] ?? null);
+      } else {
+        await footprintQuery.refetch();
+      }
+    } catch {
+      await footprintQuery.refetch();
+    } finally {
+      setRescanning(false);
+    }
+  };
 
   const footprint: AppFootprint | null | undefined = footprintQuery.data;
   const iconSrc = normalizeIconSrc(footprint?.iconBase64 ?? target?.iconBase64);
@@ -100,9 +128,20 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
       footer={
         target ? (
           <div className="flex flex-wrap items-center justify-between gap-2 w-full">
-            <Button variant="ghost" size="sm" onClick={onClose}>
-              {language === 'ar' ? 'إغلاق' : 'Close'}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => void handleForceRescan()}
+                loading={rescanning}
+              >
+                {!rescanning && <RefreshCw className="w-3.5 h-3.5" />}
+                <span>{copy.inspector.refreshFootprint}</span>
+              </Button>
+              <Button variant="ghost" size="sm" onClick={onClose}>
+                {language === 'ar' ? 'إغلاق' : 'Close'}
+              </Button>
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
@@ -210,6 +249,68 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
             </div>
           </div>
 
+          {/* Portability Assessment & Warnings */}
+          {(() => {
+            const portFlags = getPortabilityFlags(footprint.portability, language);
+            const tierMeta = getPortabilityTierMeta(footprint.portability, language);
+            const portWarnings = footprint.portability?.warnings ?? [];
+            const isSystemBound =
+              tierMeta?.tier === 'system_bound' || Boolean(footprint.portability?.isMsiBound);
+            if (portFlags.length === 0 && portWarnings.length === 0 && !tierMeta) return null;
+            return (
+              <div
+                className={`rounded-xl border p-3.5 space-y-2 ${
+                  isSystemBound
+                    ? 'border-rose-500/40 bg-rose-500/10'
+                    : tierMeta?.tier === 'portable' && portWarnings.length === 0
+                      ? 'border-emerald-500/30 bg-emerald-500/5'
+                      : 'border-amber-500/35 bg-amber-500/10'
+                }`}
+              >
+                <div
+                  className={`flex flex-wrap items-center gap-2 text-xs font-bold ${
+                    isSystemBound
+                      ? 'text-rose-800 dark:text-rose-200'
+                      : 'text-amber-800 dark:text-amber-200'
+                  }`}
+                >
+                  <AlertTriangle
+                    className={`w-4 h-4 shrink-0 ${
+                      isSystemBound ? 'text-rose-500' : 'text-amber-500'
+                    }`}
+                  />
+                  <span>{copy.inspector.portabilitySection}</span>
+                  {tierMeta && <Badge variant={tierMeta.variant}>{tierMeta.label}</Badge>}
+                </div>
+                {portFlags.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {portFlags.map((flag) => (
+                      <Badge key={flag.key} variant={flag.variant}>
+                        {flag.label}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+                {portWarnings.length > 0 && (
+                  <ul
+                    className={`space-y-1 text-[11px] ${
+                      isSystemBound
+                        ? 'text-rose-900 dark:text-rose-100'
+                        : 'text-amber-900 dark:text-amber-100'
+                    }`}
+                  >
+                    {portWarnings.map((w, idx) => (
+                      <li key={`${w.code}-${idx}`} className="flex items-start gap-1.5">
+                        <span className="font-mono font-bold shrink-0">[{w.code}]</span>
+                        <span>{w.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Install Location */}
           <SectionBlock
             icon={<FolderOpen className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
@@ -232,33 +333,42 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
               <EmptyHint text={copy.inspector.emptySection} />
             ) : (
               <div className="space-y-2">
-                {footprint.memoryItems.map((item) => (
-                  <div
-                    key={item.subkey}
-                    className="rounded-xl border border-[var(--surface-border,#DDE7F3)] p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs font-bold text-[var(--color-title,#0E284D)]">
-                          {item.label}
-                        </span>
-                        <Badge variant="neutral">{item.subkey}</Badge>
-                        {item.selectedByDefault && (
-                          <Badge variant="primary">{copy.inspector.defaultSelected}</Badge>
+                {footprint.memoryItems.map((item) => {
+                  const conf = getConfidenceMeta(item.confidence, language);
+                  return (
+                    <div
+                      key={item.subkey}
+                      className="rounded-xl border border-[var(--surface-border,#DDE7F3)] p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+                            {item.label}
+                          </span>
+                          <Badge variant="neutral">{item.subkey}</Badge>
+                          {conf && <Badge variant={conf.variant}>{conf.label}</Badge>}
+                          {item.selectedByDefault && (
+                            <Badge variant="primary">{copy.inspector.defaultSelected}</Badge>
+                          )}
+                        </div>
+                        <p
+                          dir="ltr"
+                          className="text-[11px] font-mono text-[var(--color-muted,#475E7A)] break-all mt-1 selectable-text"
+                        >
+                          {item.path}
+                        </p>
+                        {item.reason && (
+                          <p className="text-[11px] text-[var(--color-muted,#475E7A)] mt-0.5">
+                            {item.reason}
+                          </p>
                         )}
                       </div>
-                      <p
-                        dir="ltr"
-                        className="text-[11px] font-mono text-[var(--color-muted,#475E7A)] break-all mt-1 selectable-text"
-                      >
-                        {item.path}
-                      </p>
+                      <Badge variant="neutral" className="self-start sm:self-center shrink-0 tabular-nums">
+                        <BidiBytes bytes={item.sizeBytes} lang={language} />
+                      </Badge>
                     </div>
-                    <Badge variant="neutral" className="self-start sm:self-center shrink-0 tabular-nums">
-                      <BidiBytes bytes={item.sizeBytes} lang={language} />
-                    </Badge>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </SectionBlock>
@@ -274,6 +384,7 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
               <div className="space-y-2">
                 {footprint.cachePaths.map((dir) => {
                   const safety = getSafetyMeta(dir.safety, language);
+                  const conf = getConfidenceMeta(dir.confidence, language);
                   return (
                     <div
                       key={dir.id}
@@ -285,6 +396,7 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
                             {dir.label}
                           </span>
                           <Badge variant={safety.variant}>{safety.label}</Badge>
+                          {conf && <Badge variant={conf.variant}>{conf.label}</Badge>}
                           {dir.envVarName && (
                             <Badge variant="neutral" className="font-mono">
                               %{dir.envVarName}%
@@ -297,6 +409,11 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
                         >
                           {dir.path}
                         </p>
+                        {dir.reason && (
+                          <p className="text-[11px] text-[var(--color-muted,#475E7A)] mt-0.5">
+                            {dir.reason}
+                          </p>
+                        )}
                       </div>
                       <Badge variant="neutral" className="self-start sm:self-center shrink-0 tabular-nums">
                         <BidiBytes bytes={dir.sizeBytes} lang={language} />
@@ -317,27 +434,38 @@ export const FootprintInspectorModal: React.FC<FootprintInspectorModalProps> = (
               <EmptyHint text={copy.inspector.emptySection} />
             ) : (
               <div className="space-y-1.5">
-                {footprint.registryKeys.map((reg, idx) => (
-                  <div
-                    key={`${reg.hive}-${reg.keyPath}-${idx}`}
-                    className="rounded-xl border border-[var(--surface-border,#DDE7F3)] px-3 py-2 flex flex-wrap items-center justify-between gap-2"
-                  >
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      <Badge variant={reg.hive === 'HKLM' ? 'warning' : 'primary'}>
-                        {reg.hive}
-                      </Badge>
-                      <span
-                        dir="ltr"
-                        className="text-[11px] font-mono text-[var(--color-title,#0E284D)] break-all selectable-text"
-                      >
-                        {reg.keyPath}
+                {footprint.registryKeys.map((reg, idx) => {
+                  const conf = getConfidenceMeta(reg.confidence, language);
+                  return (
+                    <div
+                      key={`${reg.hive}-${reg.keyPath}-${idx}`}
+                      className="rounded-xl border border-[var(--surface-border,#DDE7F3)] px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <Badge variant={reg.hive === 'HKLM' ? 'warning' : 'primary'}>
+                            {reg.hive}
+                          </Badge>
+                          {conf && <Badge variant={conf.variant}>{conf.label}</Badge>}
+                          <span
+                            dir="ltr"
+                            className="text-[11px] font-mono text-[var(--color-title,#0E284D)] break-all selectable-text"
+                          >
+                            {reg.keyPath}
+                          </span>
+                        </div>
+                        {reg.reason && (
+                          <p className="text-[10px] text-[var(--color-muted,#475E7A)]">
+                            {reg.reason}
+                          </p>
+                        )}
+                      </div>
+                      <span className="text-[11px] text-[var(--color-muted,#475E7A)] shrink-0">
+                        {copy.inspector.valuesCount(reg.valueCount)}
                       </span>
                     </div>
-                    <span className="text-[11px] text-[var(--color-muted,#475E7A)] shrink-0">
-                      {copy.inspector.valuesCount(reg.valueCount)}
-                    </span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </SectionBlock>

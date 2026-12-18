@@ -564,27 +564,99 @@ pub fn is_json_like_file(rel_path: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn tokenize_config_bytes(rel_path: &str, data: &[u8], ctx: &TokenContext) -> Vec<u8> {
+fn is_utf16_le_candidate_ext(rel_path: &str) -> bool {
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "ini" | "xml" | "cfg")
+}
+
+fn decode_utf16_le(bytes: &[u8]) -> Option<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let text = String::from_utf16(&units).ok()?;
+    if text.contains('\0') {
+        return None;
+    }
+    Some(text)
+}
+
+fn looks_like_bomless_utf16_le(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    let sample_pairs = (bytes.len() / 2).min(128);
+    let mut ascii_le_count = 0usize;
+    for pair in bytes.chunks_exact(2).take(sample_pairs) {
+        if pair[0] == 0 && pair[1] == 0 {
+            return false;
+        }
+        if pair[1] == 0 && pair[0] != 0 {
+            ascii_le_count += 1;
+        }
+    }
+    // Windows UTF-16 LE .ini/.xml/.cfg files overwhelmingly consist of ASCII markup/keys
+    ascii_le_count * 10 >= sample_pairs * 4
+}
+
+fn encode_utf16_le(text: &str, with_bom: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity((if with_bom { 2 } else { 0 }) + text.len() * 2);
+    if with_bom {
+        out.extend_from_slice(&[0xFF, 0xFE]);
+    }
+    for u in text.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
+fn transform_config_bytes<F>(rel_path: &str, data: &[u8], transform: F) -> Vec<u8>
+where
+    F: FnOnce(&str) -> String,
+{
     const MAX_REMAP_BYTES: usize = 8 * 1024 * 1024;
     if data.len() > MAX_REMAP_BYTES || !is_remappable_config_file(rel_path) {
         return data.to_vec();
     }
+
+    if data.starts_with(&[0xFF, 0xFE]) {
+        if let Some(text) = decode_utf16_le(&data[2..]) {
+            return encode_utf16_le(&transform(&text), true);
+        }
+        return data.to_vec();
+    }
+
+    if is_utf16_le_candidate_ext(rel_path) && looks_like_bomless_utf16_le(data) {
+        if let Some(text) = decode_utf16_le(data) {
+            return encode_utf16_le(&transform(&text), false);
+        }
+    }
+
     let Ok(text) = std::str::from_utf8(data) else {
         return data.to_vec();
     };
-    tokenize_string(text, ctx).into_bytes()
+    transform(text).into_bytes()
+}
+
+pub fn tokenize_config_bytes(rel_path: &str, data: &[u8], ctx: &TokenContext) -> Vec<u8> {
+    transform_config_bytes(rel_path, data, |text| tokenize_string(text, ctx))
 }
 
 pub fn detokenize_config_bytes(rel_path: &str, data: &[u8], ctx: &TokenContext) -> Vec<u8> {
-    const MAX_REMAP_BYTES: usize = 8 * 1024 * 1024;
-    if data.len() > MAX_REMAP_BYTES || !is_remappable_config_file(rel_path) {
-        return data.to_vec();
-    }
-    let Ok(text) = std::str::from_utf8(data) else {
-        return data.to_vec();
-    };
     let json_escaped = is_json_like_file(rel_path);
-    detokenize_string(text, ctx, json_escaped).into_bytes()
+    transform_config_bytes(rel_path, data, |text| {
+        detokenize_string(text, ctx, json_escaped)
+    })
 }
 
 pub fn tokenize_registry_dump(dump: &mut RegistryKeyDump, ctx: &TokenContext) {
@@ -765,6 +837,57 @@ mod tests {
         assert_eq!(
             tokenize_path(&format!("{}/TeamCherry/Hollow Knight", local_low), &ctx),
             "{{LOCALAPPDATA_LOW}}\\TeamCherry\\Hollow Knight"
+        );
+    }
+
+    #[test]
+    fn utf16_le_bom_and_bomless_config_bytes_roundtrip() {
+        let mut src_env = HashMap::new();
+        src_env.insert("DOCUMENTS".to_string(), "C:\\Users\\Alice\\Documents".to_string());
+        let src_ctx = TokenContext::with_roots(&src_env, &HashMap::new(), &HashMap::new());
+
+        let mut dst_env = HashMap::new();
+        dst_env.insert("DOCUMENTS".to_string(), "D:\\PlayerTwo\\Docs".to_string());
+        let dst_ctx = TokenContext::with_roots(&dst_env, &HashMap::new(), &HashMap::new());
+
+        let ini_text = "[Paths]\r\nSaveDir=C:\\Users\\Alice\\Documents\\MyGame\\Saves\r\n";
+
+        // 1. With UTF-16 LE BOM (0xFF 0xFE)
+        let mut bom_bytes = vec![0xFFu8, 0xFEu8];
+        for u in ini_text.encode_utf16() {
+            bom_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let tok_bom = tokenize_config_bytes("Config/Engine.ini", &bom_bytes, &src_ctx);
+        assert!(tok_bom.starts_with(&[0xFF, 0xFE]));
+        let tok_str = decode_utf16_le(&tok_bom[2..]).expect("valid utf16-le");
+        assert!(tok_str.contains("{{DOCUMENTS}}\\MyGame\\Saves"));
+
+        let detok_bom = detokenize_config_bytes("Config/Engine.ini", &tok_bom, &dst_ctx);
+        assert!(detok_bom.starts_with(&[0xFF, 0xFE]));
+        let detok_str = decode_utf16_le(&detok_bom[2..]).expect("valid utf16-le");
+        assert_eq!(
+            detok_str,
+            "[Paths]\r\nSaveDir=D:\\PlayerTwo\\Docs\\MyGame\\Saves\r\n"
+        );
+
+        // 2. BOM-less UTF-16 LE .xml
+        let xml_text = "<Config><Save>C:\\Users\\Alice\\Documents\\Game</Save></Config>";
+        let mut bomless_bytes = Vec::new();
+        for u in xml_text.encode_utf16() {
+            bomless_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let tok_bomless = tokenize_config_bytes("settings.xml", &bomless_bytes, &src_ctx);
+        assert!(!tok_bomless.starts_with(&[0xFF, 0xFE]));
+        let tok_xml = decode_utf16_le(&tok_bomless).expect("valid bomless utf16-le");
+        assert_eq!(
+            tok_xml,
+            "<Config><Save>{{DOCUMENTS}}\\Game</Save></Config>"
+        );
+        let detok_bomless = detokenize_config_bytes("settings.xml", &tok_bomless, &dst_ctx);
+        let detok_xml = decode_utf16_le(&detok_bomless).expect("valid bomless utf16-le");
+        assert_eq!(
+            detok_xml,
+            "<Config><Save>D:\\PlayerTwo\\Docs\\Game</Save></Config>"
         );
     }
 }
