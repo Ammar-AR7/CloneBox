@@ -336,11 +336,21 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
           <div className="flex flex-wrap gap-2">
             {suggestedLinkedIds.map((depId) => {
               const info = catalogMap.get(depId);
+              const iconSrc = normalizeIconSrc(info?.iconBase64);
               return (
                 <div
                   key={depId}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-[#00A0FF]/30 bg-[var(--surface-card,#FFFFFF)] text-xs"
                 >
+                  <span className="w-5 h-5 rounded-md border border-[var(--surface-border,#DDE7F3)] flex items-center justify-center overflow-hidden bg-[var(--surface-card,#FFFFFF)] shrink-0 p-0.5">
+                    {iconSrc ? (
+                      <img src={iconSrc} alt={info?.name || depId} className="w-full h-full object-contain" />
+                    ) : info?.kind === 'stack' ? (
+                      <Boxes className="w-3 h-3 text-[var(--color-primary,#00A0FF)]" />
+                    ) : (
+                      <AppWindow className="w-3 h-3 text-[var(--color-primary,#00A0FF)]" />
+                    )}
+                  </span>
                   <span className="font-semibold text-[var(--color-title,#0E284D)]">
                     {info?.name || depId}
                   </span>
@@ -564,6 +574,7 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
             <div className="max-h-80 overflow-y-auto space-y-1.5 pr-1">
               {filteredPickerApps.map((app) => {
                 const selected = selectedAppIds.includes(app.id);
+                const iconSrc = normalizeIconSrc(app.iconBase64);
                 return (
                   <label
                     key={app.id}
@@ -580,6 +591,13 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
                         onChange={() => toggleAppId(app.id)}
                         className="w-4 h-4 accent-[#00A0FF] shrink-0"
                       />
+                      <div className="w-8 h-8 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center overflow-hidden p-0.5 shrink-0">
+                        {iconSrc ? (
+                          <img src={iconSrc} alt={app.name} className="w-full h-full object-contain" />
+                        ) : (
+                          <AppWindow className="w-4 h-4 text-[#00A0FF]" />
+                        )}
+                      </div>
                       <div className="min-w-0">
                         <p className="text-xs font-bold truncate">{app.name}</p>
                         <p className="text-[10px] text-[var(--color-muted,#475E7A)] truncate">
@@ -619,6 +637,9 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
                         onChange={() => toggleAppId(stack.id)}
                         className="w-4 h-4 accent-[#00A0FF] shrink-0"
                       />
+                      <div className="w-8 h-8 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center overflow-hidden p-0.5 shrink-0">
+                        <Boxes className="w-4 h-4 text-[#00A0FF]" />
+                      </div>
                       <div className="min-w-0">
                         <p className="text-xs font-bold truncate">{stack.name}</p>
                         <p className="text-[10px] text-[var(--color-muted,#475E7A)] truncate">

@@ -1,4 +1,4 @@
-# 📘 CloneBox v1.1.0 Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
+# 📘 CloneBox v1.1.1 Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
 
 <div align="center">
   <img src="docs/images/clonebox-hero-banner.jpg" alt="CloneBox Hero Banner" width="100%" />

@@ -83,6 +83,7 @@ vi.mock('@/core/ipc/cloneboxApi', () => ({
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { VaultPage } from '@/features/vault';
+import { StepComponents } from '@/features/pack/StepComponents';
 import type {
   AppSettings,
   DevStack,
@@ -644,5 +645,164 @@ describe('Phase 5: Incremental Package Editor UI in Vault', () => {
 
     const toasts = useJobStore.getState().toasts;
     expect(toasts.some((t) => t.variant === 'danger')).toBe(true);
+  });
+
+  it('groups repeated multipart block chips in PackageEditorModal and renders real app icons in editor & Pack picker', async () => {
+    const api = vi.mocked(cloneboxApi);
+    const samplePngBase64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+    api.inspectPackage.mockResolvedValue({
+      ...SAMPLE_INSPECTION,
+      manifest: {
+        ...SAMPLE_INSPECTION.manifest!,
+        apps: [
+          {
+            id: 'vscode',
+            name: 'VS Code',
+            version: '1.95.0',
+            iconBase64: samplePngBase64,
+            linkedAppIds: [],
+          },
+        ],
+      },
+      blocks: [
+        {
+          key: 'vscode/runtime#part0',
+          appId: 'vscode',
+          layer: 'runtime',
+          offset: 1024,
+          compressedSize: 100 * 1024 * 1024,
+          uncompressedSize: 200 * 1024 * 1024,
+          blake3: 'p0',
+          encrypted: false,
+        },
+        {
+          key: 'vscode/runtime#part1',
+          appId: 'vscode',
+          layer: 'runtime',
+          offset: 100_001_024,
+          compressedSize: 100 * 1024 * 1024,
+          uncompressedSize: 200 * 1024 * 1024,
+          blake3: 'p1',
+          encrypted: false,
+        },
+        {
+          key: 'vscode/runtime#part2',
+          appId: 'vscode',
+          layer: 'runtime',
+          offset: 200_001_024,
+          compressedSize: 50 * 1024 * 1024,
+          uncompressedSize: 100 * 1024 * 1024,
+          blake3: 'p2',
+          encrypted: false,
+        },
+        {
+          key: 'vscode/registry',
+          appId: 'vscode',
+          layer: 'registry',
+          offset: 250_001_024,
+          compressedSize: 1024,
+          uncompressedSize: 4096,
+          blake3: 'reg1',
+          encrypted: false,
+        },
+      ],
+    });
+
+    api.scanInstalledAppsWithOptions.mockResolvedValue({
+      apps: [
+        {
+          ...CATALOG_APPS[1],
+          iconBase64: samplePngBase64,
+        },
+      ],
+      meta: {
+        scanTimestamp: '2026-12-18T00:00:00Z',
+        lastScanMs: 8,
+        fromCache: true,
+        totalApps: 1,
+      },
+    });
+
+    api.editPackageBundle.mockResolvedValue({
+      packagePath: 'C:\\CloneBox Vault\\DevBundle.clonebox',
+      blocksCopiedRaw: 1,
+      blocksRecompressed: 0,
+      blocksAdded: 0,
+      blocksRemoved: 3,
+      totalUncompressedBytes: 4096,
+      totalCompressedBytes: 1024,
+      outputFileBytes: 4096,
+      durationMs: 120,
+      encrypted: false,
+    });
+
+    const { container } = mountEl(<VaultPage />);
+
+    await waitForCondition(() => {
+      expect(findBtns(container, 'Edit Package')).toHaveLength(2);
+    });
+
+    clickEl(findBtns(container, 'Edit Package')[0]);
+
+    await waitForCondition(() => {
+      expect(container.textContent).toContain('runtime ×3');
+      expect(container.textContent).toContain('Node.js LTS');
+    });
+
+    // Both manifest app (VS Code) and catalog app (Node.js LTS) render <img> icons
+    const editorImgs = Array.from(container.querySelectorAll('img'));
+    expect(editorImgs.some((img) => img.getAttribute('alt') === 'VS Code')).toBe(true);
+    expect(editorImgs.some((img) => img.getAttribute('alt') === 'Node.js LTS')).toBe(true);
+
+    // Clicking the grouped runtime ×3 chip toggles all 3 part block keys at once
+    const groupedChipBtn = findBtn(container, 'runtime ×3');
+    expect(groupedChipBtn?.textContent).toContain('(✓)');
+    clickEl(groupedChipBtn);
+    expect(groupedChipBtn?.textContent).toContain('(×)');
+
+    clickEl(findBtn(container, 'Apply Edits & Save Package'));
+
+    await waitForCondition(() => {
+      expect(api.editPackageBundle).toHaveBeenCalledTimes(1);
+    });
+
+    const passedConfig = api.editPackageBundle.mock.calls[0][0].config;
+    expect(passedConfig.removeBlockKeys).toEqual([
+      'vscode/runtime#part0',
+      'vscode/runtime#part1',
+      'vscode/runtime#part2',
+    ]);
+
+    // Also verify StepComponents renders real app icons in suggested dependencies & picker modal
+    const { container: packContainer } = mountEl(
+      <StepComponents
+        selectedAppIds={[]}
+        onChangeSelectedAppIds={vi.fn()}
+        includeLinkedComponents={false}
+        onToggleIncludeLinked={vi.fn()}
+        suggestedLinkedIds={['node_app']}
+        extraPaths={[]}
+        onChangeExtraPaths={vi.fn()}
+        extraRegistryKeys={[]}
+        onChangeExtraRegistryKeys={vi.fn()}
+        extraEnvVars={[]}
+        onChangeExtraEnvVars={vi.fn()}
+        installedApps={[{ ...CATALOG_APPS[1], iconBase64: samplePngBase64 }]}
+        devStacks={CATALOG_STACKS}
+        isLoadingCatalog={false}
+      />
+    );
+
+    const suggestedImgs = Array.from(packContainer.querySelectorAll('img'));
+    expect(suggestedImgs.some((img) => img.getAttribute('alt') === 'Node.js LTS')).toBe(true);
+
+    clickEl(findBtn(packContainer, 'Add Apps / Stacks'));
+    await waitForCondition(() => {
+      expect(packContainer.textContent).toContain('Node.js LTS');
+      const pickerImgs = Array.from(packContainer.querySelectorAll('img'));
+      expect(pickerImgs.length).toBeGreaterThanOrEqual(2);
+    });
   });
 });

@@ -390,8 +390,8 @@ export const ExplorerPage: React.FC = () => {
 
       {/* Filter & Search Toolbar */}
       <Card className="p-3 sm:p-4">
-        <div className="flex flex-col lg:flex-row lg:items-center gap-2.5">
-          <div className="relative flex-1 min-w-0">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 min-w-[240px]">
             <Search className="w-4 h-4 text-[var(--color-muted,#475E7A)] absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
             <Input
               value={searchQuery}
@@ -415,7 +415,7 @@ export const ExplorerPage: React.FC = () => {
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
             {activeTab === 'apps' ? (
               <>
                 <select

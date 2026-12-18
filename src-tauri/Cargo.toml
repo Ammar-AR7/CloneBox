@@ -1,6 +1,6 @@
 [package]
 name = "clonebox"
-version = "1.1.0"
+version = "1.1.1"
 description = "CloneBox — Modular Windows App & Dev-Stack Packager, Migrator, and Restorer"
 authors = ["CloneBox Team"]
 edition = "2021"

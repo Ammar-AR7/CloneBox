@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
+  AppWindow,
   Archive,
   Box,
   Check,
@@ -34,6 +35,7 @@ import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useJobStore } from '@/core/store/useJobStore';
 import { BidiBytes, BidiDuration } from '@/shared/utils/format';
 import { matchDriveForPath } from '@/features/pack/utils';
+import { normalizeIconSrc } from '@/features/explorer/utils';
 import type {
   AppFootprint,
   AppLayerSelection,
@@ -273,12 +275,16 @@ export const PackageEditorModal: React.FC<PackageEditorModalProps> = ({
   const catalogStacks = stacksQuery.data ?? [];
 
   const catalogNameMap = useMemo(() => {
-    const map = new Map<string, { name: string; sizeBytes?: number; subtitle?: string }>();
+    const map = new Map<
+      string,
+      { name: string; sizeBytes?: number; subtitle?: string; iconBase64?: string }
+    >();
     for (const app of catalogApps) {
       map.set(app.id, {
         name: app.name,
         sizeBytes: app.estimatedSizeBytes,
         subtitle: app.version || app.publisher,
+        iconBase64: app.iconBase64,
       });
     }
     for (const stack of catalogStacks) {
@@ -410,17 +416,7 @@ export const PackageEditorModal: React.FC<PackageEditorModalProps> = ({
     });
   };
 
-  const toggleRemoveBlockKey = (key: string) => {
-    setRemovedBlockKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
-
-  const toggleRemoveLayerForApp = (appBlocks: PackageBlockInfo[], layer: InspectableLayerKey) => {
-    const keys = appBlocks.filter((b) => b.layer === layer).map((b) => b.key);
+  const toggleRemoveBlockKeys = (keys: string[]) => {
     if (keys.length === 0) return;
     setRemovedBlockKeys((prev) => {
       const next = new Set(prev);
@@ -431,6 +427,11 @@ export const PackageEditorModal: React.FC<PackageEditorModalProps> = ({
       }
       return next;
     });
+  };
+
+  const toggleRemoveLayerForApp = (appBlocks: PackageBlockInfo[], layer: InspectableLayerKey) => {
+    const keys = appBlocks.filter((b) => b.layer === layer).map((b) => b.key);
+    toggleRemoveBlockKeys(keys);
   };
 
   const toggleExistingAppAddLayer = (appId: string, layer: EditableLayerKey) => {
@@ -831,6 +832,26 @@ export const PackageEditorModal: React.FC<PackageEditorModalProps> = ({
                         !addMap.runtime &&
                         !(changePassword && newPassword.trim().length > 0);
                       const fp = footprintsByApp[app.id];
+                      const appIconSrc = normalizeIconSrc(
+                        app.iconBase64 ?? catalogNameMap.get(app.id)?.iconBase64
+                      );
+                      const groupedBlocks = (() => {
+                        const groups = new Map<
+                          string,
+                          { label: string; blocks: PackageBlockInfo[] }
+                        >();
+                        for (const blk of appBlocks) {
+                          const label = blk.subkey || blk.layer;
+                          const groupKey = `${blk.layer}::${label}`;
+                          const existing = groups.get(groupKey);
+                          if (existing) {
+                            existing.blocks.push(blk);
+                          } else {
+                            groups.set(groupKey, { label, blocks: [blk] });
+                          }
+                        }
+                        return Array.from(groups.entries());
+                      })();
 
                       const presentLayers = INSPECTABLE_LAYERS.filter((layer) =>
                         appBlocks.some((b) => b.layer === layer)
@@ -849,7 +870,17 @@ export const PackageEditorModal: React.FC<PackageEditorModalProps> = ({
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2 min-w-0">
-                              <Box className="w-4 h-4 text-[var(--color-primary,#00A0FF)] shrink-0" />
+                              <div className="w-7 h-7 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center overflow-hidden p-0.5 shrink-0">
+                                {appIconSrc ? (
+                                  <img
+                                    src={appIconSrc}
+                                    alt={app.name}
+                                    className="w-full h-full object-contain"
+                                  />
+                                ) : (
+                                  <Box className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
+                                )}
+                              </div>
                               <span
                                 className={cn(
                                   'text-sm font-extrabold truncate',
@@ -966,27 +997,31 @@ export const PackageEditorModal: React.FC<PackageEditorModalProps> = ({
                                 </div>
                               )}
 
-                              {/* Individual blocks compact chips (for granular subkey removal) */}
+                              {/* Individual blocks compact chips (grouped across multipart chunks for clean UX) */}
                               {appBlocks.length > 1 && (
                                 <div className="flex flex-wrap gap-1">
-                                  {appBlocks.map((blk) => {
-                                    const blkRemoved = removedBlockKeys.has(blk.key);
+                                  {groupedBlocks.map(([groupKey, { label, blocks }]) => {
+                                    const keys = blocks.map((b) => b.key);
+                                    const allRemoved = keys.every((k) => removedBlockKeys.has(k));
                                     return (
                                       <button
-                                        key={blk.key}
+                                        key={groupKey}
                                         type="button"
-                                        onClick={() => toggleRemoveBlockKey(blk.key)}
-                                        title={blk.key}
+                                        onClick={() => toggleRemoveBlockKeys(keys)}
+                                        title={keys.join(', ')}
                                         className={cn(
                                           'inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-mono border transition-colors',
-                                          blkRemoved
+                                          allRemoved
                                             ? 'border-rose-500/40 bg-rose-500/10 text-rose-600 line-through'
                                             : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-rose-400'
                                         )}
                                         dir="ltr"
                                       >
-                                        <span>{blk.subkey || blk.layer}</span>
-                                        <span>({blkRemoved ? '×' : '✓'})</span>
+                                        <span>
+                                          {label}
+                                          {blocks.length > 1 ? ` ×${blocks.length}` : ''}
+                                        </span>
+                                        <span>({allRemoved ? '×' : '✓'})</span>
                                       </button>
                                     );
                                   })}
@@ -1086,7 +1121,7 @@ export const PackageEditorModal: React.FC<PackageEditorModalProps> = ({
                         <button
                           key={blk.key}
                           type="button"
-                          onClick={() => toggleRemoveBlockKey(blk.key)}
+                          onClick={() => toggleRemoveBlockKeys([blk.key])}
                           className={cn(
                             'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border',
                             blkRemoved
@@ -1165,26 +1200,40 @@ export const PackageEditorModal: React.FC<PackageEditorModalProps> = ({
                       filteredCatalogApps.map((app) => {
                         const inPkg = existingAppIdSet.has(app.id);
                         const isAdded = Boolean(addedCatalogItems[app.id]);
+                        const appIconSrc = normalizeIconSrc(app.iconBase64);
                         return (
                           <div
                             key={app.id}
                             className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/40 text-xs"
                           >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="font-bold truncate">{app.name}</span>
-                                {app.version && (
-                                  <span className="text-[10px] text-[var(--color-muted,#475E7A)]">
-                                    v{app.version}
-                                  </span>
-                                )}
-                                {app.isCustom && (
-                                  <Badge variant="primary">Custom</Badge>
+                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                              <div className="w-8 h-8 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center overflow-hidden p-0.5 shrink-0">
+                                {appIconSrc ? (
+                                  <img
+                                    src={appIconSrc}
+                                    alt={app.name}
+                                    className="w-full h-full object-contain"
+                                  />
+                                ) : (
+                                  <AppWindow className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
                                 )}
                               </div>
-                              <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
-                                {app.publisher || app.installLocation}
-                              </p>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-bold truncate">{app.name}</span>
+                                  {app.version && (
+                                    <span className="text-[10px] text-[var(--color-muted,#475E7A)]">
+                                      v{app.version}
+                                    </span>
+                                  )}
+                                  {app.isCustom && (
+                                    <Badge variant="primary">Custom</Badge>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
+                                  {app.publisher || app.installLocation}
+                                </p>
+                              </div>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
                               <span className="text-[11px] font-bold tabular-nums">
@@ -1233,17 +1282,21 @@ export const PackageEditorModal: React.FC<PackageEditorModalProps> = ({
                           key={stack.id}
                           className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/40 text-xs"
                         >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Database className="w-3.5 h-3.5 text-[var(--color-primary,#00A0FF)]" />
-                              <span className="font-bold truncate">{stack.name}</span>
-                              {stack.version && (
-                                <Badge variant="neutral">{stack.version}</Badge>
-                              )}
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <div className="w-8 h-8 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center overflow-hidden p-0.5 shrink-0">
+                              <Database className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
                             </div>
-                            <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
-                              {stack.description}
-                            </p>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-bold truncate">{stack.name}</span>
+                                {stack.version && (
+                                  <Badge variant="neutral">{stack.version}</Badge>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
+                                {stack.description}
+                              </p>
+                            </div>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
                             <span className="text-[11px] font-bold tabular-nums">
@@ -1286,13 +1339,27 @@ export const PackageEditorModal: React.FC<PackageEditorModalProps> = ({
                     <div className="space-y-2">
                       {Object.entries(addedCatalogItems).map(([id, sel]) => {
                         const info = catalogNameMap.get(id);
+                        const addedIconSrc = normalizeIconSrc(info?.iconBase64);
                         return (
                           <div
                             key={`queued-${id}`}
                             className="p-2.5 rounded-xl border border-[#00A0FF]/35 bg-[#00A0FF]/[0.04] space-y-2 text-xs"
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-bold">{info?.name || id}</span>
+                              <div className="flex items-center gap-2 min-w-0">
+                                <div className="w-8 h-8 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center overflow-hidden p-0.5 shrink-0">
+                                  {addedIconSrc ? (
+                                    <img
+                                      src={addedIconSrc}
+                                      alt={info?.name || id}
+                                      className="w-full h-full object-contain"
+                                    />
+                                  ) : (
+                                    <AppWindow className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
+                                  )}
+                                </div>
+                                <span className="font-bold truncate">{info?.name || id}</span>
+                              </div>
                               <Button
                                 size="sm"
                                 variant="ghost"

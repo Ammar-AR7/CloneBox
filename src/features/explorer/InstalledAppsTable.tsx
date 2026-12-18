@@ -193,7 +193,7 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                   <span
-                    className="text-xs sm:text-sm font-bold text-[var(--color-title,#0E284D)] truncate"
+                    className="text-xs sm:text-sm font-bold text-[var(--color-title,#0E284D)] truncate max-w-full"
                     title={app.name}
                   >
                     {app.name}
@@ -405,7 +405,8 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 84,
+    getItemKey: (index) => rows[index]?.id ?? index,
+    estimateSize: () => 96,
     overscan: 8,
   });
 
