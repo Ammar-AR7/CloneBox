@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 pub use editor::edit_package_bundle_sync;
-pub use packer::pack_bundle_sync;
+pub use packer::{convert_package_to_installer_folder_with_job, pack_bundle_sync};
 pub use restorer::{health_check_stack_sync, preflight_restore_sync, restore_bundle_sync};
 pub use sfx::export_sfx_exe_sync;
 pub use verifier::{inspect_package_sync, verify_package_integrity_sync};
@@ -174,6 +174,35 @@ pub async fn export_sfx_exe(
     })
     .await
     .map_err(|e| format!("SFX export task panicked: {}", e))?
+}
+
+#[tauri::command]
+pub async fn convert_package_to_installer_folder(
+    app: tauri::AppHandle,
+    jobs: tauri::State<'_, JobRegistry>,
+    package_path: String,
+    output_dir: Option<String>,
+) -> Result<PackResult, String> {
+    let job_id = format!("convert-{}", uuid::Uuid::new_v4());
+    let cancel_flag = jobs.register(&job_id);
+    let jobs_cloned = jobs.inner().clone();
+    let job_id_cloned = job_id.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = JobGuard {
+            jobs: jobs_cloned,
+            job_id: job_id_cloned.clone(),
+        };
+        packer::convert_package_to_installer_folder_with_job(
+            &package_path,
+            output_dir.as_deref(),
+            Some(&app),
+            Some(&cancel_flag),
+            &job_id_cloned,
+        )
+    })
+    .await
+    .map_err(|e| format!("Convert to Installer Folder task panicked: {}", e))?
 }
 
 #[tauri::command]

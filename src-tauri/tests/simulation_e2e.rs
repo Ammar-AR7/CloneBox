@@ -2,12 +2,13 @@ use clonebox_lib::archive::format::{CODEC_BROTLI, CODEC_FLATE2};
 use clonebox_lib::archive::restorer::restore_bundle_with_hook;
 use clonebox_lib::archive::sfx;
 use clonebox_lib::archive::{
-    export_sfx_exe_sync, inspect_package_sync, pack_bundle_sync, restore_bundle_sync,
-    verify_package_integrity_sync,
+    convert_package_to_installer_folder_with_job, export_sfx_exe_sync, inspect_package_sync,
+    pack_bundle_sync, restore_bundle_sync, verify_package_integrity_sync,
 };
 use clonebox_lib::models::{
     ActivityLogEntry, AppFootprint, ConflictPolicy, HeavyDirInfo, MemorySubItem, MoveLocalConfig,
-    MoveStrategy, PackConfig, PurgeConfig, RelocationSafety, RestoreConfig, RestoreMode,
+    MoveStrategy, PackConfig, PackOutputMode, PurgeConfig, RelocationSafety, RestoreConfig,
+    RestoreMode,
 };
 use clonebox_lib::mover::{move_local_app_sync, purge_app_sync_in_data_dir};
 use clonebox_lib::vault::{
@@ -1178,4 +1179,158 @@ fn sim_7_sfx_roundtrip_vault_logs_export_and_single_instance_ipc() {
         .expect("receive OPEN path from IPC server");
     assert_eq!(received, expected_open_pkg);
     server.join().expect("join IPC thread");
+}
+
+/// Simulation 8 (v1.2.0):
+/// Icon-Branded Installer Folder (`PackOutputMode::InstallerFolder`), Companion Stub CLI Extraction,
+/// Vault 1-Level Subfolder Discovery (`is_installer_folder`), and `convert_package_to_installer_folder` Rescue
+#[test]
+fn sim_8_v120_installer_folder_companion_stub_and_rescue() {
+    let sb = TempSandbox::new("sim8_v120");
+    let vault_dir = sb.join("vault");
+    let app_src = sb.join("flutter_like_src");
+    fs::create_dir_all(&vault_dir).unwrap();
+    write_file_bytes(&app_src.join("bin").join("flutter.bat"), b"@echo off\r\necho 3.24\r\n");
+    write_file_bytes(&app_src.join("version"), b"3.24.0");
+
+    let fp = AppFootprint {
+        app_id: "sim8_app".to_string(),
+        app_name: "Sim8App".to_string(),
+        version: Some("1.2.0".to_string()),
+        icon_base64: None,
+        install_location: Some(app_src.to_string_lossy().to_string()),
+        runtime_size_bytes: 0,
+        memory_items: Vec::new(),
+        cache_paths: Vec::new(),
+        registry_keys: Vec::new(),
+        shortcuts: Vec::new(),
+        env_vars: Vec::new(),
+        linked_app_ids: Vec::new(),
+        total_size_bytes: 0,
+        relocation_items: Vec::new(),
+        portability: None,
+    };
+
+    // 1. Pack directly in PackOutputMode::InstallerFolder
+    let requested_out = vault_dir.join("Sim8Bundle");
+    let mut pack_cfg = build_default_pack_config("Sim8Bundle", &requested_out, "sim8_app", 6, None);
+    pack_cfg.output_mode = Some(PackOutputMode::InstallerFolder);
+
+    let pack_res = pack_bundle_sync(&pack_cfg, &[fp.clone()], None, None)
+        .expect("pack_bundle_sync InstallerFolder succeeds");
+    let installer_dir = PathBuf::from(
+        pack_res
+            .installer_dir_path
+            .as_deref()
+            .expect("installer_dir_path must be populated"),
+    );
+    let cbx_path = installer_dir.join("Sim8Bundle.clonebox");
+    let setup_exe = installer_dir.join("Sim8Bundle-Setup.exe");
+    assert!(installer_dir.is_dir());
+    assert!(cbx_path.is_file());
+    assert!(setup_exe.is_file());
+    assert!(installer_dir.join("desktop.ini").is_file());
+    assert!(
+        !sfx::is_sfx_executable(&setup_exe),
+        "Installer folder Setup.exe must stay lightweight without CBXSFX01 trailer"
+    );
+
+    // 2. Run Setup.exe in companion .clonebox mode (--verify-only and --target)
+    let verify_out = Command::new(&setup_exe)
+        .arg("--target")
+        .arg(sb.join("verify_unused"))
+        .arg("--verify-only")
+        .output()
+        .expect("run companion Setup.exe --verify-only");
+    assert!(
+        verify_out.status.success(),
+        "Companion Setup.exe --verify-only failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&verify_out.stdout).contains("CloneBox SFX:"));
+
+    let extract_dir = sb.join("companion_extracted");
+    let extract_out = Command::new(&setup_exe)
+        .arg("--target")
+        .arg(&extract_dir)
+        .output()
+        .expect("run companion Setup.exe extract");
+    assert!(
+        extract_out.status.success(),
+        "Companion Setup.exe extract failed: {}",
+        String::from_utf8_lossy(&extract_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(extract_dir.join("sim8_app").join("runtime").join("version")).unwrap(),
+        "3.24.0"
+    );
+
+    // 3. Vault discovers the 1-level-deep Installer Folder cleanly
+    let vault_list = list_vault_packages_in_dir(&vault_dir);
+    assert_eq!(vault_list.len(), 1);
+    assert_eq!(vault_list[0].package_name, "Sim8Bundle");
+    assert!(vault_list[0].is_installer_folder);
+    assert!(vault_list[0].has_sfx_sibling);
+    assert!(!vault_list[0].oversize_sfx);
+
+    // 4. Rescue conversion: convert standalone .clonebox into a new Installer Folder without recompressing
+    let standalone_cbx = sb.join("StandaloneSource.clonebox");
+    let standalone_cfg =
+        build_default_pack_config("RescueBundle", &standalone_cbx, "sim8_app", 6, None);
+    pack_bundle_sync(&standalone_cfg, &[fp], None, None).expect("pack standalone source");
+
+    let rescue_out_parent = sb.join("rescued_root");
+    fs::create_dir_all(&rescue_out_parent).unwrap();
+    let rescue_res = convert_package_to_installer_folder_with_job(
+        &standalone_cbx.to_string_lossy(),
+        Some(&rescue_out_parent.to_string_lossy()),
+        None,
+        None,
+        "sim8-rescue-test",
+    )
+    .expect("convert_package_to_installer_folder_with_job succeeds");
+
+    let rescued_dir = PathBuf::from(rescue_res.installer_dir_path.expect("rescued installer_dir_path"));
+    let rescued_cbx = rescued_dir.join("RescueBundle.clonebox");
+    assert!(rescued_dir.join("RescueBundle-Setup.exe").is_file());
+    assert!(rescued_cbx.is_file());
+    let rescued_verify =
+        verify_package_integrity_sync(&rescued_cbx.to_string_lossy(), None, None, None)
+            .expect("verify rescued .clonebox");
+    assert!(rescued_verify.valid);
+    assert!(rescued_verify.failed_blocks.is_empty());
+    assert!(rescued_verify.checked_blocks >= 2);
+
+    // 5. Full restore directly from rescued .clonebox
+    let restore_target = sb.join("restored_target");
+    let mut install_ov = HashMap::new();
+    install_ov.insert(
+        "sim8_app".to_string(),
+        restore_target.to_string_lossy().to_string(),
+    );
+    let restore_cfg = RestoreConfig {
+        package_path: rescued_cbx.to_string_lossy().to_string(),
+        password: None,
+        mode: RestoreMode::Full,
+        selected_app_ids: Vec::new(),
+        include_runtime: true,
+        selected_memory_subkeys: HashMap::new(),
+        include_cache: false,
+        heavy_dir_overrides: HashMap::new(),
+        install_root_overrides: install_ov,
+        memory_dir_overrides: HashMap::new(),
+        link_relocated_paths: true,
+        conflict_policy: ConflictPolicy::OverwriteWithBackup,
+        update_env: false,
+        rebuild_shortcuts: false,
+        run_health_checks: false,
+        app_layer_selections: HashMap::new(),
+        turbo_mode: true,
+    };
+    let restore_res = restore_bundle_sync(&restore_cfg, None, None).expect("restore rescued folder");
+    assert!(restore_res.success);
+    assert_eq!(
+        fs::read_to_string(restore_target.join("version")).unwrap(),
+        "3.24.0"
+    );
 }

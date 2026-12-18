@@ -1,5 +1,12 @@
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 
+/**
+ * Runtime application version injected by Vite (`__APP_VERSION__` from package.json),
+ * with a clean fallback for Vitest / non-Vite test environments.
+ */
+export const APP_VERSION: string =
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0';
+
 export const translations = {
   ar: {
     brandName: 'CloneBox',

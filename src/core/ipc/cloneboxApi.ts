@@ -157,6 +157,12 @@ export const cloneboxApi = {
   exportSfxExe: (params: { packagePath: string; outputExePath: string }): Promise<string> =>
     safeInvoke<string>('export_sfx_exe', params),
 
+  convertPackageToInstallerFolder: (params: {
+    packagePath: string;
+    outputDir?: string;
+  }): Promise<PackResult> =>
+    safeInvoke<PackResult>('convert_package_to_installer_folder', params),
+
   editPackageBundle: (params: { config: EditPackageConfig }): Promise<EditPackageResult> =>
     safeInvoke<EditPackageResult>('edit_package_bundle', params),
 

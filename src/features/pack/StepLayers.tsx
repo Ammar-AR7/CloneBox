@@ -3,10 +3,14 @@ import { open } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Code2,
   Database,
   Filter,
   FolderGit2,
   FolderOpen,
+  Info,
   Layers,
   Pencil,
   Plus,
@@ -18,6 +22,12 @@ import {
 } from 'lucide-react';
 import { Badge, Button, Card, Input, PlainTechHint, Switch } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
+import {
+  getPortabilityContainerClasses,
+  getPortabilityCopyBundle,
+  localizePortabilityWarnings,
+  resolvePortabilityTone,
+} from '@/core/i18n/portabilityMessages';
 import type {
   AppFootprint,
   AppFootprintOverride,
@@ -100,6 +110,8 @@ export const StepLayers: React.FC<StepLayersProps> = ({
   } | null>(null);
   const [newLayerLabel, setNewLayerLabel] = useState('');
   const [newLayerPath, setNewLayerPath] = useState('');
+  const [expandedTechByAppId, setExpandedTechByAppId] = useState<Record<string, boolean>>({});
+  const portCopy = getPortabilityCopyBundle(language);
 
   const toggleSubkey = (appId: string, subkey: string) => {
     const current = selectedMemorySubkeys[appId] ?? [];
@@ -575,64 +587,113 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                     </div>
                   )}
 
-                  {/* Portability Warnings (DPAPI / Services / COM / UWP / Drivers / MSI) */}
+                  {/* Portability Warnings (Localized Plain Arabic/English + Collapsible Tech Details) */}
                   {(() => {
                     const portFlags = getPortabilityFlags(fp.portability, language);
                     const tierMeta = getPortabilityTierMeta(fp.portability, language);
-                    const portWarnings = fp.portability?.warnings ?? [];
-                    const isSystemBound = tierMeta?.tier === 'system_bound' || Boolean(fp.portability?.isMsiBound);
-                    if (portFlags.length === 0 && portWarnings.length === 0 && !tierMeta) return null;
+                    const localizedWarnings = localizePortabilityWarnings(
+                      fp.portability?.warnings,
+                      language
+                    );
+                    if (portFlags.length === 0 && localizedWarnings.length === 0 && !tierMeta) {
+                      return null;
+                    }
+                    const tone = resolvePortabilityTone(fp.portability, tierMeta?.tier);
+                    const styles = getPortabilityContainerClasses(tone);
+                    const hasAndroidCalmDriver = localizedWarnings.some(
+                      (w) => w.code.toLowerCase() === 'android_emulator_driver'
+                    );
+                    const displayFlags =
+                      tone !== 'danger' && hasAndroidCalmDriver
+                        ? portFlags.filter((f) => f.key !== 'drivers')
+                        : portFlags;
+                    const isTechOpen = Boolean(expandedTechByAppId[fp.appId]);
+
                     return (
-                      <div
-                        className={`rounded-xl border p-2.5 space-y-1.5 ${
-                          isSystemBound
-                            ? 'border-rose-500/40 bg-rose-500/10'
-                            : tierMeta?.tier === 'portable' && portWarnings.length === 0
-                              ? 'border-emerald-500/30 bg-emerald-500/5'
-                              : 'border-amber-500/35 bg-amber-500/10'
-                        }`}
-                      >
+                      <div className={`rounded-xl border p-3 space-y-2 ${styles.container}`}>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {isSystemBound ? (
-                            <AlertTriangle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                          {tone === 'info' ? (
+                            <Info className={`w-3.5 h-3.5 shrink-0 ${styles.iconText}`} />
+                          ) : tone === 'portable' ? (
+                            <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${styles.iconText}`} />
                           ) : (
-                            <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                            <AlertTriangle className={`w-3.5 h-3.5 shrink-0 ${styles.iconText}`} />
                           )}
-                          <span
-                            className={`text-[11px] font-bold ${
-                              isSystemBound
-                                ? 'text-rose-800 dark:text-rose-200'
-                                : 'text-amber-800 dark:text-amber-200'
-                            }`}
-                          >
+                          <span className={`text-[11px] font-bold ${styles.headerText}`}>
                             {language === 'ar'
                               ? 'تنبيهات وضمان القابلية للنقل:'
                               : 'Portability & Guarantee:'}
                           </span>
                           {tierMeta && (
-                            <Badge variant={tierMeta.variant} className="text-[10px]">
+                            <Badge
+                              variant={
+                                tone !== 'danger' && tierMeta.variant === 'danger'
+                                  ? 'warning'
+                                  : tierMeta.variant
+                              }
+                              className="text-[10px]"
+                            >
                               {tierMeta.label}
                             </Badge>
                           )}
-                          {portFlags.map((flag) => (
+                          {displayFlags.map((flag) => (
                             <Badge key={flag.key} variant={flag.variant} className="text-[10px]">
                               {flag.label}
                             </Badge>
                           ))}
                         </div>
-                        {portWarnings.length > 0 && (
-                          <div
-                            className={`space-y-0.5 text-[10px] ${
-                              isSystemBound
-                                ? 'text-rose-900 dark:text-rose-100'
-                                : 'text-amber-900 dark:text-amber-100'
-                            }`}
-                          >
-                            {portWarnings.slice(0, 3).map((w, idx) => (
-                              <p key={`${w.code}-${idx}`}>
-                                <span className="font-mono font-bold">[{w.code}]</span> {w.message}
-                              </p>
-                            ))}
+
+                        {localizedWarnings.length > 0 && (
+                          <div className={`space-y-1.5 text-[11px] leading-relaxed ${styles.bodyText}`}>
+                            <p className="font-semibold opacity-95 flex items-start gap-1.5">
+                              <ShieldCheck className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+                              <span>{portCopy.reassuringHeader}</span>
+                            </p>
+                            <ul className="space-y-1 ps-1">
+                              {localizedWarnings.map((w, idx) => (
+                                <li key={`${w.code}-${idx}`} className="flex items-start gap-1.5">
+                                  <span className="mt-1.5 w-1.5 h-1.5 rounded-full bg-current opacity-60 shrink-0" />
+                                  <span>{w.plainSummary}</span>
+                                </li>
+                              ))}
+                            </ul>
+
+                            <div className="pt-0.5">
+                              <button
+                                type="button"
+                                aria-expanded={isTechOpen}
+                                onClick={() =>
+                                  setExpandedTechByAppId((prev) => ({
+                                    ...prev,
+                                    [fp.appId]: !prev[fp.appId],
+                                  }))
+                                }
+                                className={`inline-flex items-center gap-1 text-[10px] font-bold hover:underline focus:outline-none ${styles.techButton}`}
+                              >
+                                <Code2 className="w-3 h-3" />
+                                <span>
+                                  {isTechOpen ? portCopy.hideTechLabel : portCopy.showTechLabel}
+                                </span>
+                                {isTechOpen ? (
+                                  <ChevronUp className="w-3 h-3" />
+                                ) : (
+                                  <ChevronDown className="w-3 h-3" />
+                                )}
+                              </button>
+
+                              {isTechOpen && (
+                                <div
+                                  dir="ltr"
+                                  className="mt-1.5 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)]/80 dark:bg-slate-900/70 px-2.5 py-2 space-y-1 text-[10px] font-mono text-[var(--color-muted,#475E7A)] selectable-text text-left"
+                                >
+                                  {localizedWarnings.map((w, idx) => (
+                                    <p key={`tech-${w.code}-${idx}`} className="break-words">
+                                      <span className="font-bold">[{w.code}]</span> {w.rawMessage}
+                                    </p>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
                           </div>
                         )}
                       </div>

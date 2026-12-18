@@ -1162,6 +1162,57 @@ fn is_broad_vendor_dir_name(name_lower: &str) -> bool {
             | "realtek"
             | "system32"
             | "syswow64"
+            | "composer"
+            | "npm-cache"
+            | "pip"
+            | "nuget"
+            | "pub"
+            | "yarn"
+            | "pnpm"
+            | "cargo"
+            | "rustup"
+            | "vcpkg"
+            | "go-build"
+            | "gradle"
+    )
+}
+
+fn is_generic_subdir_name(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "files"
+            | "cache"
+            | "caches"
+            | "state"
+            | "store"
+            | "local"
+            | "tools"
+            | "config"
+            | "settings"
+            | "profiles"
+            | "plugins"
+            | "addons"
+            | "themes"
+            | "users"
+            | "shared"
+            | "common"
+            | "default"
+            | "backup"
+            | "updates"
+            | "installer"
+            | "packages"
+            | "modules"
+            | "assets"
+            | "resources"
+            | "public"
+            | "locales"
+            | "fonts"
+            | "images"
+            | "icons"
+            | "scripts"
+            | "templates"
+            | "reports"
+            | "downloads"
     )
 }
 
@@ -1231,6 +1282,7 @@ fn scan_vendor_nested_2level(
                 let exact = match_tokens.iter().any(|t| *t == app_lower);
                 let fuzzy = !exact
                     && app_lower.len() >= 5
+                    && !is_generic_subdir_name(&app_lower)
                     && match_tokens
                         .iter()
                         .any(|t| t.len() >= 5 && (app_lower.contains(t) || t.contains(&app_lower)));
@@ -3361,6 +3413,14 @@ pub fn assess_portability_with_recipe(
     });
 
     let mut has_drivers = false;
+    let mut has_android_emu_driver = false;
+    let is_android_emu_path = |lower: &str| -> bool {
+        lower.contains("android_emulator_hypervisor_driver")
+            || lower.contains("hardware_accelerated_execution_manager")
+    };
+    if is_android_emu_path(&inst_lower) {
+        has_android_emu_driver = true;
+    }
     if let Some(inst) = install_location {
         let inst_path = Path::new(inst);
         if inst_path.is_dir() {
@@ -3371,6 +3431,18 @@ pub fn assess_portability_with_recipe(
                 .flatten()
             {
                 let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let entry_path_lower = entry
+                    .path()
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .to_ascii_lowercase();
+                if fname == "aehd.sys"
+                    || fname == "intelhaxm.sys"
+                    || is_android_emu_path(&entry_path_lower)
+                {
+                    has_android_emu_driver = true;
+                    continue;
+                }
                 if entry.file_type().is_file() && fname.ends_with(".sys") {
                     has_drivers = true;
                     break;
@@ -3379,14 +3451,17 @@ pub fn assess_portability_with_recipe(
                     fname.as_str(),
                     "easyanticheat"
                         | "battleye"
+                        | "bedaisy"
                         | "riot vanguard"
                         | "gameguard"
                         | "vgk.sys"
+                        | "vgc.sys"
                         | "winring0.sys"
                         | "winring0x64.sys"
                         | "mhyprot2.sys"
                 ) || fname.starts_with("easyanticheat")
                     || fname.starts_with("battleye")
+                    || fname.starts_with("bedaisy")
                 {
                     has_drivers = true;
                     break;
@@ -3448,6 +3523,13 @@ pub fn assess_portability_with_recipe(
             message: "Includes kernel drivers (.sys) or anti-cheat modules that require native installation and cannot migrate purely as portable files.".to_string(),
         });
     }
+    if has_android_emu_driver {
+        warnings.push(PortabilityWarning {
+            code: "android_emulator_driver".to_string(),
+            severity: "info".to_string(),
+            message: "Includes Android Emulator hypervisor driver (aehd.sys / intelhaxm.sys); SDK and AVD files remain relocatable, and hardware acceleration can be reinstalled via Android Studio SDK Manager on a new PC if needed.".to_string(),
+        });
+    }
     if has_services {
         warnings.push(PortabilityWarning {
             code: "windows_service".to_string(),
@@ -3493,6 +3575,17 @@ pub fn assess_portability_with_recipe(
         }
     }
 
+    if is_msi_bound
+        && (inst_lower.contains(r"\microsoft visual studio\") || super::recipes::has_vs_state_json_on_disk())
+        && !warnings.iter().any(|w| w.code == "vsconfig_available")
+    {
+        warnings.push(PortabilityWarning {
+            code: "vsconfig_available".to_string(),
+            severity: "info".to_string(),
+            message: "Visual Studio workloads can be exported as a portable .vsconfig manifest (via vswhere/state.json) and imported cleanly with Visual Studio Installer on a target PC.".to_string(),
+        });
+    }
+
     let portability_tier = if is_uwp
         || has_drivers
         || is_msi_bound
@@ -3502,6 +3595,7 @@ pub fn assess_portability_with_recipe(
         "system_bound".to_string()
     } else if effective_has_com
         || requires_admin
+        || has_android_emu_driver
         || stack_tier_hint.as_deref() == Some("relocatable_remap")
     {
         "relocatable_remap".to_string()
@@ -3720,18 +3814,25 @@ pub fn collect_app_footprint_with_context(
             r"SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots".to_string(),
         ));
     }
-    let in_folder_save_paths = scan_deep_layers_with_meta(
-        roots,
-        &app_name,
-        &publisher,
-        install_location.as_deref().map(Path::new),
-        detected_steam_app_id.as_deref(),
-        &pe_aliases,
-        &mut memory_items,
-        &mut cache_paths,
-        &mut seen_paths,
-        &mut explicit_registry_keys,
-    );
+    let skip_app_deep_scan = matched_recipe_id == Some("dev_dotfiles")
+        && matched_app.is_none()
+        && custom_app.is_none();
+    let in_folder_save_paths = if skip_app_deep_scan {
+        Vec::new()
+    } else {
+        scan_deep_layers_with_meta(
+            roots,
+            &app_name,
+            &publisher,
+            install_location.as_deref().map(Path::new),
+            detected_steam_app_id.as_deref(),
+            &pe_aliases,
+            &mut memory_items,
+            &mut cache_paths,
+            &mut seen_paths,
+            &mut explicit_registry_keys,
+        )
+    };
 
     let runtime_size_bytes = install_location
         .as_deref()
@@ -4659,6 +4760,205 @@ mod tests {
         let portable = assess_portability(Some(r"D:\Games\Hollow Knight"), None, &[], &[]);
         assert!(!portable.is_msi_bound);
         assert_eq!(portable.portability_tier, "portable");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_emulator_drivers_emit_info_hint_not_kernel_anticheat() {
+        let root = make_temp_test_dir("android_emu_drv");
+        let aehd_dir = root
+            .join("Android")
+            .join("Sdk")
+            .join("extras")
+            .join("google")
+            .join("Android_Emulator_Hypervisor_Driver");
+        let haxm_dir = root
+            .join("Android")
+            .join("Sdk")
+            .join("extras")
+            .join("intel")
+            .join("Hardware_Accelerated_Execution_Manager");
+        let eac_dir = root.join("GameWithEAC");
+        let vgc_dir = root.join("GameWithVGC");
+        std::fs::create_dir_all(&aehd_dir).unwrap();
+        std::fs::create_dir_all(&haxm_dir).unwrap();
+        std::fs::create_dir_all(&eac_dir).unwrap();
+        std::fs::create_dir_all(&vgc_dir).unwrap();
+
+        std::fs::write(aehd_dir.join("aehd.sys"), b"AEHD").unwrap();
+        std::fs::write(haxm_dir.join("intelhaxm.sys"), b"HAXM").unwrap();
+        std::fs::write(eac_dir.join("EasyAntiCheat_EOS.sys"), b"EAC").unwrap();
+        std::fs::write(vgc_dir.join("vgc.sys"), b"VGC").unwrap();
+
+        let aehd_port = assess_portability_with_recipe(
+            Some(aehd_dir.to_string_lossy().as_ref()),
+            None,
+            &[],
+            &[],
+            Some("android_sdk"),
+        );
+        assert!(!aehd_port.has_drivers);
+        assert_eq!(aehd_port.portability_tier, "relocatable_remap");
+        assert!(!aehd_port
+            .warnings
+            .iter()
+            .any(|w| w.code == "kernel_driver_anticheat"));
+        let aehd_warn = aehd_port
+            .warnings
+            .iter()
+            .find(|w| w.code == "android_emulator_driver")
+            .expect("aehd.sys should emit android_emulator_driver");
+        assert_eq!(aehd_warn.severity, "info");
+
+        let haxm_port = assess_portability(
+            Some(haxm_dir.to_string_lossy().as_ref()),
+            None,
+            &[],
+            &[],
+        );
+        assert!(!haxm_port.has_drivers);
+        assert_eq!(haxm_port.portability_tier, "relocatable_remap");
+        assert!(!haxm_port
+            .warnings
+            .iter()
+            .any(|w| w.code == "kernel_driver_anticheat"));
+        assert!(haxm_port
+            .warnings
+            .iter()
+            .any(|w| w.code == "android_emulator_driver"));
+
+        let eac_port = assess_portability(
+            Some(eac_dir.to_string_lossy().as_ref()),
+            None,
+            &[],
+            &[],
+        );
+        assert!(eac_port.has_drivers);
+        assert_eq!(eac_port.portability_tier, "system_bound");
+        assert!(eac_port
+            .warnings
+            .iter()
+            .any(|w| w.code == "kernel_driver_anticheat"));
+        assert!(!eac_port
+            .warnings
+            .iter()
+            .any(|w| w.code == "android_emulator_driver"));
+
+        let vgc_port = assess_portability(
+            Some(vgc_dir.to_string_lossy().as_ref()),
+            None,
+            &[],
+            &[],
+        );
+        assert!(vgc_port.has_drivers);
+        assert_eq!(vgc_port.portability_tier, "system_bound");
+        assert!(vgc_port
+            .warnings
+            .iter()
+            .any(|w| w.code == "kernel_driver_anticheat"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dev_dotfiles_excludes_composer_files_and_keeps_genuine_dotfiles() {
+        let root = make_temp_test_dir("dev_dotfiles_noise");
+        let local = root.join("Local");
+        let composer_files = local.join("Composer").join("files");
+        let wt_settings = local
+            .join("Packages")
+            .join("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+            .join("LocalState");
+        let gitconfig = root.join(".gitconfig");
+        std::fs::create_dir_all(&composer_files).unwrap();
+        std::fs::create_dir_all(&wt_settings).unwrap();
+        std::fs::write(composer_files.join("pkg.zip"), b"ZIP").unwrap();
+        std::fs::write(wt_settings.join("settings.json"), b"{}").unwrap();
+        std::fs::write(&gitconfig, b"[user]\n\tname = Test\n").unwrap();
+
+        let roots = DiscoveryRoots {
+            localappdata: Some(local.clone()),
+            ..Default::default()
+        };
+
+        // 1. Direct deep scan for "Developer Dotfiles & Terminal" must NOT surface Composer\files
+        let mut mem = Vec::new();
+        let mut cache = Vec::new();
+        let mut seen = HashSet::new();
+        let mut exp_reg = Vec::new();
+        scan_deep_layers_with_meta(
+            &roots,
+            "Developer Dotfiles & Terminal",
+            "",
+            None,
+            None,
+            &[],
+            &mut mem,
+            &mut cache,
+            &mut seen,
+            &mut exp_reg,
+        );
+        assert!(
+            !mem.iter().any(|m| m.path.to_ascii_lowercase().contains("composer")),
+            "Composer\\files must not be surfaced by 2-level vendor scan: {:?}",
+            mem
+        );
+
+        // 2. Full collect_app_footprint_with_context for dev_dotfiles keeps genuine dotfiles and omits Composer\files
+        let stack = DevStack {
+            id: "dev_dotfiles".to_string(),
+            recipe_id: "dev_dotfiles".to_string(),
+            name: "Developer Dotfiles & Terminal".to_string(),
+            description: "Dotfiles".to_string(),
+            detected: true,
+            version: None,
+            root_path: None,
+            heavy_dirs: vec![
+                HeavyDirInfo {
+                    id: "dotfile_gitconfig".to_string(),
+                    label: ".gitconfig".to_string(),
+                    path: gitconfig.to_string_lossy().to_string(),
+                    size_bytes: 20,
+                    safety: RelocationSafety::Pinned,
+                    env_var_name: None,
+                    description: None,
+                    confidence: Some(ConfidenceLevel::Confirmed),
+                    reason: None,
+                },
+                HeavyDirInfo {
+                    id: "dotfile_wt_settings".to_string(),
+                    label: "Windows Terminal Settings".to_string(),
+                    path: wt_settings.join("settings.json").to_string_lossy().to_string(),
+                    size_bytes: 2,
+                    safety: RelocationSafety::Pinned,
+                    env_var_name: None,
+                    description: None,
+                    confidence: Some(ConfidenceLevel::Confirmed),
+                    reason: None,
+                },
+            ],
+            env_vars: vec![],
+            linked_stack_ids: vec![],
+            icon_key: "dev_dotfiles".to_string(),
+            is_custom: false,
+            portability: None,
+        };
+        let fp = collect_app_footprint_with_context(
+            "dev_dotfiles",
+            &[],
+            &[stack],
+            None,
+            None,
+            &roots,
+        )
+        .expect("dev_dotfiles footprint");
+        assert!(fp.memory_items.iter().any(|m| m.subkey == "dotfile_gitconfig"));
+        assert!(fp.memory_items.iter().any(|m| m.subkey == "dotfile_wt_settings"));
+        assert!(!fp
+            .memory_items
+            .iter()
+            .any(|m| m.path.to_ascii_lowercase().contains("composer")));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -207,13 +207,34 @@ pub fn edit_package_bundle_with_footprints(
                 requested_out.with_extension("exe")
             }
         }
-        PackOutputMode::CloneboxOnly | PackOutputMode::Both => {
+        PackOutputMode::CloneboxOnly | PackOutputMode::Both | PackOutputMode::InstallerFolder => {
             if requested_is_exe {
                 requested_out.with_extension("clonebox")
             } else {
                 requested_out.clone()
             }
         }
+    };
+    let primary_out = if output_mode == PackOutputMode::InstallerFolder {
+        let stem = primary_out
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(sfx::sanitize_package_file_stem)
+            .unwrap_or_else(|| sfx::sanitize_package_file_stem(&src_manifest.package_name));
+        let parent = primary_out.parent().unwrap_or_else(|| Path::new("."));
+        let dir = if parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case(&stem))
+            .unwrap_or(false)
+        {
+            parent.to_path_buf()
+        } else {
+            parent.join(&stem)
+        };
+        dir.join(format!("{}.clonebox", stem))
+    } else {
+        primary_out
     };
 
     // Determine target encryption & whether raw untouched blocks can be byte-copied verbatim
@@ -357,7 +378,7 @@ pub fn edit_package_bundle_with_footprints(
         PackOutputMode::ExeOnly => {
             primary_out.with_extension(format!("exe.tmp.{}", uuid::Uuid::new_v4()))
         }
-        PackOutputMode::CloneboxOnly | PackOutputMode::Both => {
+        PackOutputMode::CloneboxOnly | PackOutputMode::Both | PackOutputMode::InstallerFolder => {
             primary_out.with_extension(format!("clonebox.tmp.{}", uuid::Uuid::new_v4()))
         }
     };
@@ -741,6 +762,7 @@ pub fn edit_package_bundle_with_footprints(
                         env_vars: all_env_vars,
                         dependency_order,
                         runtime_snapshot: src_manifest.runtime_snapshot.clone(),
+                        vsconfig_json: src_manifest.vsconfig_json.clone(),
                     };
                     let manifest_bytes = serde_json::to_vec(&manifest)
                         .map_err(|e| format!("Failed to serialize manifest.json: {}", e))?;
@@ -850,6 +872,43 @@ pub fn edit_package_bundle_with_footprints(
                 &sfx_job,
             )?;
             (cbx_str, Some(created), cbx_len)
+        }
+        PackOutputMode::InstallerFolder => {
+            let cbx_len = fs::metadata(&primary_out)
+                .map(|m| m.len())
+                .unwrap_or(total_compressed_bytes);
+            let cbx_str = primary_out.to_string_lossy().to_string();
+            let folder_dir = primary_out.parent().unwrap_or_else(|| Path::new("."));
+            let stem = primary_out
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(sfx::sanitize_package_file_stem)
+                .unwrap_or_else(|| sfx::sanitize_package_file_stem(&src_manifest.package_name));
+            let setup_exe = folder_dir.join(format!("{}-Setup.exe", stem));
+            let stub = sfx::find_sfx_stub_exe()?;
+            let _ = sfx::write_lightweight_setup_stub(
+                &stub,
+                &setup_exe,
+                sfx_icon_uri.as_deref(),
+                cancel_flag,
+            )?;
+            let ico_path = folder_dir.join("package.ico");
+            let ico_opt = match sfx_icon_uri.as_deref() {
+                Some(uri) if sfx::write_ico_file_from_data_uri(uri, &ico_path).is_ok() => {
+                    Some(ico_path)
+                }
+                _ => None,
+            };
+            let _ = sfx::apply_folder_icon_and_desktop_ini(
+                folder_dir,
+                ico_opt.as_deref(),
+                Some(&src_manifest.package_name),
+            );
+            (
+                cbx_str,
+                Some(setup_exe.to_string_lossy().to_string()),
+                cbx_len,
+            )
         }
     };
 

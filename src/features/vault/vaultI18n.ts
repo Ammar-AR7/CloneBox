@@ -63,6 +63,8 @@ export const vaultTexts = {
       plain: 'عادية',
       sfxReady: 'يتوفر SFX .exe',
       standaloneSfx: 'SFX .exe مستقل',
+      installerFolder: 'مجلد مثبّت بأيقونة',
+      oversizeSfxWarning: 'تحذير: .exe > 3.8 ج.ب (حد ويندوز)',
       apps: 'برامج',
       layers: 'طبقات',
       actions: {
@@ -72,6 +74,8 @@ export const vaultTexts = {
         cacheMerge: 'دمج الكاش',
         verify: 'فحص BLAKE3',
         exportSfx: 'تصدير .exe ذاتي',
+        convertToSafeFolder: 'تحويل إلى مجلد مثبّت آمن',
+        convertToFolder: 'تحويل لمجلد مثبّت',
         openExplorer: 'فتح في المستكشف',
         delete: 'حذف',
       },
@@ -124,6 +128,10 @@ export const vaultTexts = {
     sfx: {
       exportingTitle: 'جاري تصدير المثبّت الذاتي .exe...',
       exportedToast: 'تم تصدير المثبّت الذاتي .exe بنجاح',
+    },
+    installerFolder: {
+      convertingTitle: 'جاري التحويل إلى مجلد مثبّت بأيقونة الحزمة...',
+      convertedToast: 'تم إنشاء مجلد المثبّت الآمن بنجاح',
     },
     editorModal: {
       title: 'محرر الحزمة التراكمي',
@@ -240,6 +248,8 @@ export const vaultTexts = {
       plain: 'Standard',
       sfxReady: 'SFX .exe Ready',
       standaloneSfx: 'Standalone .exe',
+      installerFolder: 'Icon-Branded Installer Folder',
+      oversizeSfxWarning: 'Warning: .exe > 3.8 GB (Windows Limit)',
       apps: 'apps',
       layers: 'layers',
       actions: {
@@ -249,6 +259,8 @@ export const vaultTexts = {
         cacheMerge: 'Cache Merge',
         verify: 'Verify BLAKE3',
         exportSfx: 'Export Self-Extracting .exe',
+        convertToSafeFolder: 'Convert to Safe Installer Folder',
+        convertToFolder: 'Create Installer Folder',
         openExplorer: 'Open in Explorer',
         delete: 'Delete',
       },
@@ -301,6 +313,10 @@ export const vaultTexts = {
     sfx: {
       exportingTitle: 'Exporting self-extracting .exe...',
       exportedToast: 'Self-extracting .exe exported successfully',
+    },
+    installerFolder: {
+      convertingTitle: 'Converting to icon-branded installer folder...',
+      convertedToast: 'Safe installer folder created successfully',
     },
     editorModal: {
       title: 'Incremental Package Editor',

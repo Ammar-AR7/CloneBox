@@ -27,6 +27,7 @@ import {
 import { Badge, Button, Card, Input, Switch } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
+import { APP_VERSION } from '@/core/i18n/translations';
 import { useJobStore } from '@/core/store/useJobStore';
 import { useTourStore } from '@/features/tour';
 import type { AppSettings } from '@/types/clonebox';
@@ -763,7 +764,7 @@ export const EngineIntegrationPanel: React.FC = () => {
                 <h3 className="text-sm font-extrabold text-[var(--color-title,#0E284D)]">
                   CloneBox Desktop
                 </h3>
-                <Badge variant="primary">v1.0.4</Badge>
+                <Badge variant="primary">v{APP_VERSION}</Badge>
               </div>
               <p className="text-xs text-[var(--color-muted,#475E7A)] mt-0.5">
                 {isRtl

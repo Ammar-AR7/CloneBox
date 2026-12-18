@@ -4,11 +4,14 @@ import { useQuery } from '@tanstack/react-query';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import {
+  AlertTriangle,
   Archive,
   ArrowLeft,
   ArrowRight,
   Check,
   FileArchive,
+  FolderCheck,
+  FolderOpen,
   FolderSearch,
   Loader2,
   Lock,
@@ -81,6 +84,8 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
   const [inspecting, setInspecting] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [convertingOversize, setConvertingOversize] = useState(false);
+  const [convertedFolderPath, setConvertedFolderPath] = useState<string | null>(null);
 
   // Password modal state
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
@@ -242,6 +247,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       setPathInput(data.path);
       setPackagePassword(passwordUsed);
       setInspectError(null);
+      setConvertedFolderPath(null);
       setCurrentStep(resumeOverride?.currentStep ?? 1);
       setPreflightReport(null);
       setPreflightError(null);
@@ -1084,11 +1090,44 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
     setPackagePath('');
     setPackagePassword('');
     setInspectError(null);
+    setConvertedFolderPath(null);
     setCurrentStep(1);
     setPreflightReport(null);
     setRestoreResult(null);
     setRestoreError(null);
     setRestoreSession?.(null);
+  };
+
+  const isOversizeSfxPackage = Boolean(
+    inspection &&
+      (inspection.oversizeSfx ||
+        (inspection.path.toLowerCase().endsWith('.exe') &&
+          inspection.fileSizeBytes > 3_800_000_000))
+  );
+
+  const handleConvertOversizeExe = async () => {
+    if (!inspection?.path) return;
+    setConvertingOversize(true);
+    try {
+      const res = await cloneboxApi.convertPackageToInstallerFolder({
+        packagePath: inspection.path,
+      });
+      const targetDir = res.installerDirPath || res.packagePath;
+      setConvertedFolderPath(targetDir);
+      addToast({
+        title: txt.oversizeSfx.convertedTitle,
+        description: targetDir,
+        variant: 'success',
+      });
+    } catch (err) {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setConvertingOversize(false);
+    }
   };
 
   const handleApplyQuickRelocate = useCallback(
@@ -1345,6 +1384,70 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       {/* 4-Step Wizard Content */}
       {inspection?.manifest && (
         <>
+          {isOversizeSfxPackage && (
+            <Card
+              data-testid="restore-oversize-sfx-banner"
+              className="p-3.5 sm:p-4 border-amber-500/45 bg-amber-500/10 space-y-2.5"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-xs sm:text-sm font-extrabold text-amber-900 dark:text-amber-200">
+                        {txt.oversizeSfx.title}
+                      </p>
+                      <Badge variant="warning" className="text-[10px]">
+                        {txt.oversizeSfx.badge}
+                      </Badge>
+                    </div>
+                    <p className="text-xs text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
+                      {txt.oversizeSfx.desc}
+                    </p>
+                  </div>
+                </div>
+
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={convertingOversize}
+                  onClick={() => void handleConvertOversizeExe()}
+                  className="shrink-0 self-start sm:self-center"
+                >
+                  <FolderCheck className="w-3.5 h-3.5" />
+                  <span>
+                    {convertingOversize
+                      ? txt.oversizeSfx.convertingBtn
+                      : txt.oversizeSfx.convertBtn}
+                  </span>
+                </Button>
+              </div>
+
+              {convertedFolderPath && (
+                <div className="pt-2 border-t border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0 flex-1">
+                    <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                      {txt.oversizeSfx.convertedTitle}:{' '}
+                    </span>
+                    <span dir="ltr" className="font-mono break-all selectable-text">
+                      {convertedFolderPath}
+                    </span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      void cloneboxApi.openInExplorer({ path: convertedFolderPath }).catch(() => {})
+                    }
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    <span>{txt.oversizeSfx.openFolderBtn}</span>
+                  </Button>
+                </div>
+              )}
+            </Card>
+          )}
+
           {/* Stepper Bar */}
           <Card className="p-3 sm:p-4">
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">

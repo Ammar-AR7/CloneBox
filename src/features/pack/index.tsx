@@ -35,15 +35,18 @@ import {
 } from '@/features/explorer/utils';
 import {
   applyFootprintOverride,
+  applyOutputExtensionForMode,
   buildFallbackCompressionEstimate,
   clearPackHandoff,
   computePackRequiredOutputBytes,
   DEFAULT_EXCLUSION_GLOBS,
+  getDefaultOutputFileName,
   getPackCopy,
   joinWindowsPath,
   matchDriveForPath,
   peekPackHandoff,
   sanitizePackageName,
+  SFX_SAFE_CEILING_BYTES,
 } from './utils';
 
 export const PackPage: React.FC = () => {
@@ -121,17 +124,8 @@ export const PackPage: React.FC = () => {
   const [password, setPassword] = useState<string>('');
   const [confirmPassword, setConfirmPassword] = useState<string>('');
   const [outputMode, setOutputMode] = useState<PackOutputMode>('clonebox_only');
+  const [oversizeAutoSwitched, setOversizeAutoSwitched] = useState<boolean>(false);
   const exportSfxExe = outputMode === 'exe_only' || outputMode === 'both';
-
-  const applyOutputExtension = (rawPath: string, mode: PackOutputMode): string => {
-    const trimmed = rawPath.trim();
-    if (!trimmed) return trimmed;
-    const desiredExt = mode === 'exe_only' ? '.exe' : '.clonebox';
-    if (/\.(clonebox|exe)$/i.test(trimmed)) {
-      return trimmed.replace(/\.(clonebox|exe)$/i, desiredExt);
-    }
-    return `${trimmed}${desiredExt}`;
-  };
 
   const userEditedNameRef = useRef(false);
   const userEditedPathRef = useRef(false);
@@ -209,8 +203,7 @@ export const PackPage: React.FC = () => {
       );
     }
     if (settings.vaultDir && !userEditedPathRef.current) {
-      const ext = outputMode === 'exe_only' ? 'exe' : 'clonebox';
-      const fileName = `${sanitizePackageName(packageName)}.${ext}`;
+      const fileName = getDefaultOutputFileName(packageName, outputMode);
       setOutputPath(joinWindowsPath(settings.vaultDir, fileName));
     }
     if (settings.appPathOverrides) {
@@ -234,8 +227,7 @@ export const PackPage: React.FC = () => {
         : sanitizePackageName(baseName);
     setPackageName(nextName);
     if (!userEditedPathRef.current) {
-      const ext = outputMode === 'exe_only' ? 'exe' : 'clonebox';
-      const fileName = `${nextName}.${ext}`;
+      const fileName = getDefaultOutputFileName(nextName, outputMode);
       setOutputPath(vaultDir ? joinWindowsPath(vaultDir, fileName) : fileName);
     }
   }, [selectedAppIds, installedApps, devStacks, vaultDir, outputMode]);
@@ -559,8 +551,7 @@ export const PackPage: React.FC = () => {
     userEditedNameRef.current = true;
     setPackageName(name);
     if (!userEditedPathRef.current) {
-      const ext = outputMode === 'exe_only' ? 'exe' : 'clonebox';
-      const fileName = `${sanitizePackageName(name)}.${ext}`;
+      const fileName = getDefaultOutputFileName(name, outputMode);
       setOutputPath(vaultDir ? joinWindowsPath(vaultDir, fileName) : fileName);
     }
   };
@@ -571,29 +562,51 @@ export const PackPage: React.FC = () => {
   };
 
   const handleOutputModeChange = (mode: PackOutputMode) => {
+    setOversizeAutoSwitched(false);
     setOutputMode(mode);
-    setOutputPath((prev) => applyOutputExtension(prev, mode));
+    setOutputPath((prev) => applyOutputExtensionForMode(prev, mode));
   };
 
   const canGoStep2 = selectedAppIds.length > 0 || extraPaths.length > 0;
   const isPasswordInvalid =
     encryptWithPassword && (password.trim().length === 0 || password !== confirmPassword);
 
-  const estimatedRequiredOutputBytes = useMemo(() => {
-    const estArchive = buildFallbackCompressionEstimate({
-      totalBytes: uncompressedBreakdown.totalBytes,
-      runtimeBytes: uncompressedBreakdown.runtimeBytes,
-      memoryBytes: uncompressedBreakdown.memoryBytes,
-      cacheBytes: uncompressedBreakdown.cacheBytes,
-      level: compressionLevel,
-      encrypted: encryptWithPassword,
-      exportSfx: exportSfxExe,
-    }).selected.estimatedOutputBytes;
-    return computePackRequiredOutputBytes({
-      estimatedArchiveBytes: estArchive,
-      outputMode,
-    });
-  }, [uncompressedBreakdown, compressionLevel, encryptWithPassword, exportSfxExe, outputMode]);
+  const estimatedArchiveOutputBytes = useMemo(
+    () =>
+      buildFallbackCompressionEstimate({
+        totalBytes: uncompressedBreakdown.totalBytes,
+        runtimeBytes: uncompressedBreakdown.runtimeBytes,
+        memoryBytes: uncompressedBreakdown.memoryBytes,
+        cacheBytes: uncompressedBreakdown.cacheBytes,
+        level: compressionLevel,
+        encrypted: encryptWithPassword,
+        exportSfx: exportSfxExe || outputMode === 'installer_folder',
+      }).selected.estimatedOutputBytes,
+    [uncompressedBreakdown, compressionLevel, encryptWithPassword, exportSfxExe, outputMode]
+  );
+
+  // Guard: auto-switch exe_only / both -> installer_folder when compressed output exceeds 3.5 GiB
+  useEffect(() => {
+    if (
+      estimatedArchiveOutputBytes > SFX_SAFE_CEILING_BYTES &&
+      (outputMode === 'exe_only' || outputMode === 'both')
+    ) {
+      setOutputMode('installer_folder');
+      setOversizeAutoSwitched(true);
+      setOutputPath((prev) => applyOutputExtensionForMode(prev, 'installer_folder'));
+    } else if (estimatedArchiveOutputBytes <= SFX_SAFE_CEILING_BYTES && oversizeAutoSwitched) {
+      setOversizeAutoSwitched(false);
+    }
+  }, [estimatedArchiveOutputBytes, outputMode, oversizeAutoSwitched]);
+
+  const estimatedRequiredOutputBytes = useMemo(
+    () =>
+      computePackRequiredOutputBytes({
+        estimatedArchiveBytes: estimatedArchiveOutputBytes,
+        outputMode,
+      }),
+    [estimatedArchiveOutputBytes, outputMode]
+  );
 
   const matchedOutputDrive = useMemo(
     () => matchDriveForPath(outputPath, drives),
@@ -934,6 +947,7 @@ export const PackPage: React.FC = () => {
           onChangeConfirmPassword={setConfirmPassword}
           outputMode={outputMode}
           onChangeOutputMode={handleOutputModeChange}
+          oversizeAutoSwitched={oversizeAutoSwitched}
           targetPathsForGuard={targetPathsForGuard}
           uncompressedBreakdown={uncompressedBreakdown}
           drives={drives}

@@ -323,6 +323,7 @@ pub enum PackOutputMode {
     CloneboxOnly,
     ExeOnly,
     Both,
+    InstallerFolder,
 }
 
 fn default_true_val() -> bool {
@@ -401,6 +402,10 @@ pub struct PackResult {
     pub encrypted: bool,
     #[serde(default)]
     pub skipped_locked_files: Vec<String>,
+    #[serde(default)]
+    pub installer_dir_path: Option<String>,
+    #[serde(default)]
+    pub oversize_sfx_rerouted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,6 +483,8 @@ pub struct PackageManifest {
     pub env_vars: Vec<EnvVarEntry>,
     pub dependency_order: Vec<String>,
     pub runtime_snapshot: Option<RuntimeSnapshot>,
+    #[serde(default)]
+    pub vsconfig_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -489,6 +496,8 @@ pub struct PackageInspection {
     pub requires_password: bool,
     pub manifest: Option<PackageManifest>,
     pub blocks: Vec<PackageBlockInfo>,
+    #[serde(default)]
+    pub oversize_sfx: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -804,6 +813,10 @@ pub struct VaultPackageSummary {
     pub has_sfx_sibling: bool,
     #[serde(default)]
     pub is_standalone_sfx: bool,
+    #[serde(default)]
+    pub oversize_sfx: bool,
+    #[serde(default)]
+    pub is_installer_folder: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

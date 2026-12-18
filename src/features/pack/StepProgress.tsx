@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  FolderCheck,
   FolderOpen,
   Gauge,
   HardDrive,
@@ -222,6 +223,52 @@ export const StepProgress: React.FC<StepProgressProps> = ({
             value={<BidiDuration ms={packResult.durationMs} lang={language} />}
           />
         </div>
+
+        {packResult.oversizeSfxRerouted && (
+          <div
+            data-testid="pack-oversize-rerouted-banner"
+            className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-xs"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-0.5">
+              <p className="font-bold text-amber-900 dark:text-amber-200">
+                {copy.step4.oversizeReroutedTitle}
+              </p>
+              <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
+                {copy.step4.oversizeReroutedDesc}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {packResult.installerDirPath && (
+          <div
+            data-testid="pack-result-installer-dir-card"
+            className="rounded-xl border border-sky-500/35 bg-sky-500/8 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+          >
+            <div className="min-w-0 space-y-1 flex-1">
+              <p className="text-[11px] font-bold text-[var(--color-primary,#00A0FF)] flex items-center gap-1.5">
+                <FolderCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>{copy.step4.installerDirGenerated}</span>
+              </p>
+              <p dir="ltr" className="text-xs font-mono truncate selectable-text">
+                {packResult.installerDirPath}
+              </p>
+              <p className="text-[11px] text-[var(--color-muted,#475E7A)] leading-relaxed">
+                {copy.step4.installerDirHint}
+              </p>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              className="shrink-0 self-start sm:self-center"
+              onClick={() => void handleOpenInExplorer(packResult.installerDirPath!)}
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>{copy.step4.openExplorer}</span>
+            </Button>
+          </div>
+        )}
 
         {packResult.sfxPath && (
           <div className="rounded-xl border border-[#00A0FF]/30 bg-[#00A0FF]/5 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">

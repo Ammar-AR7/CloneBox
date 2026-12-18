@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { save } from '@tauri-apps/plugin-dialog';
+import { open as openDialog, save } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   FileArchive,
+  FolderCheck,
   FolderOutput,
   Gauge,
   HardDrive,
@@ -30,9 +31,12 @@ import {
   computePackRequiredOutputBytes,
   evaluatePasswordStrength,
   getCompressionProfile,
+  getDefaultOutputFileName,
   getPackCopy,
+  joinWindowsPath,
   matchDriveForPath,
   sanitizePackageName,
+  SFX_SAFE_CEILING_BYTES,
 } from './utils';
 
 export interface UncompressedBreakdown {
@@ -57,6 +61,7 @@ interface StepSecurityProps {
   onChangeConfirmPassword: (pw: string) => void;
   outputMode: PackOutputMode;
   onChangeOutputMode: (mode: PackOutputMode) => void;
+  oversizeAutoSwitched?: boolean;
   targetPathsForGuard: string[];
   uncompressedBreakdown?: UncompressedBreakdown;
   drives?: DriveInfo[];
@@ -80,6 +85,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   onChangeConfirmPassword,
   outputMode,
   onChangeOutputMode,
+  oversizeAutoSwitched = false,
   targetPathsForGuard,
   uncompressedBreakdown,
   drives: drivesProp,
@@ -88,6 +94,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   runningSelectedApps = [],
 }) => {
   const exportSfxExe = outputMode === 'exe_only' || outputMode === 'both';
+  const hasCompanionStub = exportSfxExe || outputMode === 'installer_folder';
   const language = useUIStore((s) => s.language);
   const addToast = useJobStore((s) => s.addToast);
   const copy = getPackCopy(language);
@@ -150,6 +157,10 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   });
 
   const estimate = estimateQuery.data ?? fallbackEstimate;
+  const isOversizeForExe = estimate.selected.estimatedOutputBytes > SFX_SAFE_CEILING_BYTES;
+  const showOversizeGuard =
+    isOversizeForExe &&
+    (exportSfxExe || (oversizeAutoSwitched && outputMode === 'installer_folder'));
   const fastPreset = estimate.presets.find((p) => p.tier === 'fast') ?? estimate.presets[0];
   const balancedPreset = estimate.presets.find((p) => p.tier === 'balanced') ?? estimate.presets[1];
   const ultraPreset = estimate.presets.find((p) => p.tier === 'ultra') ?? estimate.presets[2];
@@ -197,8 +208,22 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
       return;
     }
     try {
+      if (outputMode === 'installer_folder') {
+        const picked = await openDialog({
+          directory: true,
+          multiple: false,
+          title: copy.step3.browseSave,
+        });
+        if (typeof picked === 'string' && picked.trim()) {
+          const cleanName = sanitizePackageName(packageName);
+          const trimmed = picked.trim().replace(/[\\/]+$/, '');
+          const alreadyNamed = trimmed.toLowerCase().endsWith(cleanName.toLowerCase());
+          onChangeOutputPath(alreadyNamed ? trimmed : joinWindowsPath(trimmed, cleanName));
+        }
+        return;
+      }
       const isExeOnly = outputMode === 'exe_only';
-      const defaultFile = `${sanitizePackageName(packageName)}.${isExeOnly ? 'exe' : 'clonebox'}`;
+      const defaultFile = getDefaultOutputFileName(packageName, outputMode);
       const picked = await save({
         title: copy.step3.browseSave,
         defaultPath: outputPath || defaultFile,
@@ -488,7 +513,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                       </BidiValue>
                     </span>
                   )}
-                  {exportSfxExe && (
+                  {hasCompanionStub && (
                     <span className="text-[10px] font-semibold text-[var(--color-primary,#00A0FF)] inline-flex items-center gap-1">
                       <span>+</span>
                       <BidiBytes bytes={Math.round(6.5 * 1024 * 1024)} prefix="~" lang={language} />
@@ -568,12 +593,21 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                     title: copy.step3.modeExeOnlyTitle,
                     desc: copy.step3.modeExeOnlyDesc,
                     icon: <TerminalSquare className="w-4 h-4 text-emerald-500 shrink-0" />,
+                    warnOversize: isOversizeForExe,
                   },
                   {
                     mode: 'both' as PackOutputMode,
                     title: copy.step3.modeBothTitle,
                     desc: copy.step3.modeBothDesc,
                     icon: <Layers className="w-4 h-4 text-amber-500 shrink-0" />,
+                    warnOversize: isOversizeForExe,
+                  },
+                  {
+                    mode: 'installer_folder' as PackOutputMode,
+                    title: copy.step3.modeInstallerFolderTitle,
+                    desc: copy.step3.modeInstallerFolderDesc,
+                    badge: copy.step3.modeInstallerFolderBadge,
+                    icon: <FolderCheck className="w-4 h-4 text-sky-500 shrink-0" />,
                   },
                 ]
               ).map((opt) => {
@@ -593,9 +627,21 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                   >
                     <div className="mt-0.5">{opt.icon}</div>
                     <div className="min-w-0 flex-1">
-                      <p className="text-xs font-bold text-[var(--color-title,#0E284D)]">
-                        {opt.title}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+                          {opt.title}
+                        </p>
+                        {opt.badge && (
+                          <Badge variant="success" className="text-[10px] px-1.5 py-0">
+                            {opt.badge}
+                          </Badge>
+                        )}
+                        {opt.warnOversize && (
+                          <Badge variant="warning" className="text-[10px] px-1.5 py-0">
+                            {language === 'ar' ? 'حد 4 ج.ب' : '> 3.5 GB Limit'}
+                          </Badge>
+                        )}
+                      </div>
                       <p className="text-[11px] text-[var(--color-muted,#475E7A)] leading-snug">
                         {opt.desc}
                       </p>
@@ -604,6 +650,54 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                 );
               })}
             </div>
+
+            {showOversizeGuard && (
+              <div
+                data-testid="pack-oversize-sfx-guard"
+                className="rounded-xl border border-amber-500/45 bg-amber-500/10 p-3 space-y-2"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <p className="text-xs font-extrabold text-amber-900 dark:text-amber-200">
+                        {copy.step3.oversizeGuard.title}
+                      </p>
+                      {oversizeAutoSwitched && (
+                        <Badge variant="success" className="text-[10px] px-1.5 py-0">
+                          {copy.step3.oversizeGuard.autoSwitchedBadge}
+                        </Badge>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
+                      {oversizeAutoSwitched
+                        ? copy.step3.oversizeGuard.descAutoSwitched
+                        : copy.step3.oversizeGuard.descExeSelected}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {outputMode !== 'installer_folder' && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => onChangeOutputMode('installer_folder')}
+                    >
+                      <FolderCheck className="w-3.5 h-3.5" />
+                      <span>{copy.step3.oversizeGuard.switchToFolderBtn}</span>
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onChangeOutputMode('clonebox_only')}
+                  >
+                    <FileArchive className="w-3.5 h-3.5" />
+                    <span>{copy.step3.oversizeGuard.switchToCloneboxBtn}</span>
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         </Card>
       </div>

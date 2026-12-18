@@ -5,13 +5,13 @@ use clonebox_lib::archive::format::{
     ENTRY_TYPE_SYMLINK, ROOTS_META_PATH,
 };
 use clonebox_lib::archive::restorer::detect_existing_apps_for_manifest;
-use clonebox_lib::archive::sfx::{self, PayloadSliceReader};
+use clonebox_lib::archive::sfx::{self, ReadSeek};
 use clonebox_lib::archive::tokens::{detokenize_config_bytes, detokenize_string, TokenContext};
 use clonebox_lib::models::{ExistingAppStatus, JobRegistry, PackageManifest};
 use clonebox_lib::{archive, desktop, process_guard};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 struct CliArgs {
@@ -118,18 +118,123 @@ struct ExtractSummary {
     skipped_app_names: Vec<String>,
 }
 
-fn open_self_payload(exe_path: &Path) -> Result<PayloadSliceReader, String> {
-    let exe_file =
-        File::open(exe_path).map_err(|e| format!("Failed to open self executable: {}", e))?;
-    let mut trailer_reader = BufReader::new(&exe_file);
-    let (payload_offset, trailer_offset) = sfx::read_sfx_trailer(&mut trailer_reader)?;
-    let payload_file =
-        File::open(exe_path).map_err(|e| format!("Failed to reopen self executable: {}", e))?;
-    Ok(PayloadSliceReader::new(
-        payload_file,
-        payload_offset,
-        trailer_offset - payload_offset,
-    ))
+struct StubPayloadSource {
+    path: PathBuf,
+    is_embedded_sfx: bool,
+}
+
+fn resolve_stub_payload_source(exe_path: &Path) -> Result<StubPayloadSource, String> {
+    if sfx::is_sfx_executable(exe_path) {
+        return Ok(StubPayloadSource {
+            path: exe_path.to_path_buf(),
+            is_embedded_sfx: true,
+        });
+    }
+    if let Some(companion) = sfx::find_companion_clonebox(exe_path) {
+        return Ok(StubPayloadSource {
+            path: companion,
+            is_embedded_sfx: false,
+        });
+    }
+    Err(
+        "This executable does not contain an embedded CloneBox package payload or a companion .clonebox file in the same folder."
+            .to_string(),
+    )
+}
+
+fn has_uac_resume_arg() -> bool {
+    std::env::args()
+        .skip(1)
+        .any(|a| a == "--uac-resume" || a.starts_with("--uac-resume="))
+}
+
+fn parse_exe_from_shell_command(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cand = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    let p = PathBuf::from(cand);
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn find_installed_clonebox_exe(self_exe: &Path) -> Option<PathBuf> {
+    let self_canon = fs::canonicalize(self_exe).ok();
+    let is_distinct_exe = |cand: &Path| -> bool {
+        if !cand.is_file() {
+            return false;
+        }
+        match (&self_canon, fs::canonicalize(cand).ok()) {
+            (Some(a), Some(b)) => a != &b,
+            _ => true,
+        }
+    };
+
+    if let Some(dir) = self_exe.parent() {
+        let local = dir.join("clonebox.exe");
+        if is_distinct_exe(&local) {
+            return Some(local);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
+        use winreg::RegKey;
+
+        for (hive, subkey) in [
+            (
+                HKEY_CURRENT_USER,
+                r"Software\Classes\CloneBox.Package\shell\open\command",
+            ),
+            (
+                HKEY_CLASSES_ROOT,
+                r"CloneBox.Package\shell\open\command",
+            ),
+        ] {
+            if let Ok(key) = RegKey::predef(hive).open_subkey(subkey) {
+                if let Ok(cmd) = key.get_value::<String, _>("") {
+                    if let Some(p) = parse_exe_from_shell_command(&cmd) {
+                        if is_distinct_exe(&p) {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(&local_app)
+                .join("Programs")
+                .join("CloneBox")
+                .join("clonebox.exe"),
+        );
+        candidates.push(PathBuf::from(local_app).join("CloneBox").join("clonebox.exe"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(PathBuf::from(pf).join("CloneBox").join("clonebox.exe"));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(pf86).join("CloneBox").join("clonebox.exe"));
+    }
+
+    candidates.into_iter().find(|p| is_distinct_exe(p))
+}
+
+fn open_self_payload(pkg_path: &Path) -> Result<Box<dyn ReadSeek>, String> {
+    let (reader, _, _) = sfx::open_package_reader(pkg_path)?;
+    Ok(reader)
 }
 
 struct SfxPreview {
@@ -508,15 +613,12 @@ fn get_sfx_bootstrap_info(
     Some(state.0.clone())
 }
 
-fn run_tauri_installer_gui(exe_path: &Path) -> Result<(), String> {
+fn run_tauri_installer_gui(pkg_path: &Path) -> Result<(), String> {
     desktop::load_and_consume_uac_resume_from_args();
     let uac_resume_payload = desktop::take_pending_uac_resume();
 
-    // Verify embedded CBXSFX01 archive before starting WebView2
-    let (mut reader, _size, is_sfx) = sfx::open_package_reader(exe_path)?;
-    if !is_sfx {
-        return Err("This executable does not contain an embedded CloneBox package payload.".to_string());
-    }
+    // Verify embedded CBXSFX01 archive or companion .clonebox before starting WebView2
+    let (mut reader, _size, _is_sfx) = sfx::open_package_reader(pkg_path)?;
     let (header, index) = format::read_archive_metadata(&mut reader)?;
     let encrypted = header.is_encrypted();
     let (package_name, primary_icon_uri) = if !encrypted {
@@ -550,7 +652,7 @@ fn run_tauri_installer_gui(exe_path: &Path) -> Result<(), String> {
     };
 
     let bootstrap = SfxBootstrapPayload {
-        package_path: exe_path.to_string_lossy().to_string(),
+        package_path: pkg_path.to_string_lossy().to_string(),
         package_name: package_name.clone(),
         encrypted,
     };
@@ -670,6 +772,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
 
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("Failed to locate running executable: {}", e))?;
+    let payload_src = resolve_stub_payload_source(&exe_path)?;
 
     let opts = ExtractOptions {
         target: cli.target,
@@ -681,7 +784,7 @@ fn run_cli(cli: CliArgs) -> Result<(), String> {
         skip_existing_apps: false,
     };
 
-    let summary = extract_sfx_archive(&exe_path, &opts, true, |_, _| {})?;
+    let summary = extract_sfx_archive(&payload_src.path, &opts, true, |_, _| {})?;
     println!(
         "CloneBox SFX: '{}' ({} app(s), {} block(s))",
         summary.package_name, summary.app_count, summary.block_count
@@ -1707,10 +1810,47 @@ fn main() {
         }
     };
 
-    // STEP A: Launch unified standalone Setup Wizard GUI directly (independent of installed CloneBox)
-    if let Err(tauri_err) = run_tauri_installer_gui(&exe_path) {
-        // If embedded payload is missing/corrupt, show crisp native error unless WebView2 itself failed
-        if !sfx::is_sfx_executable(&exe_path) {
+    let payload_src = match resolve_stub_payload_source(&exe_path) {
+        Ok(src) => src,
+        Err(err) => {
+            #[cfg(target_os = "windows")]
+            {
+                let title: Vec<u16> = "CloneBox Setup\0".encode_utf16().collect();
+                let body: Vec<u16> = format!("{}\0", err).encode_utf16().collect();
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                        None,
+                        windows::core::PCWSTR(body.as_ptr()),
+                        windows::core::PCWSTR(title.as_ptr()),
+                        windows::Win32::UI::WindowsAndMessaging::MB_OK
+                            | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+                    );
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            eprintln!("CloneBox Setup Error: {}", err);
+            std::process::exit(1);
+        }
+    };
+
+    // Companion .clonebox mode: if CloneBox is installed on this PC (and not --force-standalone / UAC resume),
+    // launch CloneBox directly into the full interactive Restore Wizard pointing to the companion .clonebox.
+    if !payload_src.is_embedded_sfx && !cli.force_standalone && !has_uac_resume_arg() {
+        if let Some(installed_cbx) = find_installed_clonebox_exe(&exe_path) {
+            if std::process::Command::new(&installed_cbx)
+                .arg(&payload_src.path)
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    // STEP A: Launch unified standalone Setup Wizard GUI directly (embedded SFX or companion .clonebox fallback)
+    if let Err(tauri_err) = run_tauri_installer_gui(&payload_src.path) {
+        // If payload is unreadable/corrupt and not an embedded SFX or valid companion archive, show error
+        if !payload_src.is_embedded_sfx && !payload_src.path.is_file() {
             #[cfg(target_os = "windows")]
             {
                 let title: Vec<u16> = "CloneBox Setup\0".encode_utf16().collect();
@@ -1731,7 +1871,7 @@ fn main() {
         // STEP B: Fallback to native Win32 setup wizard if WebView2 runtime is unavailable
         #[cfg(target_os = "windows")]
         {
-            if let Err(err) = win32_wizard::run_visual_wizard(exe_path) {
+            if let Err(err) = win32_wizard::run_visual_wizard(payload_src.path) {
                 let title: Vec<u16> = "CloneBox SFX Error\0".encode_utf16().collect();
                 let body: Vec<u16> = format!("{}\0", err).encode_utf16().collect();
                 unsafe {

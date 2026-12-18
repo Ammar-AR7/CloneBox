@@ -197,7 +197,11 @@ export interface AppLayerSelection {
   selectedMemorySubkeys?: string[];
 }
 
-export type PackOutputMode = 'clonebox_only' | 'exe_only' | 'both';
+export type PackOutputMode =
+  | 'clonebox_only'
+  | 'exe_only'
+  | 'both'
+  | 'installer_folder';
 
 export interface PackConfig {
   packageName: string;
@@ -224,10 +228,12 @@ export interface PackConfig {
 export interface PackResult {
   packagePath: string;
   sfxPath?: string;
+  installerDirPath?: string | null;
   totalUncompressedBytes: number;
   totalCompressedBytes: number;
   outputFileBytes?: number;
   sfxFileBytes?: number;
+  oversizeSfxRerouted?: boolean;
   compressionRatio: number;
   blockCount: number;
   durationMs: number;
@@ -294,6 +300,7 @@ export interface PackageInspection {
   fileSizeBytes: number;
   encrypted: boolean;
   requiresPassword: boolean;
+  oversizeSfx?: boolean;
   manifest?: PackageManifest;
   blocks: PackageBlockInfo[];
 }
@@ -531,6 +538,8 @@ export interface VaultPackageSummary {
   totalLayerCount: number;
   hasSfxSibling: boolean;
   isStandaloneSfx?: boolean;
+  oversizeSfx?: boolean;
+  isInstallerFolder?: boolean;
 }
 
 export type ActivityAction =

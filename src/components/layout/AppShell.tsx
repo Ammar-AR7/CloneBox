@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { useUIStore, isDarkTheme } from '@/core/store/useUIStore';
 import { getRouteForJobType, useJobStore } from '@/core/store/useJobStore';
-import { getTranslations } from '@/core/i18n/translations';
+import { APP_VERSION, getTranslations } from '@/core/i18n/translations';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { Button, Modal } from '@/shared/ui';
 import { TourContainer, useTourStore } from '@/features/tour';
@@ -407,7 +407,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           {!sidebarCollapsed && (
             <div className="px-2 pt-2 border-t border-[var(--surface-border,#DDE7F3)] text-[11px] text-[var(--color-muted,#475E7A)]">
               <p className="font-bold text-[var(--color-title,#0E284D)] truncate">
-                CloneBox v1.0.4
+                CloneBox v{APP_VERSION}
               </p>
               <p className="truncate opacity-80">.clonebox • Windows</p>
             </div>

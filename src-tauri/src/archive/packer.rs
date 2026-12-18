@@ -18,7 +18,7 @@ use crate::models::{
 use glob::Pattern;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -942,11 +942,104 @@ pub fn estimate_required_pack_output_bytes(
     let archive_est = est_payload.saturating_add(overhead);
     match output_mode {
         PackOutputMode::CloneboxOnly => archive_est,
-        PackOutputMode::ExeOnly => archive_est.saturating_add(stub_bytes_hint),
+        PackOutputMode::ExeOnly | PackOutputMode::InstallerFolder => {
+            archive_est.saturating_add(stub_bytes_hint)
+        }
         PackOutputMode::Both => archive_est
             .saturating_mul(2)
             .saturating_add(stub_bytes_hint),
     }
+}
+
+pub(crate) fn extract_stem_preserving_dots(path: &Path, fallback_name: &str) -> String {
+    let raw_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let base = match raw_name {
+        Some(name) => {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".clonebox") && name.len() > ".clonebox".len() {
+                &name[..name.len() - ".clonebox".len()]
+            } else if lower.ends_with(".exe") && name.len() > ".exe".len() {
+                &name[..name.len() - ".exe".len()]
+            } else {
+                name
+            }
+        }
+        None => fallback_name,
+    };
+    sfx::sanitize_package_file_stem(base)
+}
+
+pub(crate) fn resolve_installer_folder_targets(
+    requested_out: &Path,
+    package_name: &str,
+) -> (PathBuf, String, PathBuf, PathBuf) {
+    let stem = extract_stem_preserving_dots(requested_out, package_name);
+    let parent = requested_out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let folder_dir = if parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case(&stem))
+        .unwrap_or(false)
+    {
+        parent.to_path_buf()
+    } else {
+        parent.join(&stem)
+    };
+    let cbx_path = folder_dir.join(format!("{}.clonebox", stem));
+    let setup_exe_path = folder_dir.join(format!("{}-Setup.exe", stem));
+    (folder_dir, stem, cbx_path, setup_exe_path)
+}
+
+fn finalize_installer_folder_artifacts(
+    folder_dir: &Path,
+    setup_exe_path: &Path,
+    stub_path: &Path,
+    package_name: &str,
+    icon_uri: Option<&str>,
+    vsconfig_json: Option<&str>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Result<u64, String> {
+    fs::create_dir_all(folder_dir).map_err(|e| {
+        format!(
+            "Failed to create installer folder '{}': {}",
+            folder_dir.display(),
+            e
+        )
+    })?;
+
+    let setup_len = sfx::write_lightweight_setup_stub(
+        stub_path,
+        setup_exe_path,
+        icon_uri,
+        cancel_flag,
+    )?;
+
+    let ico_path = folder_dir.join("package.ico");
+    let ico_opt = match icon_uri {
+        Some(uri) if sfx::write_ico_file_from_data_uri(uri, &ico_path).is_ok() => Some(ico_path),
+        _ => None,
+    };
+
+    if let Err(err) = sfx::apply_folder_icon_and_desktop_ini(
+        folder_dir,
+        ico_opt.as_deref(),
+        Some(package_name),
+    ) {
+        let _ = err; // Fail-safe: folder icon metadata is best-effort and never blocks package completion
+    }
+
+    if let Some(vsc) = vsconfig_json {
+        let _ = fs::write(folder_dir.join("visual_studio.vsconfig"), vsc.as_bytes());
+    }
+
+    Ok(setup_len)
 }
 
 pub(crate) fn check_target_drive_free_space(
@@ -2313,6 +2406,31 @@ pub fn pack_bundle_with_options(
     part_raw_limit: u64,
     free_space_override: Option<(&str, u64)>,
 ) -> Result<PackResult, String> {
+    pack_bundle_with_limits(
+        config,
+        footprints,
+        app,
+        cancel_flag,
+        job_id,
+        part_raw_limit,
+        free_space_override,
+        sfx::MAX_EMBEDDED_SFX_BYTES,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_bundle_with_limits(
+    config: &PackConfig,
+    footprints: &[AppFootprint],
+    app: Option<&tauri::AppHandle>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    job_id: &str,
+    part_raw_limit: u64,
+    free_space_override: Option<(&str, u64)>,
+    sfx_limit_bytes: u64,
+    stub_override: Option<&Path>,
+) -> Result<PackResult, String> {
     let start = Instant::now();
 
     if footprints.is_empty()
@@ -2334,30 +2452,13 @@ pub fn pack_bundle_with_options(
         })
         .collect();
 
-    let output_mode = config.effective_output_mode();
+    let requested_mode = config.effective_output_mode();
     let requested_out = PathBuf::from(&config.output_path);
     let requested_is_exe = requested_out
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("exe"))
         .unwrap_or(false);
-
-    let primary_out = match output_mode {
-        PackOutputMode::ExeOnly => {
-            if requested_is_exe {
-                requested_out.clone()
-            } else {
-                requested_out.with_extension("exe")
-            }
-        }
-        PackOutputMode::CloneboxOnly | PackOutputMode::Both => {
-            if requested_is_exe {
-                requested_out.with_extension("clonebox")
-            } else {
-                requested_out.clone()
-            }
-        }
-    };
 
     let estimated_footprints_bytes: u64 = effective_footprints
         .iter()
@@ -2388,8 +2489,10 @@ pub fn pack_bundle_with_options(
     let estimated_extra_bytes = estimate_extra_paths_raw_bytes(&config.extra_paths);
     let estimated_collect_bytes = estimated_footprints_bytes.saturating_add(estimated_extra_bytes);
 
-    let stub_bytes_hint = if output_mode == PackOutputMode::CloneboxOnly {
+    let stub_bytes_hint = if requested_mode == PackOutputMode::CloneboxOnly {
         0
+    } else if let Some(stub) = stub_override {
+        fs::metadata(stub).map(|m| m.len()).unwrap_or(8 * 1024 * 1024)
     } else {
         sfx::find_sfx_stub_exe()
             .ok()
@@ -2397,6 +2500,47 @@ pub fn pack_bundle_with_options(
             .map(|m| m.len())
             .unwrap_or(8 * 1024 * 1024)
     };
+
+    // Enforce Windows PE 4 GiB ceiling upfront: reroute ExeOnly/Both to icon-branded InstallerFolder
+    let mut oversize_sfx_rerouted = false;
+    let mut output_mode = if matches!(requested_mode, PackOutputMode::ExeOnly | PackOutputMode::Both) {
+        let est_exe_bytes = estimate_required_pack_output_bytes(
+            PackOutputMode::ExeOnly,
+            config.compression_level,
+            estimated_collect_bytes,
+            stub_bytes_hint,
+        );
+        if est_exe_bytes > sfx_limit_bytes {
+            oversize_sfx_rerouted = true;
+            PackOutputMode::InstallerFolder
+        } else {
+            requested_mode
+        }
+    } else {
+        requested_mode
+    };
+
+    let (installer_folder_dir, installer_stem, installer_cbx_path, installer_setup_exe) =
+        resolve_installer_folder_targets(&requested_out, &config.package_name);
+
+    let mut primary_out = match output_mode {
+        PackOutputMode::ExeOnly => {
+            if requested_is_exe {
+                requested_out.clone()
+            } else {
+                requested_out.with_extension("exe")
+            }
+        }
+        PackOutputMode::CloneboxOnly | PackOutputMode::Both => {
+            if requested_is_exe {
+                requested_out.with_extension("clonebox")
+            } else {
+                requested_out.clone()
+            }
+        }
+        PackOutputMode::InstallerFolder => installer_cbx_path.clone(),
+    };
+
     let required_disk_bytes = estimate_required_pack_output_bytes(
         output_mode,
         config.compression_level,
@@ -2436,12 +2580,17 @@ pub fn pack_bundle_with_options(
     let progress = StreamingProgressCtx::new(app, job_id, start, estimated_collect_bytes);
 
     if let Some(handle) = app {
+        let stage_msg = if oversize_sfx_rerouted {
+            "Package exceeds Windows 4 GB .exe limit — routing to Icon-Branded Installer Folder"
+        } else {
+            "Streaming files directly to archive"
+        };
         emit_job_progress(
             handle,
             JobProgressEvent {
                 job_id: job_id.to_string(),
                 job_type: "pack".to_string(),
-                stage: "Streaming files directly to archive".to_string(),
+                stage: stage_msg.to_string(),
                 current_block: None,
                 current_item: None,
                 percent: 5.0,
@@ -2483,14 +2632,17 @@ pub fn pack_bundle_with_options(
         PackOutputMode::ExeOnly => {
             primary_out.with_extension(format!("exe.tmp.{}", uuid::Uuid::new_v4()))
         }
-        PackOutputMode::CloneboxOnly | PackOutputMode::Both => {
+        PackOutputMode::CloneboxOnly | PackOutputMode::Both | PackOutputMode::InstallerFolder => {
             primary_out.with_extension(format!("clonebox.tmp.{}", uuid::Uuid::new_v4()))
         }
     };
 
     // Keep TempPatchedStub alive until ExeOnly tmp file finishes writing; staged on target drive
     let prepared_stub_opt = if output_mode == PackOutputMode::ExeOnly {
-        let stub = sfx::find_sfx_stub_exe()?;
+        let stub = match stub_override {
+            Some(s) => s.to_path_buf(),
+            None => sfx::find_sfx_stub_exe()?,
+        };
         Some(sfx::TempPatchedStub::prepare_in_dir(
             &stub,
             sfx_icon_uri.as_deref(),
@@ -2502,6 +2654,8 @@ pub fn pack_bundle_with_options(
 
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let skipped_locked: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let captured_vsconfig: Mutex<Option<String>> = Mutex::new(None);
+    let mut post_rerouted_from_exe = false;
 
     let stream_res = (|| -> Result<(u64, u64, usize), String> {
         if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
@@ -2600,6 +2754,28 @@ pub fn pack_bundle_with_options(
                     &mut seen_env_keys,
                 )?;
 
+                // Attach Visual Studio `.vsconfig` if `visual_studio` stack is included
+                let has_visual_studio = effective_footprints.iter().any(|fp| {
+                    fp.app_id == "visual_studio" || fp.app_id.starts_with("visual_studio")
+                });
+                let vsconfig_json = if has_visual_studio {
+                    crate::discovery::recipes::build_vsconfig_json_for_visual_studio()
+                } else {
+                    None
+                };
+                if let Some(ref vsc) = vsconfig_json {
+                    *captured_vsconfig.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(vsc.clone());
+                    sink.write_block(
+                        "visual_studio.vsconfig".to_string(),
+                        "visual_studio".to_string(),
+                        "vsconfig".to_string(),
+                        Some(".vsconfig".to_string()),
+                        vsc.as_bytes().to_vec(),
+                        true,
+                    )?;
+                }
+
                 // Dependency order & manifest block (written last, always tiny)
         let dependency_order = resolve_dependency_order(&app_ids, &dep_graph);
         let runtime_snapshot = if config.include_runtime_snapshot {
@@ -2622,6 +2798,7 @@ pub fn pack_bundle_with_options(
             env_vars: all_env_vars,
             dependency_order,
             runtime_snapshot,
+            vsconfig_json,
         };
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|e| format!("Failed to serialize manifest.json: {}", e))?;
@@ -2636,12 +2813,72 @@ pub fn pack_bundle_with_options(
         Ok(())
             },
         )?;
-        if prepared_stub_opt.is_some() {
-            sfx::write_sfx_trailer(&mut writer, base_offset)?;
-        }
         writer
             .flush()
             .map_err(|e| format!("Failed to flush output archive: {}", e))?;
+
+        if prepared_stub_opt.is_some() {
+            let current_len = writer
+                .seek(SeekFrom::End(0))
+                .map_err(|e| format!("Failed to measure SFX output length: {}", e))?;
+            if current_len.saturating_add(sfx::SFX_TRAILER_SIZE as u64) > sfx_limit_bytes {
+                // Post-compression actual size exceeded PE safe ceiling: strip stub cleanly into InstallerFolder .clonebox!
+                drop(writer);
+                fs::create_dir_all(&installer_folder_dir).map_err(|e| {
+                    format!(
+                        "Failed to create installer folder '{}': {}",
+                        installer_folder_dir.display(),
+                        e
+                    )
+                })?;
+                let cbx_tmp = installer_cbx_path
+                    .with_extension(format!("clonebox.tmp.{}", uuid::Uuid::new_v4()));
+                let mut cbx_tmp_guard = TempFileGuard::new(cbx_tmp.clone());
+                {
+                    let mut src_file = File::open(&tmp_path).map_err(|e| {
+                        format!("Failed to reopen temp SFX for folder extraction: {}", e)
+                    })?;
+                    src_file
+                        .seek(SeekFrom::Start(base_offset))
+                        .map_err(|e| format!("Failed to seek payload start: {}", e))?;
+                    let dst_file = File::create(&cbx_tmp)
+                        .map_err(|e| format!("Failed to create .clonebox output: {}", e))?;
+                    let mut dst_writer = BufWriter::with_capacity(1024 * 1024, dst_file);
+                    let mut buf = vec![0u8; 1024 * 1024];
+                    loop {
+                        let n = src_file
+                            .read(&mut buf)
+                            .map_err(|e| format!("Failed copying payload to folder: {}", e))?;
+                        if n == 0 {
+                            break;
+                        }
+                        dst_writer
+                            .write_all(&buf[..n])
+                            .map_err(|e| format!("Failed writing folder .clonebox: {}", e))?;
+                    }
+                    dst_writer
+                        .flush()
+                        .map_err(|e| format!("Failed flushing folder .clonebox: {}", e))?;
+                }
+                if installer_cbx_path.exists() {
+                    let _ = fs::remove_file(&installer_cbx_path);
+                }
+                fs::rename(&cbx_tmp, &installer_cbx_path).map_err(|e| {
+                    format!(
+                        "Failed to finalize folder archive '{}': {}",
+                        installer_cbx_path.display(),
+                        e
+                    )
+                })?;
+                cbx_tmp_guard.disarm();
+                post_rerouted_from_exe = true;
+            } else {
+                sfx::write_sfx_trailer(&mut writer, base_offset)?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("Failed to flush SFX trailer: {}", e))?;
+            }
+        }
         Ok((total_uncomp, total_comp, block_count))
     })();
 
@@ -2682,85 +2919,198 @@ pub fn pack_bundle_with_options(
         }
     };
 
-    if primary_out.exists() {
-        let _ = fs::remove_file(&primary_out);
-    }
-    fs::rename(&tmp_path, &primary_out).map_err(|e| {
-        format!(
-            "Failed to finalize package '{}': {}",
-            primary_out.display(),
-            e
-        )
-    })?;
-    tmp_guard.disarm();
-
-    let (primary_package_path, sfx_path, output_file_bytes, sfx_file_bytes) = match output_mode {
-        PackOutputMode::ExeOnly => {
-            sfx::notify_explorer_path_updated(&primary_out);
-            let exe_len = fs::metadata(&primary_out)
-                .map(|m| m.len())
-                .unwrap_or(total_compressed_bytes);
-            let exe_str = primary_out.to_string_lossy().to_string();
-            (exe_str.clone(), Some(exe_str), exe_len, Some(exe_len))
+    if post_rerouted_from_exe {
+        oversize_sfx_rerouted = true;
+        output_mode = PackOutputMode::InstallerFolder;
+        primary_out = installer_cbx_path.clone();
+        drop(tmp_guard); // removes temp .exe.tmp file cleanly
+    } else {
+        if primary_out.exists() {
+            let _ = fs::remove_file(&primary_out);
         }
-        PackOutputMode::CloneboxOnly => {
-            let cbx_len = fs::metadata(&primary_out)
-                .map(|m| m.len())
-                .unwrap_or(total_compressed_bytes);
-            (
-                primary_out.to_string_lossy().to_string(),
-                None,
-                cbx_len,
-                None,
+        fs::rename(&tmp_path, &primary_out).map_err(|e| {
+            format!(
+                "Failed to finalize package '{}': {}",
+                primary_out.display(),
+                e
             )
-        }
-        PackOutputMode::Both => {
-            let cbx_len = fs::metadata(&primary_out)
-                .map(|m| m.len())
-                .unwrap_or(total_compressed_bytes);
-            let cbx_str = primary_out.to_string_lossy().to_string();
-            if let Some(handle) = app {
-                let elapsed = start.elapsed().as_secs_f64().max(0.001);
-                let speed_mbps = (total_uncompressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
-                emit_job_progress(
-                    handle,
-                    JobProgressEvent {
-                        job_id: job_id.to_string(),
-                        job_type: "pack".to_string(),
-                        stage: "Building standalone .exe installer".to_string(),
-                        current_block: None,
-                        current_item: Some(
-                            primary_out.with_extension("exe").to_string_lossy().to_string(),
-                        ),
-                        percent: 97.0,
-                        processed_bytes: total_uncompressed_bytes,
-                        compressed_bytes: Some(total_compressed_bytes),
-                        total_bytes: total_uncompressed_bytes,
-                        speed_mbps,
-                        compression_ratio: None,
-                        eta_seconds: Some(1),
-                        done: false,
-                        cancelled: false,
-                        error: None,
-                    },
-                );
+        })?;
+        tmp_guard.disarm();
+    }
+
+    let vsconfig_opt = captured_vsconfig
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner());
+
+    let (primary_package_path, sfx_path, installer_dir_path, output_file_bytes, sfx_file_bytes) =
+        match output_mode {
+            PackOutputMode::ExeOnly => {
+                sfx::notify_explorer_path_updated(&primary_out);
+                let exe_len = fs::metadata(&primary_out)
+                    .map(|m| m.len())
+                    .unwrap_or(total_compressed_bytes);
+                let exe_str = primary_out.to_string_lossy().to_string();
+                (exe_str.clone(), Some(exe_str), None, exe_len, Some(exe_len))
             }
-            let exe_out = primary_out.with_extension("exe");
-            let stub = sfx::find_sfx_stub_exe()?;
-            let sfx_job = format!("{}-sfx", job_id);
-            let created = sfx::export_sfx_exe_with_stub_and_icon(
-                &stub,
-                &cbx_str,
-                &exe_out.to_string_lossy(),
-                sfx_icon_uri.as_deref(),
-                None,
-                cancel_flag,
-                &sfx_job,
-            )?;
-            let exe_len = fs::metadata(&created).map(|m| m.len()).ok();
-            (cbx_str, Some(created), cbx_len, exe_len)
-        }
-    };
+            PackOutputMode::CloneboxOnly => {
+                let cbx_len = fs::metadata(&primary_out)
+                    .map(|m| m.len())
+                    .unwrap_or(total_compressed_bytes);
+                (
+                    primary_out.to_string_lossy().to_string(),
+                    None,
+                    None,
+                    cbx_len,
+                    None,
+                )
+            }
+            PackOutputMode::InstallerFolder => {
+                let cbx_len = fs::metadata(&primary_out)
+                    .map(|m| m.len())
+                    .unwrap_or(total_compressed_bytes);
+                let cbx_str = primary_out.to_string_lossy().to_string();
+                let stub = match stub_override {
+                    Some(s) => s.to_path_buf(),
+                    None => sfx::find_sfx_stub_exe()?,
+                };
+                if let Some(handle) = app {
+                    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                    let speed_mbps =
+                        (total_uncompressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                    emit_job_progress(
+                        handle,
+                        JobProgressEvent {
+                            job_id: job_id.to_string(),
+                            job_type: "pack".to_string(),
+                            stage: "Creating icon-branded Installer Folder".to_string(),
+                            current_block: None,
+                            current_item: Some(
+                                installer_folder_dir.to_string_lossy().to_string(),
+                            ),
+                            percent: 97.0,
+                            processed_bytes: total_uncompressed_bytes,
+                            compressed_bytes: Some(total_compressed_bytes),
+                            total_bytes: total_uncompressed_bytes,
+                            speed_mbps,
+                            compression_ratio: None,
+                            eta_seconds: Some(1),
+                            done: false,
+                            cancelled: false,
+                            error: None,
+                        },
+                    );
+                }
+                let setup_len = finalize_installer_folder_artifacts(
+                    &installer_folder_dir,
+                    &installer_setup_exe,
+                    &stub,
+                    &config.package_name,
+                    sfx_icon_uri.as_deref(),
+                    vsconfig_opt.as_deref(),
+                    cancel_flag,
+                )?;
+                (
+                    cbx_str,
+                    Some(installer_setup_exe.to_string_lossy().to_string()),
+                    Some(installer_folder_dir.to_string_lossy().to_string()),
+                    cbx_len,
+                    Some(setup_len),
+                )
+            }
+            PackOutputMode::Both => {
+                let cbx_len = fs::metadata(&primary_out)
+                    .map(|m| m.len())
+                    .unwrap_or(total_compressed_bytes);
+                let stub = match stub_override {
+                    Some(s) => s.to_path_buf(),
+                    None => sfx::find_sfx_stub_exe()?,
+                };
+                let stub_len = fs::metadata(&stub).map(|m| m.len()).unwrap_or(8 * 1024 * 1024);
+                let projected_sfx = cbx_len
+                    .saturating_add(stub_len)
+                    .saturating_add(sfx::SFX_TRAILER_SIZE as u64);
+
+                if projected_sfx > sfx_limit_bytes {
+                    oversize_sfx_rerouted = true;
+                    fs::create_dir_all(&installer_folder_dir).map_err(|e| {
+                        format!(
+                            "Failed to create installer folder '{}': {}",
+                            installer_folder_dir.display(),
+                            e
+                        )
+                    })?;
+                    if primary_out != installer_cbx_path {
+                        if installer_cbx_path.exists() {
+                            let _ = fs::remove_file(&installer_cbx_path);
+                        }
+                        if fs::rename(&primary_out, &installer_cbx_path).is_err() {
+                            fs::copy(&primary_out, &installer_cbx_path).map_err(|e| {
+                                format!("Failed moving .clonebox into installer folder: {}", e)
+                            })?;
+                            let _ = fs::remove_file(&primary_out);
+                        }
+                    }
+                    let setup_len = finalize_installer_folder_artifacts(
+                        &installer_folder_dir,
+                        &installer_setup_exe,
+                        &stub,
+                        &config.package_name,
+                        sfx_icon_uri.as_deref(),
+                        vsconfig_opt.as_deref(),
+                        cancel_flag,
+                    )?;
+                    (
+                        installer_cbx_path.to_string_lossy().to_string(),
+                        Some(installer_setup_exe.to_string_lossy().to_string()),
+                        Some(installer_folder_dir.to_string_lossy().to_string()),
+                        cbx_len,
+                        Some(setup_len),
+                    )
+                } else {
+                    let cbx_str = primary_out.to_string_lossy().to_string();
+                    if let Some(handle) = app {
+                        let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                        let speed_mbps =
+                            (total_uncompressed_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                        emit_job_progress(
+                            handle,
+                            JobProgressEvent {
+                                job_id: job_id.to_string(),
+                                job_type: "pack".to_string(),
+                                stage: "Building standalone .exe installer".to_string(),
+                                current_block: None,
+                                current_item: Some(
+                                    primary_out.with_extension("exe").to_string_lossy().to_string(),
+                                ),
+                                percent: 97.0,
+                                processed_bytes: total_uncompressed_bytes,
+                                compressed_bytes: Some(total_compressed_bytes),
+                                total_bytes: total_uncompressed_bytes,
+                                speed_mbps,
+                                compression_ratio: None,
+                                eta_seconds: Some(1),
+                                done: false,
+                                cancelled: false,
+                                error: None,
+                            },
+                        );
+                    }
+                    let exe_out = primary_out.with_extension("exe");
+                    let sfx_job = format!("{}-sfx", job_id);
+                    let created = sfx::export_sfx_exe_with_stub_and_icon(
+                        &stub,
+                        &cbx_str,
+                        &exe_out.to_string_lossy(),
+                        sfx_icon_uri.as_deref(),
+                        None,
+                        cancel_flag,
+                        &sfx_job,
+                    )?;
+                    let exe_len = fs::metadata(&created).map(|m| m.len()).ok();
+                    (cbx_str, Some(created), None, cbx_len, exe_len)
+                }
+            }
+        };
 
     let compression_ratio = if total_uncompressed_bytes > 0 {
         1.0 - (total_compressed_bytes as f64 / total_uncompressed_bytes as f64)
@@ -2798,6 +3148,7 @@ pub fn pack_bundle_with_options(
         .into_inner()
         .unwrap_or_else(|p| p.into_inner());
 
+    let _ = &installer_stem;
     Ok(PackResult {
         package_path: primary_package_path,
         sfx_path,
@@ -2810,6 +3161,286 @@ pub fn pack_bundle_with_options(
         duration_ms,
         encrypted,
         skipped_locked_files,
+        installer_dir_path,
+        oversize_sfx_rerouted,
+    })
+}
+
+pub fn convert_package_to_installer_folder_with_job(
+    package_path: &str,
+    output_dir: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    job_id: &str,
+) -> Result<PackResult, String> {
+    let stub = sfx::find_sfx_stub_exe()?;
+    convert_package_to_installer_folder_with_stub(
+        &stub,
+        package_path,
+        output_dir,
+        app,
+        cancel_flag,
+        job_id,
+    )
+}
+
+pub(crate) fn convert_package_to_installer_folder_with_stub(
+    stub_path: &Path,
+    package_path: &str,
+    output_dir: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    job_id: &str,
+) -> Result<PackResult, String> {
+    let start = Instant::now();
+    let src_path = Path::new(package_path.trim());
+    if !src_path.is_file() {
+        return Err(format!("Source package does not exist: {}", package_path));
+    }
+    if !stub_path.is_file() {
+        return Err(format!("SFX stub binary does not exist: {}", stub_path.display()));
+    }
+
+    let (mut meta_reader, src_file_size, src_is_sfx) = sfx::open_package_reader(src_path)?;
+    let (header, index) = format::read_archive_metadata(&mut meta_reader)?;
+    let payload_len = meta_reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("Failed to measure payload length: {}", e))?;
+    let encrypted = header.is_encrypted();
+    let total_uncompressed_bytes: u64 = index.blocks.iter().map(|b| b.uncompressed_size).sum();
+    let total_compressed_bytes: u64 = index.blocks.iter().map(|b| b.compressed_size).sum();
+    let block_count = index.blocks.len();
+
+    let (manifest_pkg_name, vsconfig_json) = if !encrypted {
+        if let Some((m_idx, m_blk)) = index
+            .blocks
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.key == "manifest.json" || b.layer == "manifest")
+        {
+            if let Ok(bytes) = format::read_block_verified(&mut meta_reader, &header, m_idx, m_blk, None) {
+                if let Ok(m) = serde_json::from_slice::<PackageManifest>(&bytes) {
+                    (Some(m.package_name), m.vsconfig_json)
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    let icon_uri = if !encrypted {
+        sfx::extract_primary_icon_from_archive(&mut meta_reader, &header, &index)
+    } else {
+        None
+    };
+    drop(meta_reader);
+
+    let fallback_stem = extract_stem_preserving_dots(src_path, "CloneBoxPackage");
+    let pkg_name = manifest_pkg_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&fallback_stem)
+        .to_string();
+    let stem = sfx::sanitize_package_file_stem(&pkg_name);
+
+    let base_dir = output_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            src_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        });
+    let folder_dir = if base_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.eq_ignore_ascii_case(&stem))
+        .unwrap_or(false)
+    {
+        base_dir
+    } else {
+        base_dir.join(&stem)
+    };
+
+    let target_cbx = folder_dir.join(format!("{}.clonebox", stem));
+    let target_setup_exe = folder_dir.join(format!("{}-Setup.exe", stem));
+    let stub_len_hint = fs::metadata(stub_path).map(|m| m.len()).unwrap_or(8 * 1024 * 1024);
+
+    let same_target_cbx = !src_is_sfx
+        && target_cbx.is_file()
+        && fs::canonicalize(src_path).ok() == fs::canonicalize(&target_cbx).ok();
+    let required_bytes = if same_target_cbx {
+        stub_len_hint.saturating_add(1024 * 1024)
+    } else {
+        payload_len.saturating_add(stub_len_hint).saturating_add(1024 * 1024)
+    };
+    check_target_drive_free_space(&target_cbx, required_bytes, None)?;
+
+    fs::create_dir_all(&folder_dir).map_err(|e| {
+        format!(
+            "Failed to create installer folder '{}': {}",
+            folder_dir.display(),
+            e
+        )
+    })?;
+
+    if !same_target_cbx {
+        let tmp_cbx = target_cbx.with_extension(format!("clonebox.tmp.{}", uuid::Uuid::new_v4()));
+        let mut tmp_guard = TempFileGuard::new(tmp_cbx.clone());
+        let (mut payload_reader, _, _) = sfx::open_package_reader(src_path)?;
+        let out_file = File::create(&tmp_cbx).map_err(|e| {
+            format!(
+                "Failed to create target archive '{}': {}",
+                tmp_cbx.display(),
+                e
+            )
+        })?;
+        let mut writer = BufWriter::with_capacity(1024 * 1024, out_file);
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut copied = 0u64;
+        let mut last_emit = Instant::now();
+
+        loop {
+            if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+                return Err("Conversion to Installer Folder cancelled by user".to_string());
+            }
+            let n = payload_reader
+                .read(&mut buf)
+                .map_err(|e| format!("Failed reading source payload: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("Failed writing target .clonebox: {}", e))?;
+            copied = copied.saturating_add(n as u64);
+
+            if let Some(handle) = app {
+                if last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_emit = Instant::now();
+                    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                    let speed_mbps = (copied as f64 / (1024.0 * 1024.0)) / elapsed;
+                    let pct = if payload_len > 0 {
+                        ((copied as f64 / payload_len as f64) * 92.0).min(92.0)
+                    } else {
+                        50.0
+                    };
+                    let remaining = payload_len.saturating_sub(copied);
+                    let eta_seconds = if speed_mbps > 0.01 {
+                        Some(((remaining as f64 / (1024.0 * 1024.0)) / speed_mbps).ceil() as u64)
+                    } else {
+                        None
+                    };
+                    emit_job_progress(
+                        handle,
+                        JobProgressEvent {
+                            job_id: job_id.to_string(),
+                            job_type: "convert".to_string(),
+                            stage: "Stream-copying package payload to Installer Folder".to_string(),
+                            current_block: None,
+                            current_item: Some(target_cbx.to_string_lossy().to_string()),
+                            percent: pct,
+                            processed_bytes: copied,
+                            compressed_bytes: Some(copied),
+                            total_bytes: payload_len,
+                            speed_mbps,
+                            compression_ratio: None,
+                            eta_seconds,
+                            done: false,
+                            cancelled: false,
+                            error: None,
+                        },
+                    );
+                }
+            }
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Failed flushing target .clonebox: {}", e))?;
+        drop(writer);
+        if target_cbx.exists() {
+            let _ = fs::remove_file(&target_cbx);
+        }
+        fs::rename(&tmp_cbx, &target_cbx).map_err(|e| {
+            format!(
+                "Failed to finalize target .clonebox '{}': {}",
+                target_cbx.display(),
+                e
+            )
+        })?;
+        tmp_guard.disarm();
+    }
+
+    let setup_len = finalize_installer_folder_artifacts(
+        &folder_dir,
+        &target_setup_exe,
+        stub_path,
+        &pkg_name,
+        icon_uri.as_deref(),
+        vsconfig_json.as_deref(),
+        cancel_flag,
+    )?;
+
+    let cbx_len = fs::metadata(&target_cbx)
+        .map(|m| m.len())
+        .unwrap_or(payload_len);
+    let compression_ratio = if total_uncompressed_bytes > 0 {
+        1.0 - (total_compressed_bytes as f64 / total_uncompressed_bytes as f64)
+    } else {
+        0.0
+    };
+    let duration_ms = start.elapsed().as_millis() as u64;
+    let oversize_sfx_rerouted = src_is_sfx && sfx::is_oversize_sfx_bytes(src_file_size);
+
+    if let Some(handle) = app {
+        let elapsed = start.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (payload_len as f64 / (1024.0 * 1024.0)) / elapsed;
+        emit_job_progress(
+            handle,
+            JobProgressEvent {
+                job_id: job_id.to_string(),
+                job_type: "convert".to_string(),
+                stage: "Installer Folder ready".to_string(),
+                current_block: None,
+                current_item: Some(folder_dir.to_string_lossy().to_string()),
+                percent: 100.0,
+                processed_bytes: payload_len,
+                compressed_bytes: Some(cbx_len),
+                total_bytes: payload_len,
+                speed_mbps,
+                compression_ratio: Some(compression_ratio),
+                eta_seconds: Some(0),
+                done: true,
+                cancelled: false,
+                error: None,
+            },
+        );
+    }
+
+    Ok(PackResult {
+        package_path: target_cbx.to_string_lossy().to_string(),
+        sfx_path: Some(target_setup_exe.to_string_lossy().to_string()),
+        total_uncompressed_bytes,
+        total_compressed_bytes,
+        output_file_bytes: cbx_len,
+        sfx_file_bytes: Some(setup_len),
+        compression_ratio,
+        block_count,
+        duration_ms,
+        encrypted,
+        skipped_locked_files: Vec::new(),
+        installer_dir_path: Some(folder_dir.to_string_lossy().to_string()),
+        oversize_sfx_rerouted,
     })
 }
 
@@ -2915,5 +3546,262 @@ mod tests {
 
         drop(exclusive_handle);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_fake_stub_and_icon(root: &Path) -> (PathBuf, String) {
+        let fake_stub = root.join("fake_stub.exe");
+        fs::write(&fake_stub, vec![b'M', b'Z', 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]).unwrap();
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..(16 * 16) {
+            rgba.extend_from_slice(&[0, 160, 255, 255]);
+        }
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 16, 16);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&rgba).unwrap();
+        }
+        use base64::Engine as _;
+        let icon_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png_bytes)
+        );
+        (fake_stub, icon_uri)
+    }
+
+    fn make_test_footprint(app_id: &str, install_dir: &Path, icon_uri: &str) -> AppFootprint {
+        AppFootprint {
+            app_id: app_id.to_string(),
+            app_name: "Sample Studio".to_string(),
+            version: Some("1.2.0".to_string()),
+            icon_base64: Some(icon_uri.to_string()),
+            install_location: Some(install_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 64,
+            memory_items: Vec::new(),
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 64,
+            relocation_items: Vec::new(),
+            portability: None,
+        }
+    }
+
+    #[test]
+    fn installer_folder_pack_creates_branded_folder_and_converts_sfx() {
+        let root = std::env::temp_dir().join(format!("cbx_inst_folder_{}", uuid::Uuid::new_v4()));
+        let src_dir = root.join("src_app");
+        let out_base = root.join("exports");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_base).unwrap();
+        fs::write(src_dir.join("main.bin"), vec![0x42u8; 2048]).unwrap();
+
+        let (fake_stub, icon_uri) = make_fake_stub_and_icon(&root);
+        let fp = make_test_footprint("sample_studio", &src_dir, &icon_uri);
+
+        // 1. Explicit InstallerFolder mode
+        let cfg = PackConfig {
+            package_name: "Flutter.SDK".to_string(),
+            output_path: out_base.join("Flutter.SDK").to_string_lossy().to_string(),
+            app_ids: vec!["sample_studio".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 3,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(PackOutputMode::InstallerFolder),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            turbo_mode: false,
+        };
+
+        let res = pack_bundle_with_limits(
+            &cfg,
+            &[fp.clone()],
+            None,
+            None,
+            "test-folder",
+            DEFAULT_STREAMING_PART_RAW_LIMIT,
+            None,
+            sfx::MAX_EMBEDDED_SFX_BYTES,
+            Some(&fake_stub),
+        )
+        .expect("installer folder pack succeeds");
+
+        assert!(!res.oversize_sfx_rerouted);
+        let folder = PathBuf::from(res.installer_dir_path.as_ref().expect("installer_dir_path"));
+        assert_eq!(folder, out_base.join("Flutter.SDK"));
+        assert!(folder.join("Flutter.SDK.clonebox").is_file());
+        let setup_exe = folder.join("Flutter.SDK-Setup.exe");
+        assert!(setup_exe.is_file());
+        assert!(!sfx::is_sfx_executable(&setup_exe));
+        assert_eq!(
+            sfx::find_companion_clonebox(&setup_exe).as_deref(),
+            Some(folder.join("Flutter.SDK.clonebox").as_path())
+        );
+        assert!(folder.join("package.ico").is_file());
+        assert!(folder.join("desktop.ini").is_file());
+
+        // 2. Pre-pack & post-pack oversize SFX rerouting for ExeOnly
+        let exe_target = out_base.join("OversizeApp.exe");
+        let exe_cfg = PackConfig {
+            output_path: exe_target.to_string_lossy().to_string(),
+            package_name: "OversizeApp".to_string(),
+            output_mode: Some(PackOutputMode::ExeOnly),
+            ..cfg.clone()
+        };
+        // Limit = 128 bytes forces post-compression reroute when est_exe_bytes is ~60 bytes? Use limit=10 for upfront reroute:
+        let rerouted_upfront = pack_bundle_with_limits(
+            &exe_cfg,
+            &[fp.clone()],
+            None,
+            None,
+            "test-reroute-upfront",
+            DEFAULT_STREAMING_PART_RAW_LIMIT,
+            None,
+            10,
+            Some(&fake_stub),
+        )
+        .expect("upfront reroute succeeds");
+        assert!(rerouted_upfront.oversize_sfx_rerouted);
+        assert!(!exe_target.exists());
+        assert!(out_base.join("OversizeApp").join("OversizeApp.clonebox").is_file());
+        assert!(out_base.join("OversizeApp").join("OversizeApp-Setup.exe").is_file());
+
+        // 3. Build small valid CBXSFX01 .exe, then convert it via convert_package_to_installer_folder_with_stub
+        let small_sfx_target = out_base.join("SmallSfx.exe");
+        let small_sfx_cfg = PackConfig {
+            output_path: small_sfx_target.to_string_lossy().to_string(),
+            package_name: "SmallSfx".to_string(),
+            output_mode: Some(PackOutputMode::ExeOnly),
+            ..cfg
+        };
+        let sfx_res = pack_bundle_with_limits(
+            &small_sfx_cfg,
+            &[fp],
+            None,
+            None,
+            "test-small-sfx",
+            DEFAULT_STREAMING_PART_RAW_LIMIT,
+            None,
+            sfx::MAX_EMBEDDED_SFX_BYTES,
+            Some(&fake_stub),
+        )
+        .expect("small sfx pack succeeds");
+        assert!(!sfx_res.oversize_sfx_rerouted);
+        assert!(sfx::is_sfx_executable(&small_sfx_target));
+
+        let rescue_dir = root.join("rescued");
+        let conv_res = convert_package_to_installer_folder_with_stub(
+            &fake_stub,
+            &small_sfx_target.to_string_lossy(),
+            Some(&rescue_dir.to_string_lossy()),
+            None,
+            None,
+            "test-convert",
+        )
+        .expect("convert sfx to folder succeeds");
+        let conv_folder = PathBuf::from(conv_res.installer_dir_path.unwrap());
+        assert_eq!(conv_folder, rescue_dir.join("SmallSfx"));
+        assert!(conv_folder.join("SmallSfx.clonebox").is_file());
+        assert!(conv_folder.join("SmallSfx-Setup.exe").is_file());
+        assert!(conv_folder.join("desktop.ini").is_file());
+        let verify = crate::archive::verify_package_integrity_sync(
+            &conv_res.package_path,
+            None,
+            None,
+            None,
+        )
+        .expect("verify converted .clonebox");
+        assert!(verify.valid);
+
+        // 4. Post-compression reroute for ExeOnly and Both (understated footprint estimate < limit < actual output)
+        let mut high_entropy = vec![0u8; 100 * 1024];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for b in &mut high_entropy {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
+        }
+        let post_src = root.join("post_src");
+        fs::create_dir_all(&post_src).unwrap();
+        fs::write(post_src.join("blob.bin"), &high_entropy).unwrap();
+        let post_fp = make_test_footprint("post_app", &post_src, &icon_uri); // understated runtime_size_bytes=64 -> est ~65 KB
+        let post_limit = 80 * 1024; // > est (~65 KB), < actual (~100 KB)
+
+        let post_exe_target = out_base.join("PostExeReroute.exe");
+        let post_exe_cfg = PackConfig {
+            package_name: "PostExeReroute".to_string(),
+            output_path: post_exe_target.to_string_lossy().to_string(),
+            app_ids: vec!["post_app".to_string()],
+            output_mode: Some(PackOutputMode::ExeOnly),
+            ..small_sfx_cfg.clone()
+        };
+        let post_exe_res = pack_bundle_with_limits(
+            &post_exe_cfg,
+            &[post_fp.clone()],
+            None,
+            None,
+            "test-post-exe-reroute",
+            DEFAULT_STREAMING_PART_RAW_LIMIT,
+            None,
+            post_limit,
+            Some(&fake_stub),
+        )
+        .expect("post-compression ExeOnly reroute succeeds");
+        assert!(post_exe_res.oversize_sfx_rerouted);
+        assert!(!post_exe_target.exists());
+        assert!(post_exe_res.installer_dir_path.is_some());
+        let post_exe_verify = crate::archive::verify_package_integrity_sync(
+            &post_exe_res.package_path,
+            None,
+            None,
+            None,
+        )
+        .expect("verify post-rerouted ExeOnly .clonebox");
+        assert!(post_exe_verify.valid);
+
+        let post_both_target = out_base.join("PostBothReroute.clonebox");
+        let post_both_cfg = PackConfig {
+            package_name: "PostBothReroute".to_string(),
+            output_path: post_both_target.to_string_lossy().to_string(),
+            app_ids: vec!["post_app".to_string()],
+            output_mode: Some(PackOutputMode::Both),
+            ..small_sfx_cfg
+        };
+        let post_both_res = pack_bundle_with_limits(
+            &post_both_cfg,
+            &[post_fp],
+            None,
+            None,
+            "test-post-both-reroute",
+            DEFAULT_STREAMING_PART_RAW_LIMIT,
+            None,
+            post_limit,
+            Some(&fake_stub),
+        )
+        .expect("post-compression Both reroute succeeds");
+        assert!(post_both_res.oversize_sfx_rerouted);
+        assert!(!out_base.join("PostBothReroute.exe").exists());
+        assert!(out_base
+            .join("PostBothReroute")
+            .join("PostBothReroute.clonebox")
+            .is_file());
+        assert!(out_base
+            .join("PostBothReroute")
+            .join("PostBothReroute-Setup.exe")
+            .is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

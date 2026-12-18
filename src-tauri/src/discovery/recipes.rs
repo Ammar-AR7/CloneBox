@@ -1486,6 +1486,290 @@ fn find_executable_in_path(exe: &str) -> Option<PathBuf> {
     None
 }
 
+fn run_exe_direct_with_timeout(program: &Path, args: &[&str], timeout_ms: u64) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = stdout.map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_handle = stderr.map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let start = Instant::now();
+    let timeout = Duration::from_millis(timeout_ms);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out_bytes = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let err_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let primary = if !out_bytes.is_empty() {
+                    out_bytes
+                } else {
+                    err_bytes
+                };
+                if status.success() || !primary.is_empty() {
+                    return Some(String::from_utf8_lossy(&primary).trim().to_string());
+                }
+                return None;
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+}
+
+fn find_vswhere_exe() -> Option<PathBuf> {
+    for tmpl in [
+        r"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe",
+        r"%ProgramFiles%\Microsoft Visual Studio\Installer\vswhere.exe",
+    ] {
+        let expanded = expand_path_template(tmpl);
+        if !expanded.contains('%') {
+            let p = PathBuf::from(expanded);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    find_executable_in_path("vswhere")
+}
+
+fn vs_instances_dir() -> Option<PathBuf> {
+    let expanded = expand_path_template(r"%ProgramData%\Microsoft\VisualStudio\Packages\_instances");
+    if expanded.contains('%') {
+        return None;
+    }
+    let p = PathBuf::from(expanded);
+    if p.is_dir() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn has_vs_state_json_on_disk() -> bool {
+    let Some(dir) = vs_instances_dir() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|ent| ent.path().is_dir() && ent.path().join("state.json").is_file())
+}
+
+fn extract_vsconfig_components_from_state_json(raw: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let mut workloads: Vec<String> = Vec::new();
+    let mut components: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let mut push_pkg = |id: &str, pkg_type: Option<&str>| {
+        let clean = id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let is_workload = pkg_type.is_some_and(|t| t.eq_ignore_ascii_case("workload"))
+            || clean.starts_with("Microsoft.VisualStudio.Workload.");
+        let is_component = pkg_type.is_some_and(|t| t.eq_ignore_ascii_case("component"))
+            || clean.starts_with("Microsoft.VisualStudio.Component.")
+            || clean.starts_with("Microsoft.Net.Component.")
+            || clean.starts_with("Microsoft.NetCore.Component.")
+            || clean.starts_with("Component.");
+
+        if is_workload {
+            if seen.insert(clean.to_string()) {
+                workloads.push(clean.to_string());
+            }
+        } else if is_component && seen.insert(clean.to_string()) {
+            components.push(clean.to_string());
+        }
+    };
+
+    for array_key in ["packages", "selectedPackages"] {
+        if let Some(arr) = val.get(array_key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(id_str) = item.as_str() {
+                    push_pkg(id_str, None);
+                } else if let Some(id_str) = item.get("id").and_then(|v| v.as_str()) {
+                    let pkg_type = item.get("type").and_then(|v| v.as_str());
+                    push_pkg(id_str, pkg_type);
+                }
+            }
+        }
+    }
+
+    workloads.sort();
+    components.sort();
+    workloads.extend(components);
+    workloads.truncate(500);
+    workloads
+}
+
+fn build_vsconfig_json_from_sources(
+    instances_dir: Option<&Path>,
+    vswhere_json: Option<&str>,
+) -> Option<String> {
+    let mut preferred_instance_ids: Vec<String> = Vec::new();
+    let mut vswhere_instances: Vec<(Option<String>, Option<String>)> = Vec::new();
+
+    if let Some(raw_vswhere) = vswhere_json {
+        if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw_vswhere) {
+            for item in items {
+                if let Some(inst_id) = item.get("instanceId").and_then(|v| v.as_str()) {
+                    let clean_id = inst_id.trim();
+                    if !clean_id.is_empty() && !preferred_instance_ids.iter().any(|x| x.eq_ignore_ascii_case(clean_id)) {
+                        preferred_instance_ids.push(clean_id.to_string());
+                    }
+                }
+                let inst_path = item
+                    .get("installationPath")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let product_id = item
+                    .get("productId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if inst_path.is_some() || product_id.is_some() {
+                    vswhere_instances.push((inst_path, product_id));
+                }
+            }
+        }
+    }
+
+    let mut collected_components: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(dir) = instances_dir {
+        if dir.is_dir() {
+            let mut state_paths: Vec<PathBuf> = Vec::new();
+            for id in &preferred_instance_ids {
+                let candidate = dir.join(id).join("state.json");
+                if candidate.is_file() {
+                    state_paths.push(candidate);
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                let mut rest: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path().join("state.json"))
+                    .filter(|p| p.is_file() && !state_paths.iter().any(|s| s == p))
+                    .collect();
+                rest.sort();
+                state_paths.extend(rest);
+            }
+
+            for sp in state_paths {
+                if let Ok(content) = std::fs::read_to_string(&sp) {
+                    for comp in extract_vsconfig_components_from_state_json(&content) {
+                        if seen.insert(comp.clone()) {
+                            collected_components.push(comp);
+                        }
+                    }
+                    if !collected_components.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if collected_components.is_empty() && !vswhere_instances.is_empty() {
+        for (inst_path_opt, product_id_opt) in &vswhere_instances {
+            if let Some(inst_path_str) = inst_path_opt {
+                let p = Path::new(inst_path_str);
+                if p.join("Common7").join("IDE").join("devenv.exe").is_file()
+                    && seen.insert("Microsoft.VisualStudio.Workload.CoreEditor".to_string())
+                {
+                    collected_components.push("Microsoft.VisualStudio.Workload.CoreEditor".to_string());
+                }
+                if dir_has_real_content(&p.join("VC").join("Tools").join("MSVC")) {
+                    for id in [
+                        "Microsoft.VisualStudio.Workload.NativeDesktop",
+                        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    ] {
+                        if seen.insert(id.to_string()) {
+                            collected_components.push(id.to_string());
+                        }
+                    }
+                }
+                if dir_has_real_content(&p.join("MSBuild"))
+                    && seen.insert("Microsoft.VisualStudio.Workload.MSBuildTools".to_string())
+                {
+                    collected_components.push("Microsoft.VisualStudio.Workload.MSBuildTools".to_string());
+                }
+            }
+            if collected_components.is_empty() {
+                if let Some(prod) = product_id_opt {
+                    let fallback = if prod.to_ascii_lowercase().contains("buildtools") {
+                        "Microsoft.VisualStudio.Workload.MSBuildTools"
+                    } else {
+                        "Microsoft.VisualStudio.Workload.CoreEditor"
+                    };
+                    if seen.insert(fallback.to_string()) {
+                        collected_components.push(fallback.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if collected_components.is_empty() {
+        return None;
+    }
+
+    let payload = serde_json::json!({
+        "version": "1.0",
+        "components": collected_components,
+    });
+    serde_json::to_string_pretty(&payload).ok()
+}
+
+/// Builds a Visual Studio Installer `.vsconfig` JSON manifest from `vswhere.exe`
+/// and/or `%ProgramData%\Microsoft\VisualStudio\Packages\_instances\*\state.json`.
+/// Fail-safe and zero-panic; returns `None` when no Visual Studio instance/workloads are detected.
+pub fn build_vsconfig_json_for_visual_studio() -> Option<String> {
+    let vswhere_out = find_vswhere_exe().and_then(|exe| {
+        run_exe_direct_with_timeout(&exe, &["-all", "-products", "*", "-format", "json"], 2500)
+    });
+    let instances = vs_instances_dir();
+    build_vsconfig_json_from_sources(instances.as_deref(), vswhere_out.as_deref())
+}
+
 fn run_command_with_timeout(program: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
     let mut cmd = if cfg!(target_os = "windows") {
         let mut c = Command::new("cmd");
@@ -2121,6 +2405,16 @@ pub fn assess_stack_portability(
                 severity: "danger".to_string(),
                 message: "Visual Studio IDE/BuildTools and Windows Kits rely on MSI records, ProgramData\\_instances\\state.json, COM/SxS, and HKLM keys. Raw cloning across machines or arbitrary paths can break link.exe/MSBuild; use identical-path NTFS Junction (Admin) for disk moves, or Visual Studio Installer (.vsconfig) on a new PC.".to_string(),
             });
+            let vs_detected = root_path.is_some_and(|p| !p.trim().is_empty())
+                || heavy_dirs.iter().any(|h| h.size_bytes > 0)
+                || has_vs_state_json_on_disk();
+            if vs_detected {
+                warnings.push(PortabilityWarning {
+                    code: "vsconfig_available".to_string(),
+                    severity: "info".to_string(),
+                    message: "Visual Studio workloads can be exported as a portable .vsconfig manifest (via vswhere/state.json) and imported cleanly with Visual Studio Installer on a target PC.".to_string(),
+                });
+            }
             return PortabilityAssessment {
                 warnings,
                 requires_admin,
@@ -2140,6 +2434,11 @@ pub fn assess_stack_portability(
                 code: "wsl_hyperv_bound".to_string(),
                 severity: "high".to_string(),
                 message: "Docker Desktop stores containers/images inside WSL2 virtual disks (LocalAppData\\Docker\\wsl\\*.vhdx) and relies on Hyper-V & com.docker.service. Run `wsl --shutdown` before moving via NTFS Junction, or use `wsl --export` for cross-PC migration.".to_string(),
+            });
+            warnings.push(PortabilityWarning {
+                code: "wsl_export_hint".to_string(),
+                severity: "info".to_string(),
+                message: "WSL2 migration tip: run `wsl --export docker-desktop-data docker-data.tar` on the source PC and `wsl --import docker-desktop-data <TargetDir> docker-data.tar` on the target PC for clean cross-PC transfer.".to_string(),
             });
             return PortabilityAssessment {
                 warnings,
@@ -2734,11 +3033,25 @@ mod tests {
         assert!(vs.is_msi_bound);
         assert!(vs.requires_admin);
         assert!(vs.warnings.iter().any(|w| w.code == "vs_msi_instance_bound"));
+        let vsconfig_hint = vs
+            .warnings
+            .iter()
+            .find(|w| w.code == "vsconfig_available")
+            .expect("vsconfig_available hint when Visual Studio is detected");
+        assert_eq!(vsconfig_hint.severity, "info");
 
         let docker = assess_stack_portability("docker", None, &[], false);
         assert_eq!(docker.portability_tier, "system_bound");
         assert!(docker.has_services);
         assert!(docker.warnings.iter().any(|w| w.code == "wsl_hyperv_bound"));
+        let wsl_hint = docker
+            .warnings
+            .iter()
+            .find(|w| w.code == "wsl_export_hint")
+            .expect("wsl_export_hint on docker recipe");
+        assert_eq!(wsl_hint.severity, "info");
+        assert!(wsl_hint.message.contains("wsl --export"));
+        assert!(wsl_hint.message.contains("wsl --import"));
 
         let db = assess_stack_portability("databases", Some(r"C:\Program Files\PostgreSQL\16"), &[], false);
         assert_eq!(db.portability_tier, "system_bound");
@@ -2772,5 +3085,55 @@ mod tests {
             classify_relocation_safety(r"C:\ProgramData\Microsoft\VisualStudio\Packages\_instances", None, false),
             RelocationSafety::Pinned
         );
+    }
+
+    #[test]
+    fn vsconfig_builder_extracts_workloads_and_handles_missing_instances_safely() {
+        assert!(build_vsconfig_json_from_sources(None, None).is_none());
+
+        let tmp = std::env::temp_dir().join(format!("clonebox_vsconfig_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let inst_dir = tmp.join("abc12345");
+        std::fs::create_dir_all(&inst_dir).unwrap();
+        std::fs::write(
+            inst_dir.join("state.json"),
+            r#"{
+                "installationVersion": "17.10.0",
+                "packages": [
+                    { "id": "Microsoft.VisualStudio.Workload.NativeDesktop", "type": "Workload" },
+                    { "id": "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "type": "Component" },
+                    { "id": "Some.Internal.Msi", "type": "Msi" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let json_str = build_vsconfig_json_from_sources(Some(&tmp), None)
+            .expect("state.json should produce valid .vsconfig JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["version"], "1.0");
+        let comps = parsed["components"].as_array().unwrap();
+        assert!(comps
+            .iter()
+            .any(|v| v == "Microsoft.VisualStudio.Workload.NativeDesktop"));
+        assert!(comps
+            .iter()
+            .any(|v| v == "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"));
+        assert!(!comps.iter().any(|v| v == "Some.Internal.Msi"));
+
+        let vswhere_only = build_vsconfig_json_from_sources(
+            None,
+            Some(r#"[{"instanceId":"def678","productId":"Microsoft.VisualStudio.Product.BuildTools"}]"#),
+        )
+        .expect("vswhere fallback should produce valid .vsconfig JSON");
+        let parsed_fallback: serde_json::Value = serde_json::from_str(&vswhere_only).unwrap();
+        assert_eq!(parsed_fallback["version"], "1.0");
+        assert!(parsed_fallback["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Microsoft.VisualStudio.Workload.MSBuildTools"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

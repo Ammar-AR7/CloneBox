@@ -3,12 +3,14 @@ import { useNavigate } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import {
+  AlertTriangle,
   Archive,
   Box,
   Calendar,
   ExternalLink,
   FileArchive,
   FileOutput,
+  FolderCheck,
   FolderOpen,
   FolderSync,
   HardDrive,
@@ -323,6 +325,30 @@ export const VaultPage: React.FC = () => {
     }
   };
 
+  const handleConvertToInstallerFolder = async (pkg: VaultPackageSummary) => {
+    setBusyAction({ path: pkg.path, kind: 'convert_folder' });
+    try {
+      const res = await cloneboxApi.convertPackageToInstallerFolder({
+        packagePath: pkg.path,
+      });
+      addToast({
+        title: txt.installerFolder.convertedToast,
+        description: res.installerDirPath || res.packagePath,
+        variant: 'success',
+      });
+      await queryClient.invalidateQueries({ queryKey: ['clonebox-vault-packages'] });
+      await packagesQuery.refetch();
+    } catch (err) {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleDeleteConfirm = async () => {
     if (!deleteTarget) return;
     setDeleting(true);
@@ -537,6 +563,12 @@ export const VaultPage: React.FC = () => {
               busyAction?.path === pkg.path && busyAction.kind === 'verify';
             const isExportingSfx =
               busyAction?.path === pkg.path && busyAction.kind === 'sfx';
+            const isConvertingFolder =
+              busyAction?.path === pkg.path && busyAction.kind === 'convert_folder';
+            const isOversizeSfx = Boolean(
+              pkg.oversizeSfx || (pkg.isStandaloneSfx && pkg.fileSizeBytes > 3_800_000_000)
+            );
+            const isInstallerFolder = Boolean(pkg.isInstallerFolder);
 
             return (
               <Card key={pkg.path} hoverEffect className="space-y-3.5 min-w-0">
@@ -555,6 +587,16 @@ export const VaultPage: React.FC = () => {
                           {pkg.encrypted && <Lock className="w-3 h-3" />}
                           {pkg.encrypted ? txt.card.encrypted : txt.card.plain}
                         </Badge>
+                        {isInstallerFolder && (
+                          <Badge
+                            variant="primary"
+                            data-testid="vault-installer-folder-badge"
+                            className="bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/30"
+                          >
+                            <FolderCheck className="w-3 h-3" />
+                            {txt.card.installerFolder}
+                          </Badge>
+                        )}
                         {pkg.isStandaloneSfx ? (
                           <Badge variant="primary" className="bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/30">
                             {txt.card.standaloneSfx}
@@ -563,6 +605,12 @@ export const VaultPage: React.FC = () => {
                           pkg.hasSfxSibling && (
                             <Badge variant="success">{txt.card.sfxReady}</Badge>
                           )
+                        )}
+                        {isOversizeSfx && (
+                          <Badge variant="warning" data-testid="vault-oversize-sfx-badge">
+                            <AlertTriangle className="w-3 h-3" />
+                            {txt.card.oversizeSfxWarning}
+                          </Badge>
                         )}
                       </div>
                       <p
@@ -659,7 +707,35 @@ export const VaultPage: React.FC = () => {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {!pkg.isStandaloneSfx && (
+                    {isOversizeSfx && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid="vault-convert-folder-btn"
+                        loading={isConvertingFolder}
+                        onClick={() => void handleConvertToInstallerFolder(pkg)}
+                        className="border-amber-500/45 bg-amber-500/15 text-amber-900 dark:text-amber-200 hover:bg-amber-500/25"
+                      >
+                        <FolderCheck className="w-3.5 h-3.5" />
+                        <span>{txt.card.actions.convertToSafeFolder}</span>
+                      </Button>
+                    )}
+
+                    {!pkg.isStandaloneSfx && !isInstallerFolder && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        data-testid="vault-convert-folder-btn"
+                        loading={isConvertingFolder}
+                        onClick={() => void handleConvertToInstallerFolder(pkg)}
+                        title={txt.card.actions.convertToFolder}
+                      >
+                        <FolderCheck className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">{txt.card.actions.convertToFolder}</span>
+                      </Button>
+                    )}
+
+                    {!pkg.isStandaloneSfx && pkg.fileSizeBytes <= 3_758_096_384 && (
                       <Button
                         size="sm"
                         variant="ghost"

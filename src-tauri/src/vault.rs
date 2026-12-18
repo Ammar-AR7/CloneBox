@@ -296,6 +296,7 @@ fn inspect_vault_package_entry(
     path: &Path,
     has_sfx_sibling: bool,
     is_standalone_sfx: bool,
+    is_installer_folder: bool,
 ) -> Option<VaultPackageSummary> {
     let path_str = path.to_string_lossy().to_string();
     let inspection = crate::archive::inspect_package_sync(&path_str, None).ok()?;
@@ -351,10 +352,29 @@ fn inspect_vault_package_entry(
         total_layer_count: inspection.blocks.len(),
         has_sfx_sibling,
         is_standalone_sfx,
+        oversize_sfx: inspection.oversize_sfx,
+        is_installer_folder,
     })
 }
 
-/// Scans the given vault directories for `.clonebox` packages (and standalone `CBXSFX01` `.exe`
+fn check_companion_setup_exe(cbx_path: &Path) -> (Vec<PathBuf>, bool) {
+    let sibling_exe = cbx_path.with_extension("exe");
+    let setup_exe = cbx_path.file_stem().and_then(|s| s.to_str()).map(|stem| {
+        cbx_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{}-Setup.exe", stem))
+    });
+    let has_sibling = sibling_exe.is_file() || setup_exe.as_ref().is_some_and(|p| p.is_file());
+    let mut paired = vec![sibling_exe];
+    if let Some(s) = setup_exe {
+        paired.push(s);
+    }
+    (paired, has_sibling)
+}
+
+/// Scans the given vault directories for `.clonebox` packages (including 1-level-deep
+/// `<VaultDir>\<SubFolder>\*.clonebox` installer folders and standalone `CBXSFX01` `.exe`
 /// SFX bundles without a `.clonebox` sibling), inspecting metadata via `crate::archive::inspect_package_sync`.
 pub fn list_vault_packages_in_dirs(dirs: &[PathBuf]) -> Vec<VaultPackageSummary> {
     let mut unique_dirs: Vec<PathBuf> = Vec::new();
@@ -373,7 +393,7 @@ pub fn list_vault_packages_in_dirs(dirs: &[PathBuf]) -> Vec<VaultPackageSummary>
     let mut paired_exe_paths = HashSet::new();
     let mut packages = Vec::new();
 
-    // Pass 1: Scan all `.clonebox` files and record sibling `.exe` paths.
+    // Pass 1: Scan all top-level `.clonebox` files and 1-level-deep installer folders (`<SubFolder>\*.clonebox`).
     for dir in &unique_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
@@ -381,29 +401,65 @@ pub fn list_vault_packages_in_dirs(dirs: &[PathBuf]) -> Vec<VaultPackageSummary>
 
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let is_clonebox = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("clonebox"))
-                .unwrap_or(false);
-            if !is_clonebox {
-                continue;
-            }
+            if path.is_file() {
+                let is_clonebox = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("clonebox"))
+                    .unwrap_or(false);
+                if !is_clonebox {
+                    continue;
+                }
 
-            let file_key = normalize_path_key(&path);
-            if !seen_files.insert(file_key) {
-                continue;
-            }
+                let file_key = normalize_path_key(&path);
+                if !seen_files.insert(file_key) {
+                    continue;
+                }
 
-            let sibling_exe = path.with_extension("exe");
-            paired_exe_paths.insert(normalize_path_key(&sibling_exe));
-            let has_sfx_sibling = sibling_exe.is_file();
+                let (paired_exes, has_sfx_sibling) = check_companion_setup_exe(&path);
+                for sibling_exe in paired_exes {
+                    paired_exe_paths.insert(normalize_path_key(&sibling_exe));
+                }
 
-            if let Some(summary) = inspect_vault_package_entry(&path, has_sfx_sibling, false) {
-                packages.push(summary);
+                if let Some(summary) =
+                    inspect_vault_package_entry(&path, has_sfx_sibling, false, false)
+                {
+                    packages.push(summary);
+                }
+            } else if path.is_dir() {
+                let Ok(sub_entries) = fs::read_dir(&path) else {
+                    continue;
+                };
+                for sub_entry in sub_entries.flatten() {
+                    let sub_path = sub_entry.path();
+                    if !sub_path.is_file() {
+                        continue;
+                    }
+                    let is_clonebox = sub_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|ext| ext.eq_ignore_ascii_case("clonebox"))
+                        .unwrap_or(false);
+                    if !is_clonebox {
+                        continue;
+                    }
+
+                    let file_key = normalize_path_key(&sub_path);
+                    if !seen_files.insert(file_key) {
+                        continue;
+                    }
+
+                    let (paired_exes, has_sfx_sibling) = check_companion_setup_exe(&sub_path);
+                    for sibling_exe in paired_exes {
+                        paired_exe_paths.insert(normalize_path_key(&sibling_exe));
+                    }
+
+                    if let Some(summary) =
+                        inspect_vault_package_entry(&sub_path, has_sfx_sibling, false, true)
+                    {
+                        packages.push(summary);
+                    }
+                }
             }
         }
     }
@@ -437,7 +493,7 @@ pub fn list_vault_packages_in_dirs(dirs: &[PathBuf]) -> Vec<VaultPackageSummary>
                 continue;
             }
 
-            if let Some(summary) = inspect_vault_package_entry(&path, true, true) {
+            if let Some(summary) = inspect_vault_package_entry(&path, true, true, false) {
                 packages.push(summary);
             }
         }
@@ -832,6 +888,73 @@ mod tests {
         // Verified standalone SFX `.exe` can be deleted cleanly
         assert!(delete_vault_package_sync(&sfx_path.to_string_lossy()).unwrap());
         assert!(!sfx_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vault_discovers_installer_folder_one_level_deep() {
+        let root = make_temp_dir("installer_folder");
+        let vault_dir = root.join("vault");
+        let sub_folder = vault_dir.join("MyInstallerBundle");
+        let payload_dir = root.join("payload");
+        fs::create_dir_all(&sub_folder).unwrap();
+        fs::create_dir_all(&payload_dir).unwrap();
+        fs::write(payload_dir.join("app.dat"), b"installer folder vault test").unwrap();
+
+        let pkg_path = sub_folder.join("MyInstallerBundle.clonebox");
+        let setup_exe = sub_folder.join("MyInstallerBundle-Setup.exe");
+        fs::write(&setup_exe, b"MZ-setup-stub").unwrap();
+
+        let footprint = AppFootprint {
+            app_id: "inst_app".to_string(),
+            app_name: "Installer App".to_string(),
+            version: Some("1.2.0".to_string()),
+            icon_base64: None,
+            install_location: Some(payload_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 27,
+            memory_items: Vec::new(),
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 27,
+            relocation_items: Vec::new(),
+            portability: None,
+        };
+
+        let pack_cfg = PackConfig {
+            package_name: "MyInstallerBundle".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["inst_app".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 3,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            turbo_mode: false,
+        };
+        crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
+            .expect("pack inside subfolder");
+
+        let summaries = list_vault_packages_in_dirs(&[vault_dir]);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].package_name, "MyInstallerBundle");
+        assert!(summaries[0].is_installer_folder);
+        assert!(summaries[0].has_sfx_sibling);
+        assert!(!summaries[0].is_standalone_sfx);
+        assert!(!summaries[0].oversize_sfx);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -35,6 +35,7 @@ pub fn inspect_reader<R: Read + Seek>(
                 requires_password: true,
                 manifest: None,
                 blocks: index.blocks,
+                oversize_sfx: false,
             });
         };
 
@@ -61,6 +62,7 @@ pub fn inspect_reader<R: Read + Seek>(
             requires_password: false,
             manifest,
             blocks: index.blocks,
+            oversize_sfx: false,
         })
     } else {
         let manifest = if let Some((idx, blk)) = manifest_entry {
@@ -80,6 +82,7 @@ pub fn inspect_reader<R: Read + Seek>(
             requires_password: false,
             manifest,
             blocks: index.blocks,
+            oversize_sfx: false,
         })
     }
 }
@@ -106,9 +109,11 @@ pub fn inspect_package_sync(
     path: &str,
     password: Option<&str>,
 ) -> Result<PackageInspection, String> {
-    let (mut reader, file_size_bytes, _is_sfx) =
+    let (mut reader, file_size_bytes, is_sfx) =
         crate::archive::sfx::open_package_reader(Path::new(path))?;
-    inspect_reader(&mut reader, path, file_size_bytes, password)
+    let mut inspection = inspect_reader(&mut reader, path, file_size_bytes, password)?;
+    inspection.oversize_sfx = is_sfx && crate::archive::sfx::is_oversize_sfx_bytes(file_size_bytes);
+    Ok(inspection)
 }
 
 pub fn verify_package_integrity_with_job(

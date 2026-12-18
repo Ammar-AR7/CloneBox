@@ -182,13 +182,36 @@ export function buildFallbackCompressionEstimate(params: {
   };
 }
 
+export const SFX_SAFE_CEILING_BYTES = 3_758_096_384; // 3.5 GiB safe guard before Windows 4 GiB PE limit
+
+export function getDefaultOutputFileName(packageName: string, mode: PackOutputMode): string {
+  const base = sanitizePackageName(packageName);
+  if (mode === 'exe_only') return `${base}.exe`;
+  if (mode === 'installer_folder') return base;
+  return `${base}.clonebox`;
+}
+
+export function applyOutputExtensionForMode(rawPath: string, mode: PackOutputMode): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return trimmed;
+  const base = trimmed.replace(/\.(clonebox|exe)$/i, '');
+  if (mode === 'exe_only') return `${base}.exe`;
+  if (mode === 'installer_folder') return base;
+  return `${base}.clonebox`;
+}
+
 export function computePackRequiredOutputBytes(params: {
   estimatedArchiveBytes: number;
   outputMode: PackOutputMode;
 }): number {
-  const exportSfx = params.outputMode === 'exe_only' || params.outputMode === 'both';
-  const singleFile = Math.max(0, params.estimatedArchiveBytes || 0) + (exportSfx ? 7 * 1024 * 1024 : 0);
-  const multiplied = params.outputMode === 'both' ? singleFile * 2 : singleFile;
+  const archive = Math.max(0, params.estimatedArchiveBytes || 0);
+  const hasStub =
+    params.outputMode === 'exe_only' ||
+    params.outputMode === 'both' ||
+    params.outputMode === 'installer_folder';
+  const stubBytes = hasStub ? 7 * 1024 * 1024 : 0;
+  const singleOutput = archive + stubBytes;
+  const multiplied = params.outputMode === 'both' ? singleOutput * 2 : singleOutput;
   return Math.round(multiplied * 1.05);
 }
 
@@ -590,20 +613,43 @@ export function getPackCopy(lang: SupportedLanguage) {
       passwordRequired: isAr ? 'أدخل كلمة المرور لإتمام التشفير' : 'Enter a password to enable encryption',
       sfxTitle: isAr ? 'صيغة التصدير والمخرجات' : 'Export Output Format',
       sfxDesc: isAr
-        ? 'اختر هل تريد حزمة .clonebox أو مثبّت .exe مستقل فقط (يوفر ~50% من المساحة) أو كليهما.'
-        : 'Choose whether to export .clonebox only, a standalone .exe only (saves ~50% disk space), or both.',
+        ? 'اختر صيغة الحفظ: أرشيف .clonebox، مثبّت .exe مستقل (أقل من 3.5 ج.ب)، كلاهما، أو مجلد مثبّت بأيقونة الحزمة (يدعم أي حجم > 4 ج.ب).'
+        : 'Choose export format: .clonebox archive, standalone .exe (< 3.5 GB), both, or icon-branded installer folder (works > 4 GB).',
       modeCloneboxTitle: isAr ? 'حزمة .clonebox فقط' : '.clonebox Bundle Only',
       modeCloneboxDesc: isAr
         ? 'الأرشيف القياسي مضغوط بأصغر حجم (يُفتح عبر CloneBox).'
         : 'Compact archive file opened inside CloneBox.',
       modeExeOnlyTitle: isAr ? 'مثبّت .exe مستقل فقط' : 'Standalone .exe Only',
       modeExeOnlyDesc: isAr
-        ? 'ملف تثبيت ذاتي يعمل مباشرة على أي جهاز بدون CloneBox — يوفر ~50% من المساحة دون ملف مكرر.'
-        : 'Single self-installing GUI executable working on any PC — saves ~50% space without duplicate file.',
+        ? 'ملف تثبيت ذاتي يعمل مباشرة على أي جهاز بدون CloneBox — مثالي للحزم أقل من 3.5 ج.ب.'
+        : 'Single self-installing GUI executable working on any PC — ideal for bundles under 3.5 GB.',
       modeBothTitle: isAr ? 'كلاهما (.clonebox + .exe)' : 'Both (.clonebox + .exe)',
       modeBothDesc: isAr
-        ? 'إنشاء أرشيف .clonebox وبجانبه مثبّت .exe ذاتي التشغيل.'
-        : 'Generate both .clonebox archive and standalone .exe installer.',
+        ? 'إنشاء أرشيف .clonebox وبجانبه مثبّت .exe ذاتي التشغيل (للحزم أقل من 3.5 ج.ب).'
+        : 'Generate both .clonebox archive and standalone .exe installer (under 3.5 GB).',
+      modeInstallerFolderTitle: isAr
+        ? 'مجلد مثبّت بأيقونة الحزمة (Setup + .clonebox)'
+        : 'Icon-Branded Installer Folder (Setup + .clonebox)',
+      modeInstallerFolderBadge: isAr ? 'آمن > 4 ج.ب' : '> 4 GB Safe',
+      modeInstallerFolderDesc: isAr
+        ? 'مجلد باسم الحزمة وبأيقونتها يحتوي على <Name>-Setup.exe (يفتح بنقرة واحدة) + <Name>.clonebox — يعمل لأي حجم > 4 ج.ب.'
+        : 'Package-named folder with custom folder icon containing <Name>-Setup.exe (1-click launch) + <Name>.clonebox — supports > 4 GB.',
+      oversizeGuard: {
+        title: isAr
+          ? 'تنبيه حد ويندوز (4 ج.ب للملفات التنفيذية .exe)'
+          : 'Windows 4 GB .exe Limit Guard',
+        autoSwitchedBadge: isAr ? 'تحويل تلقائي آمن' : 'Auto-Switched Safely',
+        descExeSelected: isAr
+          ? 'الحجم المضغوط المتوقع يتجاوز 3.5 ج.ب، ونظام ويندوز يرفض تشغيل أي ملف .exe أكبر من 4 ج.ب ("This app can\'t run on your PC"). استخدم مجلد المثبّت بأيقونة الحزمة (Setup.exe + .clonebox) الآمن لأي حجم.'
+          : 'Estimated compressed output exceeds 3.5 GB, and Windows refuses to launch .exe files above 4 GiB ("This app can\'t run on your PC"). Switch to the Icon-Branded Installer Folder (Setup.exe + .clonebox) for > 4 GB safety.',
+        descAutoSwitched: isAr
+          ? 'تم التحويل تلقائياً من .exe إلى مجلد مثبّت بأيقونة الحزمة لأن الحجم المتوقع يتجاوز 3.5 ج.ب (حد ويندوز 4 ج.ب للملفات التنفيذية). سيعمل Setup.exe بنقرة واحدة بدون أخطاء.'
+          : 'Auto-switched from .exe to Icon-Branded Installer Folder because estimated output exceeds 3.5 GB (Windows 4 GiB PE .exe limit). Setup.exe launches cleanly in 1 click at any size.',
+        switchToFolderBtn: isAr
+          ? 'التحويل إلى مجلد مثبّت بأيقونة الحزمة (مستحسن)'
+          : 'Switch to Installer Folder (Recommended)',
+        switchToCloneboxBtn: isAr ? 'استخدام .clonebox فقط' : 'Use .clonebox Only',
+      },
       processGuardTitle: isAr ? 'حارس العمليات النشطة (Running Process Guard)' : 'Running Process Guard',
       processGuardDesc: isAr
         ? 'تحقق من وجود برامج مفتوحة تقفل الملفات قبل التغليف لتفادي فشل القراءة.'
@@ -641,6 +687,18 @@ export function getPackCopy(lang: SupportedLanguage) {
       duration: isAr ? 'المدة المستغرقة' : 'Duration',
       encryptedBadge: isAr ? 'مشفّرة AES-256-GCM' : 'AES-256-GCM Encrypted',
       sfxGenerated: isAr ? 'مسار المثبّت الذاتي (.exe)' : 'Self-Extracting .exe Path',
+      installerDirGenerated: isAr
+        ? 'مجلد المثبّت بأيقونة الحزمة (Setup + .clonebox)'
+        : 'Icon-Branded Installer Folder (Setup + .clonebox)',
+      installerDirHint: isAr
+        ? 'انقل هذا المجلد كاملاً (يحمل أيقونة الحزمة مباشرة عبر desktop.ini) وشغّل Setup.exe بنقرة واحدة لبدء الاستعادة فوراً — يعمل لأي حجم > 4 ج.ب.'
+        : 'Copy this icon-branded folder and launch Setup.exe in 1 click to start restoring immediately — works cleanly for > 4 GB bundles.',
+      oversizeReroutedTitle: isAr
+        ? 'تم تفعيل الحماية التلقائية من حد ويندوز (4 ج.ب .exe)'
+        : 'Windows 4 GB .exe Limit Protection Applied',
+      oversizeReroutedDesc: isAr
+        ? 'تجاوز حجم الحزمة سقف الأمان لملفات .exe (3.8 ج.ب)، لذا أنشأ CloneBox مجلد مثبّت بأيقونة الحزمة يحتوي على Setup.exe + .clonebox ليعمل على كل أجهزة ويندوز بدون أخطاء.'
+        : 'The bundle exceeded Windows\' safe 3.8 GB executable ceiling, so CloneBox automatically created an icon-branded installer folder (Setup.exe + .clonebox) that runs cleanly on every Windows PC.',
     },
   };
 }

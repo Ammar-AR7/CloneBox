@@ -18,20 +18,45 @@ const SINGLE_INSTANCE_PORT: u16 = 47839;
 static PENDING_OPEN_PACKAGE: Mutex<Option<String>> = Mutex::new(None);
 
 fn find_clonebox_arg() -> Option<String> {
-    std::env::args().skip(1).find(|arg| {
+    for arg in std::env::args().skip(1) {
         let trimmed = arg.trim().trim_matches('"');
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
         let lower = trimmed.to_ascii_lowercase();
         if lower.ends_with(".clonebox") {
-            return true;
+            return Some(trimmed.to_string());
         }
-        if lower.ends_with(".exe") {
-            let p = std::path::Path::new(trimmed);
-            if p.is_file() && archive::sfx::is_sfx_executable(p) {
-                return true;
+        let p = std::path::Path::new(trimmed);
+        if lower.ends_with(".exe") && p.is_file() {
+            if archive::sfx::is_sfx_executable(p) {
+                return Some(trimmed.to_string());
+            }
+            if let Some(companion) = archive::sfx::find_companion_clonebox(p) {
+                return Some(companion.to_string_lossy().to_string());
             }
         }
-        false
-    })
+        if p.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(p) {
+                let mut found: Vec<std::path::PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|cand| {
+                        cand.is_file()
+                            && cand
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|ext| ext.eq_ignore_ascii_case("clonebox"))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                if found.len() == 1 {
+                    return Some(found.remove(0).to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn set_pending_open_package(path: String) {
@@ -186,6 +211,7 @@ fn main() {
             archive::inspect_package,
             archive::verify_package_integrity,
             archive::export_sfx_exe,
+            archive::convert_package_to_installer_folder,
             archive::edit_package_bundle,
             archive::preflight_restore,
             archive::restore_bundle,

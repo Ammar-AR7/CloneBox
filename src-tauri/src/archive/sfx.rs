@@ -13,6 +13,122 @@ use std::time::Instant;
 
 pub const SFX_TRAILER_MAGIC: &[u8; 8] = b"CBXSFX01";
 pub const SFX_TRAILER_SIZE: usize = 16;
+/// Safe Windows PE executable ceiling (~3.54 GiB) below the 4 GiB PE limit
+/// ("This app can't run on your PC" when an SFX .exe exceeds 4 GiB).
+pub const MAX_EMBEDDED_SFX_BYTES: u64 = 3_800_000_000;
+
+pub fn is_oversize_sfx_bytes(size_bytes: u64) -> bool {
+    size_bytes > MAX_EMBEDDED_SFX_BYTES
+}
+
+pub fn sanitize_package_file_stem(name: &str) -> String {
+    let mut cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while cleaned.ends_with('.') || cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        return "CloneBoxPackage".to_string();
+    }
+    let upper = cleaned.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return format!("{}_Pkg", cleaned);
+    }
+    cleaned
+}
+
+/// Resolves a companion `.clonebox` archive sitting alongside an un-bundled Setup `.exe` stub.
+/// Checks `<stem>.clonebox`, `<stem without -Setup/_Setup>.clonebox`, or a single `*.clonebox` in the directory.
+pub fn find_companion_clonebox(exe_path: &Path) -> Option<PathBuf> {
+    let dir = exe_path.parent()?;
+    let stem = exe_path.file_stem()?.to_str()?;
+
+    let mut candidate_stems = vec![stem.to_string()];
+    let lower = stem.to_ascii_lowercase();
+    for suffix in ["-setup", "_setup", " setup"] {
+        if lower.ends_with(suffix) && stem.len() > suffix.len() {
+            let trimmed = stem[..stem.len() - suffix.len()].trim();
+            if !trimmed.is_empty() {
+                candidate_stems.push(trimmed.to_string());
+            }
+        }
+    }
+
+    for cand_stem in candidate_stems {
+        let cand = dir.join(format!("{}.clonebox", cand_stem));
+        if cand.is_file() && has_clonebox_magic(&cand) {
+            return Some(cand);
+        }
+    }
+
+    let entries = fs::read_dir(dir).ok()?;
+    let mut found: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_cbx = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("clonebox"))
+            .unwrap_or(false);
+        if is_cbx && has_clonebox_magic(&p) {
+            found.push(p);
+            if found.len() > 1 {
+                return None;
+            }
+        }
+    }
+
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn has_clonebox_magic(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == format::MAGIC
+}
 
 pub trait ReadSeek: Read + Seek + Send {}
 impl<T: Read + Seek + Send> ReadSeek for T {}
@@ -311,6 +427,13 @@ pub fn export_sfx_exe_with_stub_and_icon(
         .map_err(|e| format!("Failed to stat stub binary: {}", e))?
         .len();
     let total_bytes = stub_len.saturating_add(pkg_len);
+    let final_sfx_bytes = total_bytes.saturating_add(SFX_TRAILER_SIZE as u64);
+    if final_sfx_bytes > MAX_EMBEDDED_SFX_BYTES {
+        return Err(format!(
+            "[OVERSIZE_SFX_LIMIT] Standalone SFX .exe size ({} bytes) exceeds Windows PE safe limit ({} bytes). Windows refuses to execute .exe files above 4 GiB. Use Installer Folder mode (convert_package_to_installer_folder) instead.",
+            final_sfx_bytes, MAX_EMBEDDED_SFX_BYTES
+        ));
+    }
 
     let tmp_path = out_path.with_extension(format!("exe.tmp.{}", uuid::Uuid::new_v4()));
 
@@ -500,7 +623,7 @@ pub fn select_sfx_icon_from_manifest(
         .map(|(_, uri)| uri)
 }
 
-fn extract_primary_icon_from_archive<R: Read + Seek>(
+pub(crate) fn extract_primary_icon_from_archive<R: Read + Seek>(
     reader: &mut R,
     header: &format::ArchiveHeader,
     index: &format::ArchiveIndex,
@@ -739,6 +862,272 @@ pub fn build_win32_icon_resources(icon_data_uri: &str) -> Result<(Vec<u8>, Vec<V
     }
 
     Ok((grp, payloads))
+}
+
+/// Writes a standard multi-resolution `.ico` file (`16..=256` px) decoded from an app icon data URI.
+pub fn write_ico_file_from_data_uri(icon_data_uri: &str, out_ico_path: &Path) -> Result<(), String> {
+    let (grp, payloads) = build_win32_icon_resources(icon_data_uri)?;
+    if grp.len() < 6 {
+        return Err("Invalid icon resource group header".to_string());
+    }
+    let count = u16::from_le_bytes([grp[4], grp[5]]) as usize;
+    if count == 0 || count != payloads.len() || grp.len() < 6 + count * 14 {
+        return Err("Mismatched icon frame count while building .ico".to_string());
+    }
+
+    if let Some(parent) = out_ico_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create .ico parent directory: {}", e))?;
+        }
+    }
+
+    let mut out = Vec::with_capacity(6 + count * 16 + payloads.iter().map(|p| p.len()).sum::<usize>());
+    out.extend_from_slice(&0u16.to_le_bytes()); // idReserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // idType = 1 (Icon)
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+
+    let mut image_offset = (6 + count * 16) as u32;
+    for (idx, payload) in payloads.iter().enumerate() {
+        let entry_off = 6 + idx * 14;
+        // First 12 bytes match ICONDIRENTRY (bWidth, bHeight, bColorCount, bReserved, wPlanes, wBitCount, dwBytesInRes)
+        out.extend_from_slice(&grp[entry_off..entry_off + 12]);
+        out.extend_from_slice(&image_offset.to_le_bytes());
+        image_offset = image_offset
+            .checked_add(payload.len() as u32)
+            .ok_or_else(|| "Icon payload exceeds 4 GiB".to_string())?;
+    }
+    for payload in &payloads {
+        out.extend_from_slice(payload);
+    }
+
+    clear_hidden_system_readonly_attrs(out_ico_path);
+    fs::write(out_ico_path, &out)
+        .map_err(|e| format!("Failed to write '{}': {}", out_ico_path.display(), e))?;
+    Ok(())
+}
+
+/// Copies the lightweight icon-patched `clonebox-sfx-stub` executable WITHOUT appending any payload
+/// or `CBXSFX01` trailer (for companion `.clonebox` installer folders).
+pub fn write_lightweight_setup_stub(
+    stub_path: &Path,
+    output_exe_path: &Path,
+    icon_override_uri: Option<&str>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Result<u64, String> {
+    if !stub_path.is_file() {
+        return Err(format!("SFX stub binary does not exist: {}", stub_path.display()));
+    }
+    if let Some(parent) = output_exe_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output directory: {}", e))?;
+        }
+    }
+
+    let prepared_stub = TempPatchedStub::prepare_in_dir(
+        stub_path,
+        icon_override_uri,
+        output_exe_path.parent(),
+    )?;
+    let effective_stub = prepared_stub.path();
+    let tmp_path = output_exe_path.with_extension(format!("exe.tmp.{}", uuid::Uuid::new_v4()));
+
+    let write_res = (|| -> Result<u64, String> {
+        let out_file = File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create temporary Setup stub: {}", e))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+        let written = copy_stub_to_writer(effective_stub, &mut writer, cancel_flag)?;
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush Setup stub: {}", e))?;
+        Ok(written)
+    })();
+
+    let written = match write_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    if output_exe_path.exists() {
+        let _ = fs::remove_file(output_exe_path);
+    }
+    fs::rename(&tmp_path, output_exe_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "Failed to finalize Setup executable '{}': {}",
+            output_exe_path.display(),
+            e
+        )
+    })?;
+    notify_explorer_path_updated(output_exe_path);
+    Ok(written)
+}
+
+#[cfg(target_os = "windows")]
+fn clear_hidden_system_readonly_attrs(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, INVALID_FILE_ATTRIBUTES,
+    };
+    if !path.exists() {
+        return;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let attrs = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+        if attrs != INVALID_FILE_ATTRIBUTES {
+            let cleared = attrs
+                & !(FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_READONLY.0);
+            let target = if cleared == 0 {
+                FILE_ATTRIBUTE_NORMAL.0
+            } else {
+                cleared
+            };
+            let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(target));
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn clear_hidden_system_readonly_attrs(_path: &Path) {}
+
+/// Applies a custom folder icon (`package.ico` + `desktop.ini`) to `folder_dir` so Windows Explorer
+/// displays the package icon directly on the folder. Fail-safe on non-Windows/tests.
+pub fn apply_folder_icon_and_desktop_ini(
+    folder_dir: &Path,
+    icon_path: Option<&Path>,
+    label: Option<&str>,
+) -> Result<(), String> {
+    fs::create_dir_all(folder_dir)
+        .map_err(|e| format!("Failed to create folder '{}': {}", folder_dir.display(), e))?;
+
+    let target_ico = folder_dir.join("package.ico");
+    let mut icon_resource = None;
+
+    if let Some(src_ico) = icon_path {
+        if src_ico.is_file() {
+            if src_ico != target_ico {
+                clear_hidden_system_readonly_attrs(&target_ico);
+                fs::copy(src_ico, &target_ico).map_err(|e| {
+                    format!(
+                        "Failed to copy icon '{}' to '{}': {}",
+                        src_ico.display(),
+                        target_ico.display(),
+                        e
+                    )
+                })?;
+            }
+            icon_resource = Some("package.ico,0".to_string());
+        }
+    } else if target_ico.is_file() {
+        icon_resource = Some("package.ico,0".to_string());
+    }
+
+    if icon_resource.is_none() {
+        // Fallback to any Setup.exe / .exe inside folder_dir so folder still gets CloneBox icon
+        if let Ok(entries) = fs::read_dir(folder_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("exe"))
+                        .unwrap_or(false)
+                {
+                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                        icon_resource = Some(format!("{},0", fname));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(icon_res) = icon_resource else {
+        return Ok(());
+    };
+
+    let desktop_ini_path = folder_dir.join("desktop.ini");
+    clear_hidden_system_readonly_attrs(&desktop_ini_path);
+
+    let mut content = format!(
+        "[.ShellClassInfo]\r\nIconResource={}\r\nConfirmFileOp=0\r\n",
+        icon_res
+    );
+    if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
+        let safe_lbl = lbl.replace(['\r', '\n'], " ");
+        content.push_str(&format!("InfoTip={}\r\n", safe_lbl));
+    }
+
+    fs::write(&desktop_ini_path, content.as_bytes()).map_err(|e| {
+        format!(
+            "Failed to write '{}': {}",
+            desktop_ini_path.display(),
+            e
+        )
+    })?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES,
+            INVALID_FILE_ATTRIBUTES,
+        };
+
+        let hidden_sys = FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0);
+        let ini_wide: Vec<u16> = desktop_ini_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = SetFileAttributesW(PCWSTR(ini_wide.as_ptr()), hidden_sys);
+        }
+
+        if target_ico.is_file() {
+            let ico_wide: Vec<u16> = target_ico
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let _ = SetFileAttributesW(PCWSTR(ico_wide.as_ptr()), hidden_sys);
+            }
+        }
+
+        let dir_wide: Vec<u16> = folder_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let cur = GetFileAttributesW(PCWSTR(dir_wide.as_ptr()));
+            let next = if cur == INVALID_FILE_ATTRIBUTES {
+                FILE_ATTRIBUTE_READONLY.0
+            } else {
+                cur | FILE_ATTRIBUTE_READONLY.0
+            };
+            let _ = SetFileAttributesW(PCWSTR(dir_wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(next));
+        }
+
+        notify_explorer_path_updated(folder_dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = label;
+    }
+
+    Ok(())
 }
 
 /// RAII handle for a temporary stub copy (possibly PE-icon-patched) so callers never mutate
@@ -1166,6 +1555,7 @@ mod tests {
             env_vars: vec![],
             dependency_order: vec![],
             runtime_snapshot: None,
+            vsconfig_json: None,
         };
         let blocks = vec![
             PackageBlockInfo {
@@ -1234,5 +1624,63 @@ mod tests {
             assert_eq!(trailer_off, stub_len + 64);
             let _ = fs::remove_file(&tmp_sfx);
         }
+    }
+
+    #[test]
+    fn ico_and_desktop_ini_folder_branding_and_companion_resolution() {
+        let root = std::env::temp_dir().join(format!("cbx_folder_brand_{}", uuid::Uuid::new_v4()));
+        let folder = root.join("Flutter_SDK");
+        fs::create_dir_all(&folder).unwrap();
+
+        let icon_uri = make_test_png_data_uri(0, 160, 255);
+        let ico_path = folder.join("package.ico");
+        write_ico_file_from_data_uri(&icon_uri, &ico_path).expect("write package.ico");
+        assert!(ico_path.is_file());
+        let parsed_ico = ico::IconDir::read(File::open(&ico_path).unwrap()).expect("valid ico");
+        assert_eq!(parsed_ico.entries().len(), 6);
+
+        apply_folder_icon_and_desktop_ini(&folder, Some(&ico_path), Some("Flutter SDK"))
+            .expect("apply folder icon");
+        let desktop_ini = folder.join("desktop.ini");
+        assert!(desktop_ini.is_file());
+        let ini_txt = fs::read_to_string(&desktop_ini).unwrap();
+        assert!(ini_txt.contains("[.ShellClassInfo]"));
+        assert!(ini_txt.contains("IconResource=package.ico,0"));
+        assert!(ini_txt.contains("ConfirmFileOp=0"));
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::Storage::FileSystem::{
+                GetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+                FILE_ATTRIBUTE_SYSTEM,
+            };
+            let ini_w: Vec<u16> = desktop_ini.as_os_str().encode_wide().chain(Some(0)).collect();
+            let dir_w: Vec<u16> = folder.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe {
+                let ini_attr = GetFileAttributesW(PCWSTR(ini_w.as_ptr()));
+                assert_ne!(ini_attr & FILE_ATTRIBUTE_HIDDEN.0, 0);
+                assert_ne!(ini_attr & FILE_ATTRIBUTE_SYSTEM.0, 0);
+                let dir_attr = GetFileAttributesW(PCWSTR(dir_w.as_ptr()));
+                assert_ne!(dir_attr & FILE_ATTRIBUTE_READONLY.0, 0);
+            }
+        }
+
+        // Companion .clonebox resolution for <Name>-Setup.exe
+        let cbx_path = folder.join("Flutter_SDK.clonebox");
+        let setup_exe = folder.join("Flutter_SDK-Setup.exe");
+        fs::write(&cbx_path, b"CLONEBX1restofarchive").unwrap();
+        fs::write(&setup_exe, b"MZ-stub").unwrap();
+        assert_eq!(find_companion_clonebox(&setup_exe).as_deref(), Some(cbx_path.as_path()));
+        assert!(!is_sfx_executable(&setup_exe));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversize_sfx_ceiling_check() {
+        assert!(!is_oversize_sfx_bytes(3_800_000_000));
+        assert!(is_oversize_sfx_bytes(3_800_000_001));
     }
 }

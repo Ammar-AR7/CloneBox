@@ -145,6 +145,15 @@ export const restoreTexts = {
       plainBadge: 'غير مشفّرة',
       handoffLoaded: 'تم تحميل الحزمة المطلوبة بنجاح',
     },
+    oversizeSfx: {
+      badge: 'ملف .exe أكبر من 3.8 ج.ب',
+      title: 'تنبيه: ملف .exe يتجاوز حد ويندوز التنفيذي (4 ج.ب)',
+      desc: 'نظام ويندوز لا يستطيع تشغيل ملفات .exe أكبر من 4 ج.ب مباشرة ("This app can\'t run on your PC"). يقرأ CloneBox حزمتك من داخله مباشرة بدون أي فقدان، ويمكنك تحويله الآن بضغطة واحدة إلى مجلد مثبّت بأيقونة الحزمة يعمل على أي جهاز.',
+      convertBtn: 'تحويل إلى مجلد مثبّت آمن',
+      convertingBtn: 'جاري التحويل...',
+      convertedTitle: 'تم إنشاء مجلد المثبّت الآمن بنجاح',
+      openFolderBtn: 'فتح المجلد الناتج',
+    },
     passwordModal: {
       title: 'حزمة محمية بكلمة مرور',
       description: 'هذه الحزمة مشفّرة. أدخل كلمة المرور لفك فهرس الطبقات والبدء بالاستعادة.',
@@ -363,6 +372,15 @@ export const restoreTexts = {
       encryptedBadge: 'AES-256 Encrypted',
       plainBadge: 'Unencrypted',
       handoffLoaded: 'Target package loaded automatically',
+    },
+    oversizeSfx: {
+      badge: 'Oversize .exe (> 3.8 GB)',
+      title: 'Notice: .exe Exceeds Windows 4 GB PE Limit',
+      desc: 'Windows cannot launch .exe files over 4 GiB directly ("This app can\'t run on your PC"). CloneBox reads your bundle directly from inside it with zero data loss, and you can rescue it in one click into an icon-branded installer folder.',
+      convertBtn: 'Convert to Safe Installer Folder',
+      convertingBtn: 'Converting...',
+      convertedTitle: 'Safe Installer Folder Created',
+      openFolderBtn: 'Open Result Folder',
     },
     passwordModal: {
       title: 'Encrypted Package',
