@@ -301,6 +301,81 @@ const SfxInstallerFrame: React.FC<{ bootstrap: SfxBootstrapInfo }> = ({ bootstra
   );
 };
 
+function UpdateCheckerBridge({ isSfxInstaller }: { isSfxInstaller: boolean }) {
+  useEffect(() => {
+    if (isSfxInstaller || !isTauriRuntime()) return;
+    if (typeof cloneboxApi.checkForUpdates !== 'function') return;
+
+    let cancelled = false;
+    let startupTimer: number | null = null;
+    let intervalTimer: number | null = null;
+
+    const runCheck = async (enableNotifications: boolean, skippedVersion?: string) => {
+      if (cancelled) return;
+      try {
+        const res = await cloneboxApi.checkForUpdates();
+        if (cancelled || !res) return;
+        if (
+          res.updateAvailable &&
+          res.latestVersion &&
+          res.latestVersion !== skippedVersion
+        ) {
+          const store = useJobStore.getState();
+          const alreadyKnown =
+            store.availableUpdate?.latestVersion === res.latestVersion;
+          store.setAvailableUpdate(res);
+          if (!alreadyKnown) {
+            const isAr = useUIStore.getState().language === 'ar';
+            const title = isAr
+              ? `تحديث جديد متوفر: v${res.latestVersion}`
+              : `Update available: v${res.latestVersion}`;
+            const body = res.releaseName || res.releaseUrl;
+            store.addToast({
+              title,
+              description: body,
+              variant: 'info',
+              route: '/settings',
+            });
+            if (enableNotifications) {
+              void cloneboxApi
+                .sendDesktopNotification({ title, body, route: '/settings' })
+                .catch(() => {});
+            }
+          }
+        }
+      } catch {
+        // Silent background check; ignore offline errors
+      }
+    };
+
+    void cloneboxApi
+      .getAppSettings()
+      .then((settings) => {
+        if (cancelled) return;
+        const enabled = settings?.autoCheckUpdates !== false;
+        if (!enabled) return;
+        const mins = Math.max(5, Number(settings?.updateCheckIntervalMinutes) || 30);
+        const notify = settings?.enableNotifications !== false;
+        const skipped = settings?.skippedUpdateVersion;
+        startupTimer = window.setTimeout(() => {
+          void runCheck(notify, skipped);
+        }, 4000);
+        intervalTimer = window.setInterval(() => {
+          void runCheck(notify, skipped);
+        }, mins * 60_000);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      if (startupTimer !== null) window.clearTimeout(startupTimer);
+      if (intervalTimer !== null) window.clearInterval(intervalTimer);
+    };
+  }, [isSfxInstaller]);
+
+  return null;
+}
+
 export const App: React.FC = () => {
   const [queryClient] = useState(() => getAppQueryClient());
   const [sfxBootstrap, setSfxBootstrap] = useState<SfxBootstrapInfo | null>(() =>
@@ -323,6 +398,7 @@ export const App: React.FC = () => {
     <QueryClientProvider client={queryClient}>
       <ThemeLocaleSync />
       <DesktopRuntimeBridge isSfxInstaller={Boolean(sfxBootstrap)} />
+      <UpdateCheckerBridge isSfxInstaller={Boolean(sfxBootstrap)} />
       {sfxBootstrap ? (
         <SfxInstallerFrame bootstrap={sfxBootstrap} />
       ) : (

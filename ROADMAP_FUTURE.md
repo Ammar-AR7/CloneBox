@@ -1,6 +1,6 @@
 # 🗺️ CloneBox — خارطة الطريق والتحسينات المستقبلية (Roadmap)
 
-هذا الملف يوثّق ما أُنجز حديثاً في **`v1.2.0 (Beta)`** و**`v1.3.0 → v2.0.0`** وما هو مقترح للتطوير في الإصدارات القادمة.
+هذا الملف يوثّق ما أُنجز حديثاً في **`v1.2.0 (Beta)`** و**`v1.3.0 → v2.0.0`** و**`v2.1.0`** وما هو مقترح للتطوير في الإصدارات القادمة.
 
 ---
 
@@ -40,7 +40,21 @@
 
 ---
 
-## 4. أفكار مستقبلية مقترحة (لما بعد `v2.0.0`)
+## 4. حزمة `v2.1.0` المُنجزة — ✅ مكتمل ومُتحقَّق منه
+
+- **أتمتة بيئة Flutter الكاملة + إصلاح Rust وPython وPHP/.NET/Java ✅:** إضافة `repair_flutter_ecosystem` و`smoke_check_flutter_doctor` (تحليل `flutter doctor -v`) و`repair_rust_ecosystem` و`repair_python_venv_launchers` في [contracts.rs](src-tauri/src/archive/contracts.rs)، واستدعاء `auto_repair_os_contracts_with_roots` تلقائياً في [restorer.rs](src-tauri/src/archive/restorer.rs)، وإضافة مُعيدي كتابة `local.properties` و`.flutter_settings` و`php.ini` و`NuGet.Config` وMaven `settings.xml` في [tokens.rs](src-tauri/src/archive/tokens.rs).
+- **الكشف الثلاثي الصارم للبيئات الـ 21 (`detected` / `partial` / `not_detected`) ✅:** إزالة الإيجابيات الكاذبة (مثل `.android\debug.keystore` بدون SDK أو `dart` بدون Flutter) في [recipes.rs](src-tauri/src/discovery/recipes.rs) مع `detection_status` و`detection_note` في [models.rs](src-tauri/src/models.rs).
+- **واجهة بيئات التطوير الهادئة + `DevStackDetailsModal` + برومبت الذكاء الاصطناعي ✅:** بطاقات مدمجة بشارة حالة واحدة ووصف عربي مختصر وفلتر `ملفات متبقية (ناقصة)` في [DevStacksGrid.tsx](src/features/explorer/DevStacksGrid.tsx)، ونافذة [DevStackDetailsModal.tsx](src/features/explorer/DevStackDetailsModal.tsx) مع خطوات PowerShell قابلة للنسخ وزر نسخ برومبت AI (وفي [Step4Execution.tsx](src/features/restore/components/Step4Execution.tsx) عند فشل أي اختبار دخان).
+- **تمرير موحّد وكثافة عرض أعلى بـ 1.5× في المستكشف ✅:** ربط `useVirtualizer` مباشرةً بـ `#clonebox-main-scroll` مع ترويسة ثابتة وصفوف مدمجة (~`62px`) في [InstalledAppsTable.tsx](src/features/explorer/InstalledAppsTable.tsx).
+- **فاحص التحديثات التلقائي الاختياري من GitHub ✅:** إضافة [updater.rs](src-tauri/src/updater.rs) (فحص `Ammar-AR7/CloneBox` عبر `curl.exe` + تحقق `SHA-256`) وربطه بـ `App.tsx` و`AppShell.tsx` و`EngineIntegrationPanel.tsx`.
+- **اكتشاف وتثبيت تطبيقات Microsoft Store / MSIX / UWP بأمان ✅:** إضافة [store_apps.rs](src-tauri/src/discovery/store_apps.rs) ودمجه بدون تكرار في [discovery/mod.rs](src-tauri/src/discovery/mod.rs) و[footprint.rs](src-tauri/src/discovery/footprint.rs) مع عزل بيانات `%LOCALAPPDATA%\Packages\<PFN>` فقط واحترام `TrustedInstaller`/DRM، وإضافة أمر **`run_store_install_command`** الآمن (`winget` مع بث حي عبر `clonebox://store-install-log` داخل [Step3Preflight.tsx](src/features/restore/components/Step3Preflight.tsx)) — **`59` أمر IPC و`4` أحداث إجمالاً**.
+- **التغطية العميقة لبرامج الذكاء الاصطناعي والـ IDEs وإضافاتها ✅:** إضافة `discover_ai_desktop_extra_layers` (Antigravity / Gemini Desktop / Claude Desktop & Code / ChatGPT & Codex / Cursor / Windsurf / Ollama / LM Studio) و`discover_ide_extra_layers` (VS Code / Insiders / VSCodium / Antigravity IDE / Zed / Sublime Text / JetBrains / Android Studio) في [footprint.rs](src-tauri/src/discovery/footprint.rs).
+- **درع حماية مفاتيح الريجستري ✅:** إضافة `is_safe_delete_registry_key()` في [safety.rs](src-tauri/src/safety.rs) وتفعيله داخل `validate_purge_config_safety` وقبل `delete_registry_subtree` في [mover.rs](src-tauri/src/mover.rs) برمز `[SYSTEM_PROTECTED_APP] [UNSAFE_REGISTRY_KEY]`.
+- **التحقق الشامل لـ `v2.1.0` ✅:** إضافة [v210.features.test.tsx](src/__tests__/v210.features.test.tsx) (`58` اختبار Vitest عبر `11` ملفاً) + `155` اختبار Rust (`145` وحدة في `clonebox_lib` + `1` اختبار `clonebox` + `9` E2E في `simulation_e2e`) = **`213`** اختباراً ناجحاً، `0` أخطاء، `0` تحذيرات.
+
+---
+
+## 5. أفكار مستقبلية مقترحة (لما بعد `v2.1.0`)
 - **تنفيذ تلقائي لاختيار `.vsconfig` في VS Installer عند الاستعادة:** تشغيل `vs_installer.exe modify --config visual_studio.vsconfig` اختيارياً بنقرة واحدة عند غياب Workloads Visual Studio على الجهاز الجديد.
 - **تكامل تنفيذ `wsl --export` / `wsl --import` التلقائي:** خيار تفاعلي داخل معالج التغليف والاستعادة لتصدير واستيراد توزيعات `WSL2` مباشرةً مع خطة استعادة `Docker Desktop`.
 - **دعم التزامن عبر الشبكة المحلية أو التخزين السحابي (`LAN / Cloud Vault Sync`):** إمكانية نقل حزم `.clonebox` ومجلدات المثبّت مباشرةً عبر الشبكة المحلية (`LAN Transfer`) أو مزامنة الفهرس مع مخازن سحابية مشفّرة.

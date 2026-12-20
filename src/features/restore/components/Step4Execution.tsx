@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Archive,
+  Check,
   CheckCircle2,
   Clock,
   Copy,
@@ -15,6 +16,7 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Trash2,
   Wrench,
@@ -24,6 +26,7 @@ import { Badge, Button, Card, Input, ProgressBar, cn } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { formatDigitalClock } from '@/features/pack/utils';
+import { buildManualGuideAndAiPrompt } from '@/core/i18n/portabilityMessages';
 import type {
   BrowserFamily,
   BrowserProfileVerificationStatus,
@@ -103,6 +106,7 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
   const [checksList, setChecksList] = useState<HealthCheckResult[]>(healthCheckResults);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [expandedSmokeGuideId, setExpandedSmokeGuideId] = useState<string | null>(null);
   const fallbackStartRef = useRef<number | null>(null);
 
   const handleCopyActionUrl = (url: string) => {
@@ -647,6 +651,92 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
                     {st.output}
                   </pre>
                 )}
+
+                {!st.passed && (() => {
+                  const guide = buildManualGuideAndAiPrompt(
+                    { kind: 'smoke', check: st, stackName: manifest?.packageName },
+                    language
+                  );
+                  const isGuideOpen = expandedSmokeGuideId === st.id;
+                  const aiCopiedKey = `smoke-ai-${st.id}`;
+                  return (
+                    <div className="pt-1.5 space-y-2 border-t border-rose-500/20">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          data-testid={`smoke-guide-toggle-${st.id}`}
+                          onClick={() =>
+                            setExpandedSmokeGuideId((prev) =>
+                              prev === st.id ? null : st.id
+                            )
+                          }
+                          className="h-7 text-[11px]"
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          <span>
+                            {language === 'ar'
+                              ? 'دليل الإصلاح + برومبت AI'
+                              : 'Fix Guide + AI Prompt'}
+                          </span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid={`smoke-copy-ai-${st.id}`}
+                          onClick={() => {
+                            try {
+                              void navigator.clipboard?.writeText(guide.aiPrompt);
+                            } catch {
+                              // Ignore clipboard errors in restricted environments
+                            }
+                            setCopiedUrl(aiCopiedKey);
+                            window.setTimeout(() => {
+                              setCopiedUrl((prev) => (prev === aiCopiedKey ? null : prev));
+                            }, 2000);
+                          }}
+                          className="h-7 text-[11px]"
+                        >
+                          {copiedUrl === aiCopiedKey ? (
+                            <>
+                              <Check className="w-3 h-3 text-emerald-500" />
+                              <span>{language === 'ar' ? 'تم النسخ ✓' : 'Copied ✓'}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              <span>
+                                {language === 'ar'
+                                  ? 'نسخ برومبت AI'
+                                  : 'Copy AI Prompt'}
+                              </span>
+                            </>
+                          )}
+                        </Button>
+                      </div>
+
+                      {isGuideOpen && (
+                        <div className="rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] p-2.5 space-y-1.5 text-[11px]">
+                          {guide.manualSteps.map((step, idx) => (
+                            <div key={`sg-${st.id}-${idx}`} className="space-y-1">
+                              <p className="font-bold text-[var(--color-title,#0E284D)]">
+                                {idx + 1}. {step.title}
+                              </p>
+                              {step.command && (
+                                <pre
+                                  dir="ltr"
+                                  className="font-mono text-[10px] bg-slate-950/90 text-slate-100 rounded px-2 py-1 overflow-x-auto whitespace-pre-wrap break-all selectable-text"
+                                >
+                                  {step.command}
+                                </pre>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             ))}
           </div>

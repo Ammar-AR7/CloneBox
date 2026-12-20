@@ -1934,6 +1934,10 @@ pub(crate) fn pack_single_footprint_into_sink(
             None
         },
         memory_paths: memory_paths.clone(),
+        is_store_app: fp.app_id.starts_with("msstore::"),
+        package_family_name: fp.app_id.strip_prefix("msstore::").map(|s| s.to_string()),
+        winget_hint: None,
+        store_product_id: None,
     });
 
     if app_include_cache {
@@ -2758,6 +2762,29 @@ pub(crate) fn pack_bundle_with_limits(
                         &mut all_env_vars,
                         &mut seen_env_keys,
                     )?;
+                }
+
+                // Enrich any Microsoft Store apps with winget/product hints (single discovery call)
+                if app_summaries.iter().any(|s| s.is_store_app) {
+                    let store_entries = crate::discovery::store_apps::discover_store_apps();
+                    for summary in &mut app_summaries {
+                        if !summary.is_store_app {
+                            continue;
+                        }
+                        let pfn = summary
+                            .package_family_name
+                            .as_deref()
+                            .or_else(|| summary.id.strip_prefix("msstore::"));
+                        if let Some(matched) = store_entries.iter().find(|e| {
+                            pfn.is_some_and(|p| e.package_family_name.eq_ignore_ascii_case(p))
+                                || e.display_name.eq_ignore_ascii_case(&summary.name)
+                                || e.name.eq_ignore_ascii_case(&summary.name)
+                        }) {
+                            summary.package_family_name = Some(matched.package_family_name.clone());
+                            summary.winget_hint = matched.winget_hint.clone();
+                            summary.store_product_id = matched.store_product_id.clone();
+                        }
+                    }
                 }
 
                 pack_extra_items_into_sink(

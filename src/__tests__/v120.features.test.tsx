@@ -231,7 +231,7 @@ describe('v1.2.0 Features: Dynamic Version, Localized Portability, Installer Fol
   });
 
   it('renders dynamic APP_VERSION across AppShell and EngineIntegrationPanel (no stale v1.0.4)', async () => {
-    expect(APP_VERSION).toBe('2.0.0');
+    expect(APP_VERSION).toBe('2.1.0');
 
     const shell = mountEl(
       <AppShell>
@@ -348,17 +348,22 @@ describe('v1.2.0 Features: Dynamic Version, Localized Portability, Installer Fol
       expect(grid.container.textContent).not.toContain('aehd.sys / intelhaxm.sys detected');
     });
 
-    // Calm amber/info container, NOT rose/red danger
+    // Calm container, NOT rose/red danger; open Details modal to inspect tech details
     expect(grid.container.innerHTML).not.toContain('border-rose-500');
     expect(grid.container.textContent).not.toContain('Drivers / Anti-Cheat');
 
-    const techToggle = findBtn(grid.container, arCopy.showTechLabel);
+    clickEl(grid.container.querySelector('[data-testid="stack-details-btn-android_sdk"]'));
+    await waitForCondition(() => {
+      expect(document.body.querySelector('[data-testid="dev-stack-details-modal"]')).not.toBeNull();
+    });
+
+    const techToggle = findBtn(document.body, arCopy.showTechLabel);
     expect(techToggle).not.toBeNull();
     clickEl(techToggle);
 
     await waitForCondition(() => {
-      expect(grid.container.textContent).toContain('[android_emulator_driver]');
-      expect(grid.container.textContent).toContain('aehd.sys / intelhaxm.sys detected');
+      expect(document.body.textContent).toContain('[android_emulator_driver]');
+      expect(document.body.textContent).toContain('aehd.sys / intelhaxm.sys detected');
     });
 
     // Also verify StepLayers & FootprintInspectorModal render calm notice + toggle

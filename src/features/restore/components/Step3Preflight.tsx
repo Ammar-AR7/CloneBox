@@ -1,8 +1,11 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Cpu,
+  Download,
   FileWarning,
   HardDrive,
   KeyRound,
@@ -12,15 +15,43 @@ import {
   ShieldAlert,
   ShieldCheck,
   Skull,
+  Store,
   Terminal,
   Trash2,
   XCircle,
 } from 'lucide-react';
 import { Badge, Button, Card, PlainTechHint, ProgressBar, cn } from '@/shared/ui';
+import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
-import type { ArchiveCleanupMode, ConflictPolicy, PreflightReport } from '@/types/clonebox';
+import type {
+  ArchiveCleanupMode,
+  ConflictPolicy,
+  PackageAppSummary,
+  PreflightReport,
+  StoreInstallLogEvent,
+  StoreInstallResult,
+} from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
 import { restoreTexts } from '../restoreI18n';
+
+interface StoreAppEntryView {
+  appId: string;
+  appName: string;
+  alreadyInstalled: boolean;
+  installedVersion?: string;
+  isRunning: boolean;
+  storeProductId?: string;
+  wingetHint?: string;
+}
+
+function buildWingetCopyCommand(entry: StoreAppEntryView): string {
+  const safeId = entry.storeProductId?.trim();
+  if (safeId) {
+    return `winget install --id "${safeId}" --source msstore --accept-package-agreements --accept-source-agreements`;
+  }
+  const cleanName = entry.appName.replace(/"/g, '').trim();
+  return `winget install --name "${cleanName}" --source msstore --accept-package-agreements --accept-source-agreements`;
+}
 
 interface Step3PreflightProps {
   language: SupportedLanguage;
@@ -44,6 +75,7 @@ interface Step3PreflightProps {
   backupEnvBeforeRestore?: boolean;
   onBackupEnvBeforeRestoreChange?: (val: boolean) => void;
   isRunningSfxExe?: boolean;
+  manifestApps?: PackageAppSummary[];
 }
 
 export const Step3Preflight: React.FC<Step3PreflightProps> = ({
@@ -68,8 +100,127 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
   backupEnvBeforeRestore = true,
   onBackupEnvBeforeRestoreChange,
   isRunningSfxExe = false,
+  manifestApps = [],
 }) => {
   const txt = restoreTexts[language].step3;
+  const [installingStoreId, setInstallingStoreId] = useState<string | null>(null);
+  const [storeLogsByAppId, setStoreLogsByAppId] = useState<Record<string, string[]>>({});
+  const [storeResultByAppId, setStoreResultByAppId] = useState<Record<string, StoreInstallResult>>({});
+  const [copiedStoreId, setCopiedStoreId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof cloneboxApi.onStoreInstallLog !== 'function') return;
+    let unlisten: (() => void) | undefined;
+    let active = true;
+    void Promise.resolve(
+      cloneboxApi.onStoreInstallLog((evt: StoreInstallLogEvent) => {
+        if (!active || !evt?.appId) return;
+        if (evt.line) {
+          setStoreLogsByAppId((prev) => ({
+            ...prev,
+            [evt.appId]: [...(prev[evt.appId] ?? []), evt.line],
+          }));
+        }
+      })
+    )
+      .then((fn) => {
+        if (typeof fn !== 'function') return;
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const storeApps = useMemo<StoreAppEntryView[]>(() => {
+    const byId = new Map<string, StoreAppEntryView>();
+    for (const app of manifestApps) {
+      if (app.isStoreApp || app.id.startsWith('msstore::')) {
+        byId.set(app.id, {
+          appId: app.id,
+          appName: app.name,
+          alreadyInstalled: false,
+          isRunning: false,
+          storeProductId: app.storeProductId,
+          wingetHint: app.wingetHint,
+        });
+      }
+    }
+    for (const ex of report?.existingApps ?? []) {
+      if (ex.isStoreApp || ex.appId.startsWith('msstore::')) {
+        const prev = byId.get(ex.appId);
+        byId.set(ex.appId, {
+          appId: ex.appId,
+          appName: ex.appName || prev?.appName || ex.appId,
+          alreadyInstalled: ex.alreadyInstalled,
+          installedVersion: ex.installedVersion,
+          isRunning: ex.isRunning,
+          storeProductId: ex.storeProductId ?? prev?.storeProductId,
+          wingetHint: ex.wingetHint ?? prev?.wingetHint,
+        });
+      }
+    }
+    return Array.from(byId.values());
+  }, [manifestApps, report?.existingApps]);
+
+  const handleInstallStoreApp = async (entry: StoreAppEntryView) => {
+    if (typeof cloneboxApi.runStoreInstallCommand !== 'function') return;
+    setInstallingStoreId(entry.appId);
+    setStoreLogsByAppId((prev) => ({ ...prev, [entry.appId]: [] }));
+    try {
+      const res = await cloneboxApi.runStoreInstallCommand({
+        appId: entry.appId,
+        packageName: entry.appName,
+        storeProductId: entry.storeProductId,
+        wingetHint: entry.wingetHint,
+      });
+      setStoreResultByAppId((prev) => ({ ...prev, [entry.appId]: res }));
+      if (res.output) {
+        setStoreLogsByAppId((prev) => {
+          const existing = prev[entry.appId] ?? [];
+          if (existing.length > 0) return prev;
+          return { ...prev, [entry.appId]: res.output.split(/\r?\n/).filter(Boolean) };
+        });
+      }
+      if (res.success) {
+        onRerunPreflight();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setStoreResultByAppId((prev) => ({
+        ...prev,
+        [entry.appId]: {
+          appId: entry.appId,
+          success: false,
+          commandPreview: buildWingetCopyCommand(entry),
+          output: '',
+          error: msg,
+        },
+      }));
+      setStoreLogsByAppId((prev) => ({
+        ...prev,
+        [entry.appId]: [...(prev[entry.appId] ?? []), msg],
+      }));
+    } finally {
+      setInstallingStoreId(null);
+    }
+  };
+
+  const handleCopyStoreCommand = (entry: StoreAppEntryView) => {
+    const cmd = buildWingetCopyCommand(entry);
+    try {
+      void navigator.clipboard?.writeText(cmd);
+    } catch {
+      // Ignore clipboard errors in restricted envs
+    }
+    setCopiedStoreId(entry.appId);
+    window.setTimeout(() => {
+      setCopiedStoreId((prev) => (prev === entry.appId ? null : prev));
+    }, 2000);
+  };
 
   if (loading && !report) {
     return (
@@ -542,6 +693,144 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
           </div>
         </div>
       </Card>
+
+      {/* Microsoft Store / MSIX Apps Auto-Install Card */}
+      {storeApps.length > 0 && (
+        <Card data-testid="step3-store-apps-card" className="space-y-3 border-[#00A0FF]/35">
+          <div>
+            <h3 className="text-xs font-extrabold text-[var(--color-title,#0E284D)] flex items-center gap-1.5">
+              <Store className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
+              {txt.storeAppsTitle} ({storeApps.length})
+            </h3>
+            <p className="text-[11px] text-[var(--color-muted,#475E7A)] mt-0.5 leading-relaxed">
+              {txt.storeAppsDesc}
+            </p>
+          </div>
+
+          <div className="space-y-2.5">
+            {storeApps.map((entry) => {
+              const isInstalling = installingStoreId === entry.appId;
+              const logs = storeLogsByAppId[entry.appId] ?? [];
+              const installRes = storeResultByAppId[entry.appId];
+              const isCopied = copiedStoreId === entry.appId;
+
+              return (
+                <div
+                  key={entry.appId}
+                  data-testid={`store-app-row-${entry.appId}`}
+                  className={cn(
+                    'rounded-xl border p-3 space-y-2.5',
+                    entry.alreadyInstalled
+                      ? 'border-emerald-500/35 bg-emerald-500/[0.06]'
+                      : 'border-amber-500/40 bg-amber-500/[0.07]'
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-extrabold text-[var(--color-title,#0E284D)]">
+                          {entry.appName}
+                        </span>
+                        {entry.installedVersion && (
+                          <Badge variant="neutral" className="font-mono text-[10px]">
+                            v{entry.installedVersion}
+                          </Badge>
+                        )}
+                      </div>
+                      {entry.alreadyInstalled && entry.isRunning && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                          {txt.storeAppInstalledRunningNote}
+                        </p>
+                      )}
+                    </div>
+
+                    {entry.alreadyInstalled ? (
+                      <Badge variant="success" className="text-[10px]">
+                        <CheckCircle2 className="w-3 h-3" />
+                        <span>{txt.storeAppInstalledBadge}</span>
+                      </Badge>
+                    ) : (
+                      <Badge variant="warning" className="text-[10px]">
+                        <AlertTriangle className="w-3 h-3" />
+                        <span>{txt.storeAppMissingBadge}</span>
+                      </Badge>
+                    )}
+                  </div>
+
+                  {!entry.alreadyInstalled && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        data-testid={`store-install-btn-${entry.appId}`}
+                        loading={isInstalling}
+                        disabled={Boolean(installingStoreId && !isInstalling)}
+                        onClick={() => void handleInstallStoreApp(entry)}
+                        className="h-8 text-xs"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>
+                          {isInstalling ? txt.storeAppInstallingBtn : txt.storeAppInstallBtn}
+                        </span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        data-testid={`store-copy-btn-${entry.appId}`}
+                        onClick={() => handleCopyStoreCommand(entry)}
+                        className="h-8 text-xs"
+                      >
+                        {isCopied ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-500" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isCopied ? txt.storeAppCopied : txt.storeAppCopyCmdBtn}</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        data-testid={`store-rescan-btn-${entry.appId}`}
+                        loading={loading}
+                        onClick={onRerunPreflight}
+                        className="h-8 text-xs"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>{txt.storeAppRescanBtn}</span>
+                      </Button>
+                    </div>
+                  )}
+
+                  {installRes && (
+                    <p
+                      className={cn(
+                        'text-[11px] font-semibold',
+                        installRes.success
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-rose-700 dark:text-rose-300'
+                      )}
+                    >
+                      {installRes.success
+                        ? txt.storeAppInstallSuccess
+                        : installRes.error || txt.storeAppInstallFailed}
+                    </p>
+                  )}
+
+                  {(isInstalling || logs.length > 0) && (
+                    <pre
+                      dir="ltr"
+                      data-testid={`store-install-console-${entry.appId}`}
+                      className="rounded-lg bg-slate-950 text-slate-100 font-mono text-[11px] p-2.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-all selectable-text"
+                    >
+                      {logs.length > 0 ? logs.join('\n') : 'Starting winget...'}
+                    </pre>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      )}
 
       {/* System Safety Net (Windows Restore Point + ENV Snapshot) */}
       {(onCreateSystemRestorePointChange || onBackupEnvBeforeRestoreChange) && (

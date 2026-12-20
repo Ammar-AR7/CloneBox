@@ -5,6 +5,7 @@ pub mod games_db;
 pub mod icons;
 pub mod recipes;
 pub mod registry;
+pub mod store_apps;
 
 use crate::models::{
     AppCategory, AppFootprint, AppFootprintOverride, CatalogScanMeta, CatalogScanResult,
@@ -228,6 +229,58 @@ pub fn scan_installed_apps_with_options_sync(force_refresh: bool) -> CatalogScan
     };
 
     let mut apps = registry::scan_uninstall_apps_incremental(&prev_apps);
+
+    // Merge user-installed Microsoft Store / MSIX / UWP apps (deduped against Win32 entries).
+    let store_entries = store_apps::discover_store_apps();
+    if !store_entries.is_empty() {
+        let store_installed = store_apps::store_apps_to_installed_apps(&store_entries);
+        let mut seen_names: HashSet<String> = apps
+            .iter()
+            .map(|a| a.name.trim().to_ascii_lowercase())
+            .collect();
+        let mut seen_locs: HashSet<String> = apps
+            .iter()
+            .filter_map(|a| {
+                let norm = a
+                    .install_location
+                    .trim()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase();
+                if norm.is_empty() { None } else { Some(norm) }
+            })
+            .collect();
+        let mut seen_ids: HashSet<String> = apps.iter().map(|a| a.id.clone()).collect();
+
+        for s_app in store_installed {
+            let name_lc = s_app.name.trim().to_ascii_lowercase();
+            let loc_lc = s_app
+                .install_location
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if seen_ids.contains(&s_app.id)
+                || (!name_lc.is_empty() && seen_names.contains(&name_lc))
+                || (!loc_lc.is_empty() && seen_locs.contains(&loc_lc))
+            {
+                continue;
+            }
+            seen_ids.insert(s_app.id.clone());
+            if !name_lc.is_empty() {
+                seen_names.insert(name_lc);
+            }
+            if !loc_lc.is_empty() {
+                seen_locs.insert(loc_lc);
+            }
+            apps.push(s_app);
+        }
+        apps.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        });
+    }
 
     if !custom_apps.is_empty() {
         let prev_custom_by_id: HashMap<String, &InstalledApp> = prev_apps

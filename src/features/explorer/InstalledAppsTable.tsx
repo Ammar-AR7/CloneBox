@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   createColumnHelper,
   flexRender,
@@ -33,7 +33,6 @@ import type { InstalledApp, SmartAppGroup } from '@/types/clonebox';
 import type { InspectTarget } from './FootprintInspectorModal';
 import { BidiBytes } from '@/shared/utils/format';
 import {
-  getCategoryLabel,
   getExplorerCopy,
   getSmartGroupLabel,
   normalizeIconSrc,
@@ -90,12 +89,12 @@ const AppIconThumb: React.FC<{
     <div className="relative shrink-0">
       {!src || failed ? (
         <div
-          className={`w-11 h-11 rounded-xl border flex items-center justify-center shadow-xs ${fallbackMeta.bg} ${fallbackMeta.color}`}
+          className={`w-8 h-8 rounded-lg border flex items-center justify-center shadow-2xs ${fallbackMeta.bg} ${fallbackMeta.color}`}
         >
-          <FallbackIcon className="w-5 h-5" />
+          <FallbackIcon className="w-4 h-4" />
         </div>
       ) : (
-        <div className="w-11 h-11 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center overflow-hidden p-1 shadow-xs">
+        <div className="w-8 h-8 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center overflow-hidden p-0.5 shadow-2xs">
           <img
             src={src}
             alt={name}
@@ -109,11 +108,11 @@ const AppIconThumb: React.FC<{
 
       {isRunning && (
         <span
-          className="absolute -top-1 -end-1 flex h-3 w-3"
+          className="absolute -top-0.5 -end-0.5 flex h-2.5 w-2.5"
           title={name}
         >
           <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-          <span className="relative inline-flex rounded-full h-3 w-3 bg-emerald-500 border-2 border-[var(--surface-card,#FFFFFF)]" />
+          <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500 border-[1.5px] border-[var(--surface-card,#FFFFFF)]" />
         </span>
       )}
     </div>
@@ -139,8 +138,26 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
 }) => {
   const language = useUIStore((s) => s.language);
   const copy = getExplorerCopy(language);
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const listContainerRef = useRef<HTMLDivElement>(null);
   const [sorting, setSorting] = useState<SortingState>([]);
+  const [mainScrollEl, setMainScrollEl] = useState<HTMLElement | null>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+
+  useEffect(() => {
+    const el = document.getElementById('clonebox-main-scroll');
+    setMainScrollEl(el);
+    if (!el || !listContainerRef.current) return;
+    const updateMargin = () => {
+      if (!listContainerRef.current) return;
+      const listRect = listContainerRef.current.getBoundingClientRect();
+      const scrollRect = el.getBoundingClientRect();
+      const next = Math.max(0, Math.round(listRect.top - scrollRect.top + el.scrollTop));
+      setScrollMargin(next);
+    };
+    updateMargin();
+    window.addEventListener('resize', updateMargin);
+    return () => window.removeEventListener('resize', updateMargin);
+  }, [apps.length]);
 
   const allFilteredSelected =
     apps.length > 0 && apps.every((app) => selectedIds.has(app.id));
@@ -183,52 +200,49 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
           const app = row.original;
           const group = resolveSmartAppGroup(app);
           return (
-            <div className="flex items-start gap-3 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
               <AppIconThumb
                 iconBase64={app.iconBase64}
                 name={app.name}
                 group={group}
                 isRunning={app.isRunning}
               />
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex flex-nowrap items-center gap-1.5 min-w-0 overflow-hidden">
                   <span
-                    className="text-xs sm:text-sm font-bold text-[var(--color-title,#0E284D)] truncate max-w-full"
+                    className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate"
                     title={app.name}
                   >
                     {app.name}
                   </span>
                   {app.isRunning && (
-                    <Badge variant="success" className="text-[10px] px-2 py-0 gap-1">
+                    <Badge variant="success" className="text-[9px] px-1.5 py-0 gap-1 shrink-0">
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                       <span>{copy.tableRunningBadge}</span>
                     </Badge>
                   )}
                   {app.isCustom && (
-                    <Badge variant="warning" className="text-[10px] px-2 py-0">
+                    <Badge variant="warning" className="text-[9px] px-1.5 py-0 shrink-0">
                       {copy.tableCustomBadge}
                     </Badge>
                   )}
                   {app.version && (
-                    <Badge variant="neutral" className="text-[10px] px-2 py-0">
+                    <Badge variant="neutral" className="text-[9px] px-1.5 py-0 font-mono shrink-0">
                       v{app.version}
                     </Badge>
                   )}
-                  <Badge variant="primary" className="text-[10px] px-2 py-0">
+                  <Badge variant="primary" className="text-[9px] px-1.5 py-0 shrink-0">
                     {getSmartGroupLabel(group, language)}
                   </Badge>
-                  <Badge variant="neutral" className="text-[10px] px-2 py-0">
-                    {getCategoryLabel(app.category, language)}
-                  </Badge>
                 </div>
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--color-muted,#475E7A)]">
-                  <span className="truncate max-w-[200px]">
+                <div className="flex flex-nowrap items-center gap-x-1.5 text-[10px] text-[var(--color-muted,#475E7A)] overflow-hidden">
+                  <span className="truncate max-w-[180px]">
                     {app.publisher || copy.table.unknownPublisher}
                   </span>
                   {app.installLocation && (
                     <span
                       dir="ltr"
-                      className="hidden sm:inline font-mono text-[10px] opacity-80 truncate max-w-[240px]"
+                      className="hidden sm:inline font-mono text-[10px] opacity-75 truncate"
                       title={app.installLocation}
                     >
                       • {app.installLocation}
@@ -236,22 +250,11 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
                   )}
                 </div>
 
-                {/* Compact deps & size shown on narrow viewports (< lg) */}
-                <div className="flex flex-wrap items-center gap-1.5 lg:hidden pt-0.5">
-                  <Badge variant="neutral" className="text-[10px] tabular-nums">
+                {/* Compact size on narrow viewports (< lg) */}
+                <div className="flex items-center gap-1 lg:hidden">
+                  <span className="text-[10px] font-bold tabular-nums text-[var(--color-muted,#475E7A)]">
                     <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
-                  </Badge>
-                  {app.linkedAppIds.slice(0, 2).map((depId) => (
-                    <Badge key={depId} variant="primary" className="text-[10px]">
-                      <Link2 className="w-2.5 h-2.5" />
-                      <span>{appNameById.get(depId) || depId}</span>
-                    </Badge>
-                  ))}
-                  {app.linkedAppIds.length > 2 && (
-                    <Badge variant="neutral" className="text-[10px]">
-                      +{app.linkedAppIds.length - 2}
-                    </Badge>
-                  )}
+                  </span>
                 </div>
               </div>
             </div>
@@ -306,11 +309,11 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
         cell: ({ row }) => {
           const app = row.original;
           return (
-            <div className="flex flex-wrap items-center justify-end gap-1">
+            <div className="flex items-center justify-end gap-1">
               <Button
                 variant="primary"
                 size="sm"
-                className="px-2 py-1 text-[11px]"
+                className="h-7 px-2 py-0 text-[11px]"
                 title={copy.actions.packFull}
                 onClick={() => onPackFull(app)}
               >
@@ -320,7 +323,7 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
               <Button
                 variant="secondary"
                 size="sm"
-                className="px-2 py-1 text-[11px]"
+                className="h-7 px-2 py-0 text-[11px]"
                 title={copy.actions.packMemory}
                 onClick={() => onPackMemory(app)}
               >
@@ -330,18 +333,18 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
               <Button
                 variant="outline"
                 size="sm"
-                className="px-2 py-1 text-[11px]"
+                className="h-7 w-7 p-0 text-[11px]"
                 title={copy.actions.moveDrive}
                 disabled={!app.installLocation}
                 onClick={() => onMoveDrive(app)}
               >
                 <HardDrive className="w-3.5 h-3.5" />
-                <span className="hidden 2xl:inline">{copy.actions.moveDrive}</span>
+                <span className="sr-only">{copy.actions.moveDrive}</span>
               </Button>
               <Button
                 variant="ghost"
                 size="sm"
-                className="px-2 py-1 text-[11px]"
+                className="h-7 w-7 p-0 text-[11px]"
                 title={copy.actions.inspectFootprint}
                 onClick={() =>
                   onInspect({
@@ -355,13 +358,13 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
                 }
               >
                 <ScanSearch className="w-3.5 h-3.5" />
-                <span className="hidden 2xl:inline">{copy.actions.inspectFootprint}</span>
+                <span className="sr-only">{copy.actions.inspectFootprint}</span>
               </Button>
               {app.isCustom && onRemoveCustomApp && (
                 <Button
                   variant="ghost"
                   size="sm"
-                  className="px-2 py-1 text-[11px] text-rose-500 hover:text-rose-600 hover:bg-rose-500/10"
+                  className="h-7 w-7 p-0 text-[11px] text-rose-500 hover:text-rose-600 hover:bg-rose-500/10"
                   title={copy.removeCustomAppTitle}
                   onClick={() => onRemoveCustomApp(app.id)}
                 >
@@ -404,10 +407,11 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
 
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
-    getScrollElement: () => scrollContainerRef.current,
+    getScrollElement: () => mainScrollEl,
     getItemKey: (index) => rows[index]?.id ?? index,
-    estimateSize: () => 96,
-    overscan: 8,
+    estimateSize: () => 62,
+    overscan: 10,
+    scrollMargin,
   });
 
   if (isLoading) {
@@ -463,15 +467,16 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
   }
 
   const virtualItems = rowVirtualizer.getVirtualItems();
+  const useStandardRows = !mainScrollEl;
 
   return (
-    <Card className="p-0 overflow-hidden">
-      {/* Header Row */}
-      <div className="border-b border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/50 px-3 sm:px-4 py-2.5">
+    <Card className="p-0 overflow-visible" data-testid="installed-apps-table-card">
+      {/* Sticky Header Row attached to unified page scroll */}
+      <div className="sticky top-0 z-10 border-b border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)]/95 backdrop-blur-md px-3 sm:px-4 py-2 rounded-t-2xl">
         {table.getHeaderGroups().map((headerGroup) => (
           <div
             key={headerGroup.id}
-            className="grid grid-cols-[28px_minmax(0,1fr)_auto] lg:grid-cols-[28px_minmax(0,1.8fr)_95px_minmax(0,1fr)_auto] items-center gap-2 sm:gap-3 text-[11px] font-bold text-[var(--color-muted,#475E7A)]"
+            className="grid grid-cols-[24px_minmax(0,1fr)_auto] lg:grid-cols-[24px_minmax(0,1.9fr)_90px_minmax(0,0.9fr)_auto] items-center gap-2 sm:gap-3 text-[11px] font-bold text-[var(--color-muted,#475E7A)]"
           >
             {headerGroup.headers.map((header) => {
               const id = header.column.id;
@@ -514,63 +519,94 @@ export const InstalledAppsTable: React.FC<InstalledAppsTableProps> = ({
         ))}
       </div>
 
-      {/* Virtualized Rows Container */}
-      <div
-        ref={scrollContainerRef}
-        className="h-[calc(100vh-350px)] min-h-[320px] max-h-[640px] overflow-y-auto overflow-x-hidden"
-      >
-        <div
-          style={{
-            height: `${rowVirtualizer.getTotalSize()}px`,
-            width: '100%',
-            position: 'relative',
-          }}
-        >
-          {virtualItems.map((virtualRow) => {
-            const row = rows[virtualRow.index];
-            const isSelected = selectedIds.has(row.original.id);
-
-            return (
-              <div
-                key={row.id}
-                data-index={virtualRow.index}
-                ref={rowVirtualizer.measureElement}
-                style={{
-                  position: 'absolute',
-                  top: 0,
-                  left: 0,
-                  width: '100%',
-                  transform: `translateY(${virtualRow.start}px)`,
-                }}
-                className={`px-3 sm:px-4 py-3 border-b border-[var(--surface-border,#DDE7F3)] transition-colors ${
-                  isSelected
-                    ? 'bg-[#00A0FF]/[0.07]'
-                    : 'hover:bg-slate-500/[0.04]'
-                }`}
-              >
-                <div className="grid grid-cols-[28px_minmax(0,1fr)_auto] lg:grid-cols-[28px_minmax(0,1.8fr)_95px_minmax(0,1fr)_auto] items-center gap-2 sm:gap-3">
-                  {row.getVisibleCells().map((cell) => {
-                    const colId = cell.column.id;
-                    const hiddenClass =
-                      colId === 'estimatedSizeBytes' || colId === 'linkedAppIds'
-                        ? 'hidden lg:flex'
-                        : 'flex';
-                    return (
-                      <div
-                        key={cell.id}
-                        className={`${hiddenClass} items-center min-w-0 ${
-                          colId === 'actions' ? 'justify-end' : ''
-                        }`}
-                      >
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </div>
-                    );
-                  })}
+      {/* Unified Page-Scrolled Rows Container (NO inner fixed-height scrollbar) */}
+      <div ref={listContainerRef} data-testid="installed-apps-rows">
+        {useStandardRows ? (
+          <div>
+            {rows.map((row) => {
+              const isSelected = selectedIds.has(row.original.id);
+              return (
+                <div
+                  key={row.id}
+                  className={`px-3 sm:px-4 py-1.5 sm:py-2 border-b border-[var(--surface-border,#DDE7F3)] last:border-b-0 transition-colors ${
+                    isSelected ? 'bg-[#00A0FF]/[0.07]' : 'hover:bg-slate-500/[0.04]'
+                  }`}
+                >
+                  <div className="grid grid-cols-[24px_minmax(0,1fr)_auto] lg:grid-cols-[24px_minmax(0,1.9fr)_90px_minmax(0,0.9fr)_auto] items-center gap-2 sm:gap-3">
+                    {row.getVisibleCells().map((cell) => {
+                      const colId = cell.column.id;
+                      const hiddenClass =
+                        colId === 'estimatedSizeBytes' || colId === 'linkedAppIds'
+                          ? 'hidden lg:flex'
+                          : 'flex';
+                      return (
+                        <div
+                          key={cell.id}
+                          className={`${hiddenClass} items-center min-w-0 ${
+                            colId === 'actions' ? 'justify-end' : ''
+                          }`}
+                        >
+                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div
+            style={{
+              height: `${rowVirtualizer.getTotalSize()}px`,
+              width: '100%',
+              position: 'relative',
+            }}
+          >
+            {virtualItems.map((virtualRow) => {
+              const row = rows[virtualRow.index];
+              const isSelected = selectedIds.has(row.original.id);
+
+              return (
+                <div
+                  key={row.id}
+                  data-index={virtualRow.index}
+                  ref={rowVirtualizer.measureElement}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${virtualRow.start - scrollMargin}px)`,
+                  }}
+                  className={`px-3 sm:px-4 py-1.5 sm:py-2 border-b border-[var(--surface-border,#DDE7F3)] transition-colors ${
+                    isSelected ? 'bg-[#00A0FF]/[0.07]' : 'hover:bg-slate-500/[0.04]'
+                  }`}
+                >
+                  <div className="grid grid-cols-[24px_minmax(0,1fr)_auto] lg:grid-cols-[24px_minmax(0,1.9fr)_90px_minmax(0,0.9fr)_auto] items-center gap-2 sm:gap-3">
+                    {row.getVisibleCells().map((cell) => {
+                      const colId = cell.column.id;
+                      const hiddenClass =
+                        colId === 'estimatedSizeBytes' || colId === 'linkedAppIds'
+                          ? 'hidden lg:flex'
+                          : 'flex';
+                      return (
+                        <div
+                          key={cell.id}
+                          className={`${hiddenClass} items-center min-w-0 ${
+                            colId === 'actions' ? 'justify-end' : ''
+                          }`}
+                        >
+                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </Card>
   );

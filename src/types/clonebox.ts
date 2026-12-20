@@ -311,12 +311,16 @@ export interface EnvVarEntry {
   matchedTokens: string[];
 }
 
+export type DevStackDetectionStatus = 'detected' | 'partial' | 'not_detected';
+
 export interface DevStack {
   id: string;
   recipeId: string;
   name: string;
   description: string;
   detected: boolean;
+  detectionStatus?: DevStackDetectionStatus;
+  detectionNote?: string;
   version?: string;
   rootPath?: string;
   heavyDirs: HeavyDirInfo[];
@@ -472,6 +476,10 @@ export interface PackageAppSummary {
   linkedAppIds: string[];
   originalInstallLocation?: string;
   memoryPaths?: MemorySubItem[];
+  isStoreApp?: boolean;
+  packageFamilyName?: string;
+  wingetHint?: string;
+  storeProductId?: string;
 }
 
 export interface RuntimeSnapshot {
@@ -541,6 +549,28 @@ export interface ExistingAppStatus {
   installedVersion?: string;
   installLocation?: string;
   isRunning: boolean;
+  isStoreApp?: boolean;
+  packageFamilyName?: string;
+  wingetHint?: string;
+  storeProductId?: string;
+}
+
+export interface StoreInstallLogEvent {
+  appId: string;
+  line: string;
+  stream: string;
+  done: boolean;
+  success?: boolean;
+  exitCode?: number;
+}
+
+export interface StoreInstallResult {
+  appId: string;
+  success: boolean;
+  exitCode?: number;
+  commandPreview: string;
+  output: string;
+  error?: string;
 }
 
 export interface PreflightReport {
@@ -798,6 +828,40 @@ export interface AppSettings {
   customDevStacks?: CustomDevStack[];
   customApps?: CustomAppEntry[];
   appPathOverrides?: Record<string, AppFootprintOverride>;
+  autoCheckUpdates?: boolean;
+  updateCheckIntervalMinutes?: number;
+  lastUpdateCheckAt?: string;
+  skippedUpdateVersion?: string;
+}
+
+export interface UpdateAssetInfo {
+  name: string;
+  downloadUrl: string;
+  sizeBytes: number;
+  sha256Digest?: string;
+  contentType?: string;
+}
+
+export interface UpdateCheckResult {
+  checkedAt: string;
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseName: string;
+  releaseUrl: string;
+  releaseNotes: string;
+  publishedAt?: string;
+  preferredAsset?: UpdateAssetInfo;
+  assets: UpdateAssetInfo[];
+  error?: string;
+}
+
+export interface UpdateDownloadResult {
+  filePath: string;
+  sizeBytes: number;
+  verifiedSha256: boolean;
+  sha256Actual: string;
+  launched: boolean;
 }
 
 export interface JobProgressEvent {

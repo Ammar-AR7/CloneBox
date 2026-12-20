@@ -1146,14 +1146,756 @@ pub fn apply_os_contracts(
     report
 }
 
-/// Re-applies default contracts for `recipe_ids` plus any `custom_contracts`
-/// without re-extracting an archive.
+fn push_item(
+    report: &mut ContractApplyReport,
+    contract_kind: &str,
+    target: String,
+    success: bool,
+    skipped: bool,
+    message: String,
+    warn_on_issue: bool,
+) {
+    if success {
+        report.applied += 1;
+    } else if skipped {
+        report.skipped += 1;
+    } else {
+        report.failed += 1;
+    }
+    if warn_on_issue && !success {
+        report.warnings.push(message.clone());
+    }
+    report.items.push(ContractApplyItemResult {
+        contract_kind: contract_kind.to_string(),
+        target,
+        success,
+        skipped,
+        message,
+    });
+}
+
+fn find_flutter_root_auto(install_roots: &HashMap<String, String>) -> Option<PathBuf> {
+    if let Some(p) = lookup_install_root_ci(
+        install_roots,
+        &["flutter", "flutter_root", "flutter_home", "flutter_sdk"],
+    ) {
+        let cand = PathBuf::from(&p);
+        if cand.join("bin").join("flutter.bat").is_file() || cand.join("bin").join("flutter").is_file() {
+            return Some(cand);
+        }
+    }
+    for env_key in ["FLUTTER_ROOT", "FLUTTER_HOME"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let cand = PathBuf::from(val);
+            if cand.join("bin").join("flutter.bat").is_file() || cand.join("bin").join("flutter").is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(out) = run_cli_tool("where.exe", &["flutter.bat"], Duration::from_secs(8)) {
+        if out.succeeded() {
+            for line in out.stdout.lines() {
+                let p = Path::new(line.trim());
+                if p.is_file() {
+                    if let Some(root) = p.parent().and_then(|bin| bin.parent()) {
+                        if root.join("bin").join("flutter.bat").is_file() {
+                            return Some(root.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut fallbacks = vec![PathBuf::from(r"C:\src\flutter"), PathBuf::from(r"C:\flutter")];
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let prof = PathBuf::from(profile);
+        fallbacks.push(prof.join("flutter"));
+        fallbacks.push(prof.join("fvm").join("default"));
+    }
+    fallbacks.into_iter().find(|cand| {
+        cand.join("bin").join("flutter.bat").is_file() || cand.join("bin").join("flutter").is_file()
+    })
+}
+
+fn is_valid_android_sdk_dir(dir: &Path) -> bool {
+    dir.is_dir()
+        && (dir.join("platforms").is_dir()
+            || dir.join("build-tools").is_dir()
+            || dir.join("platform-tools").is_dir())
+}
+
+fn find_android_sdk_auto(install_roots: &HashMap<String, String>) -> Option<PathBuf> {
+    if let Some(p) = lookup_install_root_ci(
+        install_roots,
+        &[
+            "android_sdk",
+            "android_home",
+            "android_sdk_root",
+            "flutter_android_sdk",
+        ],
+    ) {
+        let cand = PathBuf::from(p);
+        if is_valid_android_sdk_dir(&cand) {
+            return Some(cand);
+        }
+    }
+    for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let cand = PathBuf::from(val);
+            if is_valid_android_sdk_dir(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    let mut fallbacks = vec![PathBuf::from(r"C:\Android\Sdk")];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        fallbacks.push(PathBuf::from(local).join("Android").join("Sdk"));
+    }
+    fallbacks.into_iter().find(|c| is_valid_android_sdk_dir(c))
+}
+
+fn find_android_studio_dir_auto(install_roots: &HashMap<String, String>) -> Option<PathBuf> {
+    if let Some(p) = lookup_install_root_ci(
+        install_roots,
+        &["android_studio", "android_studio_dir", "studio_dir"],
+    ) {
+        let cand = PathBuf::from(p);
+        if cand.join("jbr").is_dir()
+            || cand.join("jre").is_dir()
+            || cand.join("bin").join("studio64.exe").is_file()
+        {
+            return Some(cand);
+        }
+    }
+    let mut fallbacks = Vec::new();
+    for env_key in ["ProgramFiles", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let b = PathBuf::from(base);
+            fallbacks.push(b.join("Android").join("Android Studio"));
+            fallbacks.push(b.join("Programs").join("Android Studio"));
+        }
+    }
+    fallbacks.into_iter().find(|cand| {
+        cand.join("jbr").is_dir()
+            || cand.join("jre").is_dir()
+            || cand.join("bin").join("studio64.exe").is_file()
+    })
+}
+
+fn has_java_exe(dir: &Path) -> bool {
+    dir.join("bin").join("java.exe").is_file() || dir.join("bin").join("java").is_file()
+}
+
+fn find_java_home_auto(
+    install_roots: &HashMap<String, String>,
+    studio_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = lookup_install_root_ci(install_roots, &["java_home", "jdk_dir", "java_jdk"]) {
+        let cand = PathBuf::from(p);
+        if has_java_exe(&cand) {
+            return Some(cand);
+        }
+    }
+    if let Some(val) = std::env::var_os("JAVA_HOME").filter(|v| !v.is_empty()) {
+        let cand = PathBuf::from(val);
+        if has_java_exe(&cand) {
+            return Some(cand);
+        }
+    }
+    if let Some(studio) = studio_dir {
+        for sub in ["jbr", "jre"] {
+            let cand = studio.join(sub);
+            if has_java_exe(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        let java_parent = PathBuf::from(pf).join("Java");
+        if let Ok(entries) = std::fs::read_dir(java_parent) {
+            let mut jdks: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && has_java_exe(p))
+                .collect();
+            jdks.sort();
+            if let Some(latest) = jdks.pop() {
+                return Some(latest);
+            }
+        }
+    }
+    None
+}
+
+fn find_chrome_exe_auto() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let b = PathBuf::from(base);
+            candidates.push(b.join("Google").join("Chrome").join("Application").join("chrome.exe"));
+        }
+    }
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            candidates.push(
+                PathBuf::from(base)
+                    .join("Microsoft")
+                    .join("Edge")
+                    .join("Application")
+                    .join("msedge.exe"),
+            );
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(target_os = "windows")]
+fn set_hkcu_env_var(name: &str, value: &str) -> Result<(), String> {
+    crate::discovery::registry::write_env_var("user", name, value)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_hkcu_env_var(_name: &str, _value: &str) -> Result<(), String> {
+    Err("HKCU Environment update is only supported on Windows".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn merge_hkcu_path_entries(entries: &[PathBuf]) -> Result<bool, String> {
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    let existing = crate::discovery::registry::read_env_vars()
+        .into_iter()
+        .find(|e| e.scope.eq_ignore_ascii_case("user") && e.name.eq_ignore_ascii_case("PATH"))
+        .map(|e| e.value)
+        .unwrap_or_default();
+    let incoming = entries
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(";");
+    let merged = crate::safety::merge_path_lists(&existing, &incoming);
+    let sanitized = crate::safety::deduplicate_and_sanitize_path(&merged, 4096);
+    if sanitized != existing {
+        set_hkcu_env_var("PATH", &sanitized)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn merge_hkcu_path_entries(_entries: &[PathBuf]) -> Result<bool, String> {
+    Ok(false)
+}
+
+fn dir_is_non_empty(path: &Path) -> bool {
+    std::fs::read_dir(path)
+        .map(|mut it| it.next().is_some())
+        .unwrap_or(false)
+}
+
+/// Automatically detects and configures the full Flutter development ecosystem
+/// (`FLUTTER_ROOT`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `JAVA_HOME`/JBR,
+/// `PUB_CACHE`, `GRADLE_USER_HOME`, `ANDROID_USER_HOME`, `CHROME_EXECUTABLE`,
+/// `HKCU\Environment\PATH`, `git safe.directory`, and `flutter config`).
+/// Never fabricates Android licenses; reports actionable skipped status if missing.
+pub fn repair_flutter_ecosystem(install_roots: &HashMap<String, String>) -> ContractApplyReport {
+    let mut report = ContractApplyReport::default();
+    let mut env_updated = false;
+
+    let flutter_root = find_flutter_root_auto(install_roots);
+    let android_home = find_android_sdk_auto(install_roots);
+    let studio_dir = find_android_studio_dir_auto(install_roots);
+    let java_home = find_java_home_auto(install_roots, studio_dir.as_deref());
+    let chrome_exe = find_chrome_exe_auto();
+
+    let pub_cache = lookup_install_root_ci(install_roots, &["pub_cache", "flutter_pub_cache"])
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("PUB_CACHE").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Pub").join("Cache")))
+        .filter(|p| p.is_dir());
+
+    let gradle_home = lookup_install_root_ci(install_roots, &["gradle_home", "gradle_user_home"])
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("GRADLE_USER_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join(".gradle")))
+        .filter(|p| p.is_dir());
+
+    let android_user_home = lookup_install_root_ci(install_roots, &["android_user_home"])
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("ANDROID_USER_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join(".android")))
+        .filter(|p| p.is_dir());
+
+    let mut env_pairs: Vec<(&str, PathBuf)> = Vec::new();
+    let mut path_bins: Vec<PathBuf> = Vec::new();
+
+    if let Some(ref root) = flutter_root {
+        env_pairs.push(("FLUTTER_ROOT", root.clone()));
+        let bin = root.join("bin");
+        if bin.is_dir() {
+            path_bins.push(bin);
+        }
+    } else {
+        push_item(
+            &mut report,
+            "flutter_env",
+            "FLUTTER_ROOT".to_string(),
+            false,
+            true,
+            "Flutter SDK (bin\\flutter.bat) not detected on disk".to_string(),
+            false,
+        );
+    }
+    if let Some(ref sdk) = android_home {
+        env_pairs.push(("ANDROID_HOME", sdk.clone()));
+        env_pairs.push(("ANDROID_SDK_ROOT", sdk.clone()));
+        for sub in [
+            sdk.join("platform-tools"),
+            sdk.join("cmdline-tools").join("latest").join("bin"),
+        ] {
+            if sub.is_dir() {
+                path_bins.push(sub);
+            }
+        }
+    }
+    if let Some(ref jdk) = java_home {
+        env_pairs.push(("JAVA_HOME", jdk.clone()));
+        let bin = jdk.join("bin");
+        if bin.is_dir() {
+            path_bins.push(bin);
+        }
+    }
+    if let Some(ref pc) = pub_cache {
+        env_pairs.push(("PUB_CACHE", pc.clone()));
+        let bin = pc.join("bin");
+        if bin.is_dir() {
+            path_bins.push(bin);
+        }
+    }
+    if let Some(ref gh) = gradle_home {
+        env_pairs.push(("GRADLE_USER_HOME", gh.clone()));
+    }
+    if let Some(ref auh) = android_user_home {
+        env_pairs.push(("ANDROID_USER_HOME", auh.clone()));
+    }
+    if let Some(ref chrome) = chrome_exe {
+        env_pairs.push(("CHROME_EXECUTABLE", chrome.clone()));
+    }
+
+    for (name, val) in env_pairs {
+        let val_str = val.to_string_lossy().into_owned();
+        match set_hkcu_env_var(name, &val_str) {
+            Ok(()) => {
+                env_updated = true;
+                push_item(
+                    &mut report,
+                    "flutter_env",
+                    format!("HKCU\\Environment\\{}", name),
+                    true,
+                    false,
+                    format!("Set {}={}", name, val_str),
+                    false,
+                );
+            }
+            Err(e) => push_item(
+                &mut report,
+                "flutter_env",
+                format!("HKCU\\Environment\\{}", name),
+                false,
+                false,
+                e,
+                true,
+            ),
+        }
+    }
+
+    if !path_bins.is_empty() {
+        match merge_hkcu_path_entries(&path_bins) {
+            Ok(changed) => {
+                if changed {
+                    env_updated = true;
+                }
+                push_item(
+                    &mut report,
+                    "flutter_path",
+                    "HKCU\\Environment\\PATH".to_string(),
+                    true,
+                    false,
+                    if changed {
+                        format!("Merged {} Flutter/Android/Java bin dir(s) into PATH", path_bins.len())
+                    } else {
+                        "Flutter/Android/Java bin dirs already present in PATH".to_string()
+                    },
+                    false,
+                );
+            }
+            Err(e) => push_item(
+                &mut report,
+                "flutter_path",
+                "HKCU\\Environment\\PATH".to_string(),
+                false,
+                false,
+                e,
+                true,
+            ),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if env_updated {
+        crate::discovery::registry::broadcast_env_change();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = env_updated;
+
+    if let Some(ref root) = flutter_root {
+        let root_fwd = root.to_string_lossy().replace('\\', "/");
+        match run_cli_tool(
+            "git",
+            &["config", "--global", "--add", "safe.directory", &root_fwd],
+            Duration::from_secs(15),
+        ) {
+            Ok(out) if out.succeeded() => push_item(
+                &mut report,
+                "flutter_git_safe_dir",
+                root_fwd,
+                true,
+                false,
+                "Registered Flutter SDK as git safe.directory".to_string(),
+                false,
+            ),
+            Ok(out) => push_item(
+                &mut report,
+                "flutter_git_safe_dir",
+                root_fwd,
+                false,
+                false,
+                format!("git safe.directory failed: {}", out.combined_trimmed()),
+                true,
+            ),
+            Err(e) => push_item(
+                &mut report,
+                "flutter_git_safe_dir",
+                root_fwd,
+                false,
+                true,
+                format!("git unavailable for safe.directory: {}", e),
+                true,
+            ),
+        }
+
+        let flutter_bin = if cfg!(target_os = "windows") {
+            root.join("bin").join("flutter.bat")
+        } else {
+            root.join("bin").join("flutter")
+        };
+        let flutter_prog = flutter_bin.to_string_lossy().into_owned();
+        let mut flutter_configs: Vec<(&str, &Path)> = Vec::new();
+        if let Some(ref sdk) = android_home {
+            flutter_configs.push(("--android-sdk", sdk.as_path()));
+        }
+        if let Some(ref jdk) = java_home {
+            flutter_configs.push(("--jdk-dir", jdk.as_path()));
+        }
+        if let Some(ref studio) = studio_dir {
+            flutter_configs.push(("--android-studio-dir", studio.as_path()));
+        }
+        for (flag, path) in flutter_configs {
+            let p_str = path.to_string_lossy().into_owned();
+            let mut cmd = Command::new(&flutter_prog);
+            cmd.args(["config", flag, &p_str]);
+            cmd.env("FLUTTER_SUPPRESS_ANALYTICS", "true");
+            match spawn_and_wait(&mut cmd, Duration::from_secs(15)) {
+                Ok(out) if out.succeeded() => push_item(
+                    &mut report,
+                    "flutter_config",
+                    format!("flutter config {}", flag),
+                    true,
+                    false,
+                    format!("Configured {} {}", flag, p_str),
+                    false,
+                ),
+                Ok(out) => push_item(
+                    &mut report,
+                    "flutter_config",
+                    format!("flutter config {}", flag),
+                    false,
+                    false,
+                    format!("flutter config {} failed: {}", flag, out.combined_trimmed()),
+                    true,
+                ),
+                Err(e) => push_item(
+                    &mut report,
+                    "flutter_config",
+                    format!("flutter config {}", flag),
+                    false,
+                    true,
+                    format!("Could not invoke flutter config {}: {}", flag, e),
+                    true,
+                ),
+            }
+        }
+    }
+
+    if let Some(ref sdk) = android_home {
+        let lic = sdk.join("licenses");
+        if lic.is_dir() && dir_is_non_empty(&lic) {
+            push_item(
+                &mut report,
+                "flutter_android_licenses",
+                lic.to_string_lossy().into_owned(),
+                true,
+                false,
+                "Android SDK licenses directory present".to_string(),
+                false,
+            );
+        } else {
+            push_item(
+                &mut report,
+                "flutter_android_licenses",
+                lic.to_string_lossy().into_owned(),
+                false,
+                true,
+                "Android SDK licenses missing — run `flutter doctor --android-licenses` to accept interactively".to_string(),
+                true,
+            );
+        }
+    }
+
+    report
+}
+
+/// Automatically repairs Rust & Cargo environment variables (`CARGO_HOME`,
+/// `RUSTUP_HOME`, `%CARGO_HOME%\bin` in `HKCU\Environment\PATH`) plus the
+/// Visual Studio Setup COM & Windows Kits 10 dual-registry contracts.
+pub fn repair_rust_ecosystem(
+    install_roots: &HashMap<String, String>,
+    kits_root: Option<&Path>,
+) -> ContractApplyReport {
+    let mut report = ContractApplyReport::default();
+    let mut env_updated = false;
+
+    let cargo_home = lookup_install_root_ci(install_roots, &["cargo_home", "rust_cargo"])
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("CARGO_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join(".cargo")))
+        .filter(|p| p.is_dir());
+
+    let rustup_home = lookup_install_root_ci(install_roots, &["rustup_home"])
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("RUSTUP_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join(".rustup")))
+        .filter(|p| p.is_dir());
+
+    if let Some(ref ch) = cargo_home {
+        let ch_str = ch.to_string_lossy().into_owned();
+        if set_hkcu_env_var("CARGO_HOME", &ch_str).is_ok() {
+            env_updated = true;
+            push_item(
+                &mut report,
+                "rust_env",
+                "HKCU\\Environment\\CARGO_HOME".to_string(),
+                true,
+                false,
+                format!("Set CARGO_HOME={}", ch_str),
+                false,
+            );
+        }
+        let bin = ch.join("bin");
+        if bin.is_dir() {
+            match merge_hkcu_path_entries(&[bin]) {
+                Ok(changed) => {
+                    if changed {
+                        env_updated = true;
+                    }
+                    push_item(
+                        &mut report,
+                        "rust_path",
+                        "HKCU\\Environment\\PATH".to_string(),
+                        true,
+                        false,
+                        if changed {
+                            "Added %CARGO_HOME%\\bin to PATH".to_string()
+                        } else {
+                            "%CARGO_HOME%\\bin already present in PATH".to_string()
+                        },
+                        false,
+                    );
+                }
+                Err(e) => push_item(
+                    &mut report,
+                    "rust_path",
+                    "HKCU\\Environment\\PATH".to_string(),
+                    false,
+                    false,
+                    e,
+                    true,
+                ),
+            }
+        }
+    }
+
+    if let Some(ref rh) = rustup_home {
+        let rh_str = rh.to_string_lossy().into_owned();
+        if set_hkcu_env_var("RUSTUP_HOME", &rh_str).is_ok() {
+            env_updated = true;
+            push_item(
+                &mut report,
+                "rust_env",
+                "HKCU\\Environment\\RUSTUP_HOME".to_string(),
+                true,
+                false,
+                format!("Set RUSTUP_HOME={}", rh_str),
+                false,
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if env_updated {
+        crate::discovery::registry::broadcast_env_change();
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = env_updated;
+
+    let vs_contracts =
+        build_default_contracts_for_recipes(&["rust_cargo".to_string()], install_roots);
+    let sub = apply_os_contracts(&vs_contracts, kits_root, false);
+    report.applied += sub.applied;
+    report.failed += sub.failed;
+    report.skipped += sub.skipped;
+    report.items.extend(sub.items);
+    report.warnings.extend(sub.warnings);
+    report
+}
+
+fn find_byte_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Scans `venv_dir\Scripts\*.exe` for distlib/pip zip-app launcher shebangs
+/// (`#!<old_python_exe>\r?\n`) and rewrites them to `#!<new_python_exe>`.
+/// Returns the number of launcher executables successfully patched.
+pub fn repair_python_venv_launchers(
+    venv_dir: &Path,
+    old_python_exe: Option<&str>,
+    new_python_exe: &Path,
+) -> Result<usize, String> {
+    let scripts_dir = venv_dir.join("Scripts");
+    if !scripts_dir.is_dir() {
+        return Ok(0);
+    }
+    let new_exe_str = new_python_exe.to_string_lossy().into_owned();
+    let new_shebang_prefix = format!("#!{}", new_exe_str);
+    let old_prefix_lc = old_python_exe
+        .map(|s| format!("#!{}", s.trim()).to_ascii_lowercase())
+        .filter(|s| s.len() > 2);
+
+    let entries = std::fs::read_dir(&scripts_dir)
+        .map_err(|e| format!("Failed to read {}: {}", scripts_dir.display(), e))?;
+    let mut patched = 0usize;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_exe = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !is_exe || !path.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+
+        let match_pos = if let Some(ref old_lc) = old_prefix_lc {
+            let old_bytes = old_lc.as_bytes();
+            bytes
+                .windows(old_bytes.len())
+                .position(|w| w.to_ascii_lowercase() == old_bytes)
+        } else {
+            find_byte_subslice(&bytes, b"#!")
+        };
+        let Some(pos) = match_pos else {
+            continue;
+        };
+        // Find end of shebang line (\r\n or \n)
+        let after = &bytes[pos..];
+        let Some(nl_rel) = after.iter().position(|&b| b == b'\n') else {
+            continue;
+        };
+        let line_len = nl_rel + 1;
+        let has_crlf = nl_rel > 0 && after[nl_rel - 1] == b'\r';
+        let old_shebang_raw = &after[..if has_crlf { nl_rel - 1 } else { nl_rel }];
+        // Sanity check: only patch plausible python launcher shebangs
+        let old_lc_str = String::from_utf8_lossy(old_shebang_raw).to_ascii_lowercase();
+        if old_prefix_lc.is_none() && !old_lc_str.contains("python") {
+            continue;
+        }
+        let eol = if has_crlf { "\r\n" } else { "\n" };
+        let new_line = format!("{}{}", new_shebang_prefix, eol);
+        if new_line.as_bytes() == &after[..line_len] {
+            continue;
+        }
+
+        let mut updated = Vec::with_capacity(bytes.len() + new_line.len());
+        updated.extend_from_slice(&bytes[..pos]);
+        updated.extend_from_slice(new_line.as_bytes());
+        updated.extend_from_slice(&bytes[pos + line_len..]);
+
+        if std::fs::write(&path, &updated).is_ok() {
+            patched += 1;
+        }
+    }
+
+    Ok(patched)
+}
+
+/// Re-applies default contracts for `recipe_ids` (including automated Flutter
+/// and Rust ecosystem repair) plus any `custom_contracts` without re-extracting
+/// an archive.
 pub fn auto_repair_os_contracts(
     recipe_ids: &[String],
     custom_contracts: &[OsContract],
     kits_root: Option<&Path>,
 ) -> ContractApplyReport {
-    let mut install_roots = HashMap::new();
+    auto_repair_os_contracts_with_roots(recipe_ids, custom_contracts, kits_root, &HashMap::new())
+}
+
+/// Extended variant of `auto_repair_os_contracts` that accepts detected or
+/// overridden `install_roots` so Flutter/Android/Java/Rust repairs target the
+/// exact restored locations.
+pub fn auto_repair_os_contracts_with_roots(
+    recipe_ids: &[String],
+    custom_contracts: &[OsContract],
+    kits_root: Option<&Path>,
+    extra_roots: &HashMap<String, String>,
+) -> ContractApplyReport {
+    let mut install_roots = extra_roots.clone();
     if let Some(root) = kits_root {
         install_roots.insert(
             "kits_root_10".to_string(),
@@ -1161,14 +1903,63 @@ pub fn auto_repair_os_contracts(
         );
     }
 
-    let mut merged = build_default_contracts_for_recipes(recipe_ids, &install_roots);
+    let mut report = ContractApplyReport::default();
+    let lower_ids: HashSet<String> = recipe_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let wants_flutter = lower_ids.contains("flutter")
+        || lower_ids.contains("android_sdk")
+        || lower_ids.contains("android_studio");
+    let wants_rust = lower_ids.contains("rust_cargo");
+
+    if wants_flutter {
+        let fr = repair_flutter_ecosystem(&install_roots);
+        report.applied += fr.applied;
+        report.failed += fr.failed;
+        report.skipped += fr.skipped;
+        report.items.extend(fr.items);
+        report.warnings.extend(fr.warnings);
+    }
+
+    if wants_rust {
+        let rr = repair_rust_ecosystem(&install_roots, kits_root);
+        report.applied += rr.applied;
+        report.failed += rr.failed;
+        report.skipped += rr.skipped;
+        report.items.extend(rr.items);
+        report.warnings.extend(rr.warnings);
+    }
+
+    let filtered_for_defaults: Vec<String> = if wants_rust {
+        recipe_ids
+            .iter()
+            .filter(|id| {
+                let l = id.trim().to_ascii_lowercase();
+                l != "rust_cargo" && l != "visual_studio" && l != "cpp_toolchain"
+            })
+            .cloned()
+            .collect()
+    } else {
+        recipe_ids.to_vec()
+    };
+
+    let mut merged = build_default_contracts_for_recipes(&filtered_for_defaults, &install_roots);
     for c in custom_contracts {
         if !merged.contains(c) {
             merged.push(c.clone());
         }
     }
 
-    apply_os_contracts(&merged, kits_root, false)
+    let sub = apply_os_contracts(&merged, kits_root, false);
+    report.applied += sub.applied;
+    report.failed += sub.failed;
+    report.skipped += sub.skipped;
+    report.items.extend(sub.items);
+    report.warnings.extend(sub.warnings);
+    report
 }
 
 // ---------------------------------------------------------------------------
@@ -1716,6 +2507,277 @@ fn smoke_check_flutter_env() -> SmokeTestCheckResult {
     }
 }
 
+fn parse_flutter_doctor_sections(output: &str) -> Vec<SmokeTestCheckResult> {
+    let mut results = Vec::new();
+    let mut current_status: Option<char> = None;
+    let mut current_label = String::new();
+    let mut current_lines: Vec<String> = Vec::new();
+
+    let flush = |results: &mut Vec<SmokeTestCheckResult>,
+                 status: &mut Option<char>,
+                 label: &mut String,
+                 lines: &mut Vec<String>| {
+        let Some(ch) = status.take() else {
+            return;
+        };
+        let clean_label = label.trim().to_string();
+        if clean_label.is_empty() {
+            return;
+        }
+        let passed = ch == '√' || ch == '✓';
+        let slug = clean_label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let lower_all = format!("{} {}", clean_label, lines.join(" ")).to_ascii_lowercase();
+        let repairable = !passed
+            && (lower_all.contains("android_home")
+                || lower_all.contains("java_home")
+                || lower_all.contains("jdk")
+                || lower_all.contains("path")
+                || lower_all.contains("safe.directory")
+                || lower_all.contains("flutter config")
+                || lower_all.contains("android-sdk")
+                || lower_all.contains("studio"));
+        let summary = if lines.is_empty() {
+            format!("[{}] {}", ch, clean_label)
+        } else {
+            lines.iter().take(4).cloned().collect::<Vec<_>>().join("\n")
+        };
+        results.push(SmokeTestCheckResult {
+            id: format!("flutter_doctor_{}", slug.trim_matches('_')),
+            label: format!("flutter doctor: {}", clean_label),
+            passed,
+            output: summary,
+            exit_code: Some(if passed { 0 } else { 1 }),
+            repairable,
+        });
+        label.clear();
+        lines.clear();
+    };
+
+    for raw in output.lines() {
+        let trimmed = raw.trim();
+        let header = trimmed
+            .strip_prefix("[√] ")
+            .map(|r| ('√', r))
+            .or_else(|| trimmed.strip_prefix("[✓] ").map(|r| ('✓', r)))
+            .or_else(|| trimmed.strip_prefix("[!] ").map(|r| ('!', r)))
+            .or_else(|| trimmed.strip_prefix("[✗] ").map(|r| ('✗', r)))
+            .or_else(|| trimmed.strip_prefix("[X] ").map(|r| ('X', r)));
+        if let Some((ch, rest)) = header {
+            flush(
+                &mut results,
+                &mut current_status,
+                &mut current_label,
+                &mut current_lines,
+            );
+            current_status = Some(ch);
+            current_label = rest.split(" (").next().unwrap_or(rest).trim().to_string();
+        } else if current_status.is_some() && !trimmed.is_empty() {
+            current_lines.push(trimmed.to_string());
+        }
+    }
+    flush(
+        &mut results,
+        &mut current_status,
+        &mut current_label,
+        &mut current_lines,
+    );
+    results
+}
+
+pub fn smoke_check_flutter_doctor() -> Vec<SmokeTestCheckResult> {
+    let mut checks = Vec::new();
+    let empty_roots = HashMap::new();
+    let flutter_root = find_flutter_root_auto(&empty_roots);
+    let android_home = find_android_sdk_auto(&empty_roots);
+    let studio_dir = find_android_studio_dir_auto(&empty_roots);
+    let java_home = find_java_home_auto(&empty_roots, studio_dir.as_deref());
+
+    checks.push(cli_smoke_check(
+        "flutter_version",
+        "Flutter Version",
+        "flutter",
+        &["--version"],
+        true,
+    ));
+    checks.push(cli_smoke_check(
+        "flutter_git_version",
+        "Git CLI (required by Flutter)",
+        "git",
+        &["--version"],
+        false,
+    ));
+
+    // Check git dubious ownership on Flutter SDK root
+    if let Some(ref root) = flutter_root {
+        let mut git_cmd = Command::new("git");
+        git_cmd.args(["-C", &root.to_string_lossy(), "rev-parse", "--short", "HEAD"]);
+        match spawn_and_wait(&mut git_cmd, Duration::from_secs(10)) {
+            Ok(out) => {
+                let combined = out.combined_trimmed();
+                let dubious = combined.to_ascii_lowercase().contains("dubious ownership");
+                checks.push(SmokeTestCheckResult {
+                    id: "flutter_safe_directory".to_string(),
+                    label: "Flutter Git safe.directory".to_string(),
+                    passed: out.succeeded() && !dubious,
+                    output: if out.succeeded() && !dubious {
+                        format!("Git trusts Flutter SDK ({})", combined)
+                    } else {
+                        combined
+                    },
+                    exit_code: out.exit_code,
+                    repairable: true,
+                });
+            }
+            Err(e) => checks.push(SmokeTestCheckResult {
+                id: "flutter_safe_directory".to_string(),
+                label: "Flutter Git safe.directory".to_string(),
+                passed: false,
+                output: format!("Failed to verify git trust: {}", e),
+                exit_code: None,
+                repairable: true,
+            }),
+        }
+    }
+
+    // Check Android SDK contents (platforms + build-tools + adb.exe)
+    if let Some(ref sdk) = android_home {
+        let has_platforms = sdk.join("platforms").is_dir() && dir_is_non_empty(&sdk.join("platforms"));
+        let has_bt = sdk.join("build-tools").is_dir() && dir_is_non_empty(&sdk.join("build-tools"));
+        let adb_name = if cfg!(target_os = "windows") { "adb.exe" } else { "adb" };
+        let has_adb = sdk.join("platform-tools").join(adb_name).is_file();
+        let passed = has_platforms && has_bt && has_adb;
+        checks.push(SmokeTestCheckResult {
+            id: "flutter_android_sdk".to_string(),
+            label: "Android SDK (platforms/build-tools/adb)".to_string(),
+            passed,
+            output: format!(
+                "{} (platforms={}, build-tools={}, adb={})",
+                sdk.display(),
+                has_platforms,
+                has_bt,
+                has_adb
+            ),
+            exit_code: None,
+            repairable: !passed,
+        });
+
+        let lic = sdk.join("licenses");
+        let lic_ok = lic.is_dir() && dir_is_non_empty(&lic);
+        checks.push(SmokeTestCheckResult {
+            id: "flutter_android_licenses".to_string(),
+            label: "Android SDK Licenses".to_string(),
+            passed: lic_ok,
+            output: if lic_ok {
+                format!("Licenses present in {}", lic.display())
+            } else {
+                "Missing licenses — run `flutter doctor --android-licenses` interactively".to_string()
+            },
+            exit_code: None,
+            repairable: false,
+        });
+    } else {
+        checks.push(SmokeTestCheckResult {
+            id: "flutter_android_sdk".to_string(),
+            label: "Android SDK (platforms/build-tools/adb)".to_string(),
+            passed: false,
+            output: "ANDROID_HOME not found or missing platforms/build-tools/platform-tools".to_string(),
+            exit_code: None,
+            repairable: true,
+        });
+    }
+
+    // Check Java / Android Studio JBR
+    if let Some(ref jdk) = java_home {
+        let java_bin = jdk.join("bin").join(if cfg!(target_os = "windows") {
+            "java.exe"
+        } else {
+            "java"
+        });
+        let mut jcmd = Command::new(&java_bin);
+        jcmd.arg("-version");
+        match spawn_and_wait(&mut jcmd, Duration::from_secs(10)) {
+            Ok(out) => checks.push(SmokeTestCheckResult {
+                id: "flutter_java_jbr".to_string(),
+                label: "Java / Android Studio JBR".to_string(),
+                passed: out.succeeded(),
+                output: format!(
+                    "{}\n{}",
+                    jdk.display(),
+                    out.combined_trimmed().lines().next().unwrap_or("")
+                ),
+                exit_code: out.exit_code,
+                repairable: true,
+            }),
+            Err(e) => checks.push(SmokeTestCheckResult {
+                id: "flutter_java_jbr".to_string(),
+                label: "Java / Android Studio JBR".to_string(),
+                passed: false,
+                output: format!("Failed to run {}: {}", java_bin.display(), e),
+                exit_code: None,
+                repairable: true,
+            }),
+        }
+    } else {
+        checks.push(SmokeTestCheckResult {
+            id: "flutter_java_jbr".to_string(),
+            label: "Java / Android Studio JBR".to_string(),
+            passed: false,
+            output: "JAVA_HOME / Android Studio JBR not found".to_string(),
+            exit_code: None,
+            repairable: true,
+        });
+    }
+
+    // Check PUB_CACHE
+    let pub_cache = std::env::var_os("PUB_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Pub").join("Cache")));
+    let pub_ok = pub_cache.as_ref().is_some_and(|p| p.is_dir());
+    checks.push(SmokeTestCheckResult {
+        id: "flutter_pub_cache".to_string(),
+        label: "Flutter Pub Cache".to_string(),
+        passed: pub_ok,
+        output: pub_cache
+            .map(|p| format!("{}", p.display()))
+            .unwrap_or_else(|| "PUB_CACHE not found".to_string()),
+        exit_code: None,
+        repairable: true,
+    });
+
+    // Run real `flutter doctor -v` (25s timeout, analytics suppressed)
+    let flutter_exe = flutter_root
+        .as_ref()
+        .map(|r| {
+            r.join("bin").join(if cfg!(target_os = "windows") {
+                "flutter.bat"
+            } else {
+                "flutter"
+            })
+        })
+        .unwrap_or_else(|| PathBuf::from(if cfg!(target_os = "windows") { "flutter.bat" } else { "flutter" }));
+    let mut doc_cmd = Command::new(&flutter_exe);
+    doc_cmd.args(["doctor", "-v"]);
+    doc_cmd.env("FLUTTER_SUPPRESS_ANALYTICS", "true");
+    if let Ok(out) = spawn_and_wait(&mut doc_cmd, Duration::from_secs(25)) {
+        let parsed = parse_flutter_doctor_sections(&out.combined_trimmed());
+        if !parsed.is_empty() {
+            checks.extend(parsed);
+        }
+    }
+
+    checks
+}
+
 /// Runs real, offline-safe smoke tests for the given recipe IDs.
 /// For `rust_cargo` / `visual_studio` / `cpp_toolchain`, verifies `vswhere.exe`,
 /// dual-view Windows Kits 10 registry keys, and runs a temp `rustc` compile+link
@@ -1724,6 +2786,7 @@ pub fn run_real_smoke_tests(recipe_ids: &[String]) -> Vec<SmokeTestCheckResult> 
     let mut seen = HashSet::new();
     let mut results = Vec::new();
     let mut checked_native_toolchain = false;
+    let mut checked_flutter_ecosystem = false;
 
     for raw in recipe_ids {
         let id = raw.trim().to_ascii_lowercase();
@@ -1772,15 +2835,12 @@ pub fn run_real_smoke_tests(recipe_ids: &[String]) -> Vec<SmokeTestCheckResult> 
                     false,
                 ));
             }
-            "flutter" => {
-                results.push(cli_smoke_check(
-                    "flutter_version",
-                    "Flutter Version",
-                    "flutter",
-                    &["--version"],
-                    false,
-                ));
-                results.push(smoke_check_flutter_env());
+            "flutter" | "android_sdk" | "android_studio" => {
+                if !checked_flutter_ecosystem {
+                    checked_flutter_ecosystem = true;
+                    results.push(smoke_check_flutter_env());
+                    results.extend(smoke_check_flutter_doctor());
+                }
             }
             "dotnet" => {
                 results.push(cli_smoke_check(
@@ -2053,5 +3113,45 @@ mod tests {
             r"SOFTWARE\Foo"
         );
         assert_eq!(normalize_hklm_subkey(r"\SOFTWARE\Bar"), r"SOFTWARE\Bar");
+    }
+
+    #[test]
+    fn python_venv_launcher_shebang_patch_rewrites_synthetic_exe() {
+        let tmp = make_unit_temp_dir("venv_launcher");
+        let scripts = tmp.0.join("Scripts");
+        std::fs::create_dir_all(&scripts).expect("create Scripts");
+        let exe_path = scripts.join("pip.exe");
+        let payload = b"MZ\x90\x00FAKE_LAUNCHER_HEADER#!C:\\Users\\Alice\\Python311\\python.exe\r\nPK\x03\x04ZIPDATA";
+        std::fs::write(&exe_path, payload).expect("write synthetic exe");
+
+        let count = repair_python_venv_launchers(
+            &tmp.0,
+            Some(r"C:\Users\Alice\Python311\python.exe"),
+            Path::new(r"D:\Dev\Py312\python.exe"),
+        )
+        .expect("patch launcher");
+        assert_eq!(count, 1);
+
+        let updated = std::fs::read(&exe_path).expect("read patched exe");
+        assert!(find_byte_subslice(&updated, b"#!D:\\Dev\\Py312\\python.exe\r\n").is_some());
+        assert!(find_byte_subslice(&updated, b"PK\x03\x04ZIPDATA").is_some());
+    }
+
+    #[test]
+    fn flutter_doctor_section_parser_classifies_checks_and_repairability() {
+        let sample = "\
+[√] Flutter (Channel stable, 3.24.0, on Microsoft Windows)\n\
+    • Flutter version 3.24.0 at C:\\src\\flutter\n\
+[!] Android toolchain - develop for Android devices (Android SDK version 34.0.0)\n\
+    • ANDROID_HOME = C:\\Android\\Sdk\n\
+    ! Some Android licenses not accepted.\n\
+[✗] Visual Studio - develop Windows apps\n\
+    ✗ Visual Studio not installed\n";
+        let checks = parse_flutter_doctor_sections(sample);
+        assert_eq!(checks.len(), 3);
+        assert!(checks[0].passed);
+        assert!(!checks[1].passed);
+        assert!(checks[1].repairable);
+        assert!(!checks[2].passed);
     }
 }

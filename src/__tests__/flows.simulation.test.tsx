@@ -634,25 +634,30 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     // Switch to Dev Stacks tab and verify both stacks render
     clickEl(findButtonByText(explorer.container, 'Dev Stacks'));
     await waitForCondition(() => {
-      expect(explorer.container.textContent).toContain('Flutter SDK, Dart & Pub Cache');
+      expect(explorer.container.textContent).toContain('Flutter & Dart SDK');
       expect(explorer.container.textContent).toContain('Flow-based programming for IoT & Node.js');
     });
 
-    // Click Inspect Footprint on Flutter stack -> modal opens
-    const inspectBtns = Array.from(explorer.container.querySelectorAll('button')).filter((b) =>
-      b.textContent?.includes('Inspect Footprint')
+    // Click Details -> Inspect Full Footprint on Flutter stack -> modal opens
+    const detailsBtns = Array.from(explorer.container.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('Details')
+    );
+    expect(detailsBtns.length).toBeGreaterThan(0);
+    clickEl(detailsBtns[0]);
+    const inspectBtns = Array.from(document.body.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('Inspect Full Footprint') || b.textContent?.includes('Inspect Footprint')
     );
     expect(inspectBtns.length).toBeGreaterThan(0);
     clickEl(inspectBtns[0]);
 
     await waitForCondition(() => {
-      const dialog = explorer.container.querySelector('[role="dialog"]');
+      const dialog = document.body.querySelector('[role="dialog"]');
       expect(dialog).not.toBeNull();
       expect(dialog?.textContent).toContain('Deep Footprint Inspector');
     });
 
     // Close modal
-    clickEl(findButtonByText(explorer.container.querySelector('[role="dialog"]')!, 'Close'));
+    clickEl(findButtonByText(document.body.querySelector('[role="dialog"]')!, 'Close'));
     await waitForCondition(() => {
       expect(explorer.container.querySelector('[role="dialog"]')).toBeNull();
     });

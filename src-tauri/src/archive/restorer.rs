@@ -701,11 +701,25 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
     }
     let installed = scan_installed_apps_light();
     let (running_paths, running_names) = collect_running_processes_light();
+    let has_store_apps = manifest
+        .apps
+        .iter()
+        .any(|a| a.is_store_app || a.id.starts_with("msstore::"));
+    let store_installed = if has_store_apps {
+        crate::discovery::store_apps::discover_store_apps()
+    } else {
+        Vec::new()
+    };
 
     manifest
         .apps
         .iter()
         .map(|app| {
+            let is_store = app.is_store_app || app.id.starts_with("msstore::");
+            let app_pfn = app
+                .package_family_name
+                .as_deref()
+                .or_else(|| app.id.strip_prefix("msstore::"));
             let app_id_lower = app.id.to_ascii_lowercase();
             let app_name_lower = app.name.trim().to_ascii_lowercase();
             let app_norm_id = make_app_id(&app.name);
@@ -713,6 +727,45 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
                 .recipe_id
                 .as_deref()
                 .map(|r| r.to_ascii_lowercase());
+
+            if is_store {
+                let store_match = store_installed.iter().find(|s| {
+                    app_pfn.is_some_and(|p| s.package_family_name.eq_ignore_ascii_case(p))
+                        || s.display_name.trim().eq_ignore_ascii_case(app.name.trim())
+                        || s.name.trim().eq_ignore_ascii_case(app.name.trim())
+                });
+                if let Some(s) = store_match {
+                    let running = !s.install_location.is_empty()
+                        && is_app_running(&s.install_location, "", &running_paths, &running_names);
+                    return ExistingAppStatus {
+                        app_id: app.id.clone(),
+                        app_name: app.name.clone(),
+                        already_installed: true,
+                        installed_version: Some(s.version.clone()).filter(|v| !v.is_empty()),
+                        install_location: None,
+                        is_running: running,
+                        is_store_app: true,
+                        package_family_name: Some(s.package_family_name.clone()),
+                        winget_hint: app.winget_hint.clone().or_else(|| s.winget_hint.clone()),
+                        store_product_id: app
+                            .store_product_id
+                            .clone()
+                            .or_else(|| s.store_product_id.clone()),
+                    };
+                }
+                return ExistingAppStatus {
+                    app_id: app.id.clone(),
+                    app_name: app.name.clone(),
+                    already_installed: false,
+                    installed_version: None,
+                    install_location: None,
+                    is_running: false,
+                    is_store_app: true,
+                    package_family_name: app_pfn.map(|s| s.to_string()),
+                    winget_hint: app.winget_hint.clone(),
+                    store_product_id: app.store_product_id.clone(),
+                };
+            }
 
             let matched = installed.iter().find(|inst| {
                 inst.id.eq_ignore_ascii_case(&app_id_lower)
@@ -743,6 +796,10 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
                     installed_version: inst.version.clone(),
                     install_location: install_loc,
                     is_running: running,
+                    is_store_app: false,
+                    package_family_name: None,
+                    winget_hint: None,
+                    store_product_id: None,
                 }
             } else {
                 // Still check if an executable with matching app id/compact name is running
@@ -763,6 +820,10 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
                     installed_version: None,
                     install_location: None,
                     is_running: running,
+                    is_store_app: false,
+                    package_family_name: None,
+                    winget_hint: None,
+                    store_product_id: None,
                 }
             }
         })
@@ -3105,20 +3166,28 @@ pub fn restore_bundle_with_options(
     };
 
     let contract_report = if config.apply_os_contracts {
-        let to_apply = if !manifest.os_contracts.is_empty() {
-            manifest.os_contracts.clone()
-        } else {
-            crate::archive::contracts::build_default_contracts_for_recipes(
-                &effective_recipe_ids,
-                &config.install_root_overrides,
-            )
-        };
-        if to_apply.is_empty() {
+        let mut combined_roots = config.install_root_overrides.clone();
+        for (k, v) in &config.heavy_dir_overrides {
+            combined_roots.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        let mut report = crate::archive::contracts::auto_repair_os_contracts_with_roots(
+            &effective_recipe_ids,
+            &manifest.os_contracts,
+            None,
+            &combined_roots,
+        );
+        // Only treat custom contracts separately if non-empty; auto_repair already deduplicated them.
+        if report.items.is_empty() && manifest.os_contracts.is_empty() {
             None
         } else {
-            Some(crate::archive::contracts::apply_os_contracts(
-                &to_apply, None, false,
-            ))
+            // Ensure no abort happens even when optional HKLM/CLI steps lack elevation.
+            if report.failed > 0 && report.warnings.is_empty() {
+                report.warnings.push(format!(
+                    "{} OS contract step(s) reported issues (may require Administrator or interactive action)",
+                    report.failed
+                ));
+            }
+            Some(report)
         }
     } else {
         None

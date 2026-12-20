@@ -1157,9 +1157,15 @@ describe('Phase 2 Features: Digital Timer Persistence & Per-App Granular Pack/Re
         onRemoveCustomStack={() => {}}
       />
     );
-    expect(stacksUi.container.textContent).toContain('System / MSI-Bound');
-    expect(stacksUi.container.textContent).toContain('MSI / Installer-Bound');
-    expect(stacksUi.container.textContent).toContain('100% Portable');
+    expect(stacksUi.container.textContent).toContain('Needs extra steps');
+    expect(stacksUi.container.textContent).toContain('Detected • Ready');
+    // Verify technical MSI warning stays inside Details modal
+    clickEl(
+      stacksUi.container.querySelector('[data-testid="stack-details-btn-visual_studio"]') as HTMLElement | null ?? undefined
+    );
+    await waitForCondition(() => {
+      expect(document.body.textContent).toContain('Visual Studio is tied to Windows installer records');
+    });
     stacksUi.unmount();
   });
 });

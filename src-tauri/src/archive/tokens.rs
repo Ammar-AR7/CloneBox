@@ -540,7 +540,7 @@ pub fn is_remappable_config_file(rel_path: &str) -> bool {
         let lower_name = name.to_ascii_lowercase();
         if matches!(
             lower_name.as_str(),
-            ".npmrc" | ".gitconfig" | ".env" | ".bashrc" | ".zshrc"
+            ".npmrc" | ".gitconfig" | ".env" | ".bashrc" | ".zshrc" | ".flutter_settings"
         ) {
             return true;
         }
@@ -552,7 +552,7 @@ pub fn is_remappable_config_file(rel_path: &str) -> bool {
         .unwrap_or_default();
     matches!(
         ext.as_str(),
-        "json" | "ini" | "cfg" | "xml" | "npmrc" | "toml" | "env"
+        "json" | "ini" | "cfg" | "xml" | "npmrc" | "toml" | "env" | "properties" | "config"
     )
 }
 
@@ -660,6 +660,27 @@ pub fn tokenize_config_bytes(rel_path: &str, data: &[u8], ctx: &TokenContext) ->
             tokenize_vscode_extensions_json(text, ctx)
         });
     }
+    if is_local_properties(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| {
+            tokenize_local_properties(text, ctx)
+        });
+    }
+    if is_flutter_settings_json(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| {
+            tokenize_flutter_settings(text, ctx)
+        });
+    }
+    if is_php_ini(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| tokenize_php_ini(text, ctx));
+    }
+    if is_nuget_config(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| tokenize_nuget_config(text, ctx));
+    }
+    if is_maven_settings_xml(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| {
+            tokenize_maven_settings_xml(text, ctx)
+        });
+    }
     transform_config_bytes(rel_path, data, |text| tokenize_string(text, ctx))
 }
 
@@ -675,6 +696,27 @@ pub fn detokenize_config_bytes(rel_path: &str, data: &[u8], ctx: &TokenContext) 
     if is_vscode_extensions_json(rel_path) {
         return transform_config_bytes(rel_path, data, |text| {
             detokenize_vscode_extensions_json(text, ctx)
+        });
+    }
+    if is_local_properties(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| {
+            detokenize_local_properties(text, ctx)
+        });
+    }
+    if is_flutter_settings_json(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| {
+            detokenize_flutter_settings(text, ctx)
+        });
+    }
+    if is_php_ini(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| detokenize_php_ini(text, ctx));
+    }
+    if is_nuget_config(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| detokenize_nuget_config(text, ctx));
+    }
+    if is_maven_settings_xml(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| {
+            detokenize_maven_settings_xml(text, ctx)
         });
     }
     let json_escaped = is_json_like_file(rel_path);
@@ -1015,6 +1057,279 @@ pub fn detokenize_vscode_extensions_json(content: &str, ctx: &TokenContext) -> S
 /// `location.external` (`file:///`) fields while preserving all unrelated JSON fields.
 pub fn remap_vscode_extensions_json(content: &str, replacements: &[(String, String)]) -> String {
     rewrite_vscode_extensions_json(content, VscodeRewriteOp::Remap(replacements))
+}
+
+// ---------------------------------------------------------------------------
+// v2.1.0 Toolchain Config Rewriters (local.properties, .flutter_settings,
+// php.ini, NuGet.Config, Maven settings.xml)
+// ---------------------------------------------------------------------------
+
+pub fn is_local_properties(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("local.properties"))
+}
+
+pub fn is_flutter_settings_json(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".flutter_settings"))
+}
+
+pub fn is_php_ini(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("php.ini"))
+}
+
+pub fn is_nuget_config(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("nuget.config"))
+}
+
+pub fn is_maven_settings_xml(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+    norm.ends_with("/.m2/settings.xml")
+        || norm.starts_with(".m2/settings.xml")
+        || norm.ends_with("/maven/settings.xml")
+}
+
+const LOCAL_PROPERTIES_KEYS: &[&str] = &["sdk.dir", "flutter.sdk", "ndk.dir"];
+const FLUTTER_SETTINGS_KEYS: &[&str] = &["android-sdk", "jdk-dir", "android-studio-dir"];
+const PHP_INI_KEYS: &[&str] = &["extension_dir", "include_path"];
+
+/// Decodes Java `.properties` escaping (`\\` -> `\`, `\:` -> `:`).
+fn unescape_java_properties_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some(':') => out.push(':'),
+                Some('=') => out.push('='),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Encodes a Windows path for Java `.properties` (`\` -> `\\`, `:` -> `\:`).
+fn escape_java_properties_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ':' => out.push_str("\\:"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn transform_local_properties<F>(content: &str, mut f: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    rewrite_key_value_lines(content, LOCAL_PROPERTIES_KEYS, |val| {
+        let trimmed = val.trim();
+        let unescaped = unescape_java_properties_value(trimmed);
+        let replaced = f(&unescaped);
+        if replaced.contains("{{") && !replaced.contains('\\') {
+            replaced
+        } else {
+            escape_java_properties_value(&replaced)
+        }
+    })
+}
+
+pub fn tokenize_local_properties(content: &str, ctx: &TokenContext) -> String {
+    transform_local_properties(content, |val| tokenize_string(val, ctx))
+}
+
+pub fn detokenize_local_properties(content: &str, ctx: &TokenContext) -> String {
+    transform_local_properties(content, |val| detokenize_string(val, ctx, false))
+}
+
+pub fn remap_local_properties(content: &str, replacements: &[(String, String)]) -> String {
+    transform_local_properties(content, |val| remap_text_config(val, replacements))
+}
+
+fn transform_flutter_settings<F>(content: &str, mut f: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(content) else {
+        return content.to_string();
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return content.to_string();
+    };
+    let mut changed = false;
+    for key in FLUTTER_SETTINGS_KEYS {
+        if let Some(serde_json::Value::String(val)) = obj.get_mut(*key) {
+            let next = f(val);
+            if next != *val {
+                *val = next;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        serde_json::to_string_pretty(&root).unwrap_or_else(|_| content.to_string())
+    } else {
+        content.to_string()
+    }
+}
+
+pub fn tokenize_flutter_settings(content: &str, ctx: &TokenContext) -> String {
+    transform_flutter_settings(content, |val| tokenize_string(val, ctx))
+}
+
+pub fn detokenize_flutter_settings(content: &str, ctx: &TokenContext) -> String {
+    transform_flutter_settings(content, |val| detokenize_string(val, ctx, false))
+}
+
+pub fn remap_flutter_settings(content: &str, replacements: &[(String, String)]) -> String {
+    transform_flutter_settings(content, |val| remap_text_config(val, replacements))
+}
+
+fn transform_php_ini<F>(content: &str, mut f: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    rewrite_key_value_lines(content, PHP_INI_KEYS, |val| {
+        let trimmed = val.trim();
+        let (quote, inner) = if trimmed.len() >= 2
+            && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+        {
+            (Some(trimmed.as_bytes()[0] as char), &trimmed[1..trimmed.len() - 1])
+        } else {
+            (None, trimmed)
+        };
+        let next = f(inner);
+        match quote {
+            Some(q) => format!("{}{}{}", q, next, q),
+            None => next,
+        }
+    })
+}
+
+pub fn tokenize_php_ini(content: &str, ctx: &TokenContext) -> String {
+    transform_php_ini(content, |val| tokenize_string(val, ctx))
+}
+
+pub fn detokenize_php_ini(content: &str, ctx: &TokenContext) -> String {
+    transform_php_ini(content, |val| detokenize_string(val, ctx, false))
+}
+
+pub fn remap_php_ini(content: &str, replacements: &[(String, String)]) -> String {
+    transform_php_ini(content, |val| remap_text_config(val, replacements))
+}
+
+fn transform_xml_attr_for_key<F>(content: &str, key_name: &str, mut f: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    let needle_key = format!("key=\"{}\"", key_name);
+    let mut out = String::with_capacity(content.len());
+    for line in content.split_inclusive('\n') {
+        if line
+            .to_ascii_lowercase()
+            .contains(&needle_key.to_ascii_lowercase())
+        {
+            if let Some(val_start_rel) = line.to_ascii_lowercase().find("value=\"") {
+                let abs_start = val_start_rel + "value=\"".len();
+                if let Some(val_end_rel) = line[abs_start..].find('"') {
+                    let abs_end = abs_start + val_end_rel;
+                    let old_val = &line[abs_start..abs_end];
+                    let new_val = f(old_val);
+                    out.push_str(&line[..abs_start]);
+                    out.push_str(&new_val);
+                    out.push_str(&line[abs_end..]);
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+pub fn tokenize_nuget_config(content: &str, ctx: &TokenContext) -> String {
+    transform_xml_attr_for_key(content, "globalPackagesFolder", |val| {
+        tokenize_string(val, ctx)
+    })
+}
+
+pub fn detokenize_nuget_config(content: &str, ctx: &TokenContext) -> String {
+    transform_xml_attr_for_key(content, "globalPackagesFolder", |val| {
+        detokenize_string(val, ctx, false)
+    })
+}
+
+pub fn remap_nuget_config(content: &str, replacements: &[(String, String)]) -> String {
+    transform_xml_attr_for_key(content, "globalPackagesFolder", |val| {
+        remap_text_config(val, replacements)
+    })
+}
+
+fn transform_xml_tag_body<F>(content: &str, tag: &str, mut f: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let lower_content = content.to_ascii_lowercase();
+    let open_lc = open.to_ascii_lowercase();
+    let close_lc = close.to_ascii_lowercase();
+
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    while let Some(open_rel) = lower_content[cursor..].find(&open_lc) {
+        let body_start = cursor + open_rel + open.len();
+        if let Some(close_rel) = lower_content[body_start..].find(&close_lc) {
+            let body_end = body_start + close_rel;
+            out.push_str(&content[cursor..body_start]);
+            let inner = &content[body_start..body_end];
+            out.push_str(&f(inner));
+            out.push_str(&content[body_end..body_end + close.len()]);
+            cursor = body_end + close.len();
+        } else {
+            break;
+        }
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
+pub fn tokenize_maven_settings_xml(content: &str, ctx: &TokenContext) -> String {
+    transform_xml_tag_body(content, "localRepository", |val| tokenize_string(val, ctx))
+}
+
+pub fn detokenize_maven_settings_xml(content: &str, ctx: &TokenContext) -> String {
+    transform_xml_tag_body(content, "localRepository", |val| {
+        detokenize_string(val, ctx, false)
+    })
+}
+
+pub fn remap_maven_settings_xml(content: &str, replacements: &[(String, String)]) -> String {
+    transform_xml_tag_body(content, "localRepository", |val| {
+        remap_text_config(val, replacements)
+    })
 }
 
 pub fn tokenize_registry_dump(dump: &mut RegistryKeyDump, ctx: &TokenContext) {
@@ -1422,5 +1737,96 @@ note = C:\\Users\\Alice\\unchanged\n";
             rval[0]["location"]["path"],
             "/e:/Profiles/Dev/.cursor/extensions/foo"
         );
+    }
+
+    #[test]
+    fn local_properties_tokenize_detokenize_and_remap_preserves_escaping() {
+        let src_ctx = TokenContext {
+            pairs: vec![("{{USER_PROFILE}}".into(), "C:\\Users\\Alice".into())],
+        };
+        let dst_ctx = TokenContext {
+            pairs: vec![("{{USER_PROFILE}}".into(), "D:\\Dev\\Bob".into())],
+        };
+        let input = "# Android Studio generated\r\nsdk.dir=C\\:\\\\Users\\\\Alice\\\\AppData\\\\Local\\\\Android\\\\Sdk\r\nflutter.sdk=C\\:\\\\Users\\\\Alice\\\\flutter\r\nflutter.versionName=1.0.0\r\n";
+        assert!(is_local_properties("android/local.properties"));
+        let tok = tokenize_config_bytes("android/local.properties", input.as_bytes(), &src_ctx);
+        let tok_str = String::from_utf8(tok.clone()).unwrap();
+        assert!(tok_str.contains("sdk.dir={{USER_PROFILE}}\\\\AppData\\\\Local\\\\Android\\\\Sdk"));
+        assert!(tok_str.contains("flutter.sdk={{USER_PROFILE}}\\\\flutter"));
+        assert!(tok_str.contains("flutter.versionName=1.0.0"));
+
+        let detok = detokenize_config_bytes("android/local.properties", &tok, &dst_ctx);
+        let detok_str = String::from_utf8(detok).unwrap();
+        assert!(detok_str.contains("sdk.dir=D\\:\\\\Dev\\\\Bob\\\\AppData\\\\Local\\\\Android\\\\Sdk"));
+        assert!(detok_str.contains("flutter.sdk=D\\:\\\\Dev\\\\Bob\\\\flutter"));
+        assert!(detok_str.contains("# Android Studio generated\r\n"));
+
+        let remapped = remap_local_properties(
+            input,
+            &[("C:\\Users\\Alice".into(), "E:\\SDKRoot".into())],
+        );
+        assert!(remapped.contains("flutter.sdk=E\\:\\\\SDKRoot\\\\flutter"));
+    }
+
+    #[test]
+    fn flutter_settings_json_rewrites_toolchain_keys_only() {
+        let src_ctx = TokenContext {
+            pairs: vec![("{{USER_PROFILE}}".into(), "C:\\Users\\Alice".into())],
+        };
+        let dst_ctx = TokenContext {
+            pairs: vec![("{{USER_PROFILE}}".into(), "D:\\Users\\Bob".into())],
+        };
+        let input = r#"{
+  "android-sdk": "C:\\Users\\Alice\\Android\\Sdk",
+  "jdk-dir": "C:\\Users\\Alice\\Android Studio\\jbr",
+  "android-studio-dir": "C:\\Users\\Alice\\Android Studio",
+  "enable-windows-desktop": true
+}"#;
+        assert!(is_flutter_settings_json("C:\\Users\\Alice\\.flutter_settings"));
+        let tok = tokenize_config_bytes(".flutter_settings", input.as_bytes(), &src_ctx);
+        let tok_val: serde_json::Value = serde_json::from_slice(&tok).unwrap();
+        assert_eq!(tok_val["android-sdk"], "{{USER_PROFILE}}\\Android\\Sdk");
+        assert_eq!(tok_val["jdk-dir"], "{{USER_PROFILE}}\\Android Studio\\jbr");
+        assert_eq!(tok_val["enable-windows-desktop"], true);
+
+        let detok = detokenize_config_bytes(".flutter_settings", &tok, &dst_ctx);
+        let detok_val: serde_json::Value = serde_json::from_slice(&detok).unwrap();
+        assert_eq!(detok_val["android-sdk"], "D:\\Users\\Bob\\Android\\Sdk");
+        assert_eq!(detok_val["android-studio-dir"], "D:\\Users\\Bob\\Android Studio");
+    }
+
+    #[test]
+    fn php_ini_nuget_config_and_maven_settings_rewriters() {
+        let src_ctx = TokenContext {
+            pairs: vec![("{{USER_PROFILE}}".into(), "C:\\Users\\Alice".into())],
+        };
+        let dst_ctx = TokenContext {
+            pairs: vec![("{{USER_PROFILE}}".into(), "D:\\Users\\Bob".into())],
+        };
+
+        // php.ini
+        let php = "; PHP config\r\nextension_dir = \"C:\\Users\\Alice\\php\\ext\"\r\ninclude_path = \"C:\\Users\\Alice\\php\\pear\"\r\nmemory_limit = 512M\r\n";
+        assert!(is_php_ini("php/php.ini"));
+        let php_tok = tokenize_config_bytes("php/php.ini", php.as_bytes(), &src_ctx);
+        let php_detok = String::from_utf8(detokenize_config_bytes("php/php.ini", &php_tok, &dst_ctx)).unwrap();
+        assert!(php_detok.contains("extension_dir = \"D:\\Users\\Bob\\php\\ext\""));
+        assert!(php_detok.contains("include_path = \"D:\\Users\\Bob\\php\\pear\""));
+        assert!(php_detok.contains("memory_limit = 512M"));
+
+        // NuGet.Config
+        let nuget = "<configuration>\r\n  <config>\r\n    <add key=\"globalPackagesFolder\" value=\"C:\\Users\\Alice\\.nuget\\packages\" />\r\n    <add key=\"other\" value=\"C:\\Users\\Alice\\keep\" />\r\n  </config>\r\n</configuration>\r\n";
+        assert!(is_nuget_config("AppData/Roaming/NuGet/NuGet.Config"));
+        let nu_tok = tokenize_config_bytes("NuGet/NuGet.Config", nuget.as_bytes(), &src_ctx);
+        let nu_detok = String::from_utf8(detokenize_config_bytes("NuGet/NuGet.Config", &nu_tok, &dst_ctx)).unwrap();
+        assert!(nu_detok.contains("value=\"D:\\Users\\Bob\\.nuget\\packages\""));
+        assert!(nu_detok.contains("value=\"C:\\Users\\Alice\\keep\""));
+
+        // Maven settings.xml
+        let mvn = "<settings>\r\n  <localRepository>C:\\Users\\Alice\\.m2\\repository</localRepository>\r\n  <offline>true</offline>\r\n</settings>\r\n";
+        assert!(is_maven_settings_xml(".m2/settings.xml"));
+        let mvn_tok = tokenize_config_bytes(".m2/settings.xml", mvn.as_bytes(), &src_ctx);
+        let mvn_detok = String::from_utf8(detokenize_config_bytes(".m2/settings.xml", &mvn_tok, &dst_ctx)).unwrap();
+        assert!(mvn_detok.contains("<localRepository>D:\\Users\\Bob\\.m2\\repository</localRepository>"));
+        assert!(mvn_detok.contains("<offline>true</offline>"));
     }
 }

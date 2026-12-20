@@ -274,21 +274,18 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
                             info?.portability?.verdict,
                             language
                           );
-                          return (
-                            <>
-                              {tierMeta && (
-                                <Badge variant={tierMeta.variant} className="text-[10px]">
-                                  {tierMeta.label}
-                                </Badge>
-                              )}
-                              {verdictMeta && (
-                                <Badge variant={verdictMeta.badgeVariant} className="text-[10px]">
-                                  {verdictMeta.recommendationLabel}
-                                  {verdictMeta.rangeLabel ? ` (${verdictMeta.rangeLabel})` : ''}
-                                </Badge>
-                              )}
-                            </>
-                          );
+                          if (verdictMeta) {
+                            return (
+                              <Badge variant={verdictMeta.badgeVariant} className="text-[10px]">
+                                {verdictMeta.recommendationLabel}
+                              </Badge>
+                            );
+                          }
+                          return tierMeta ? (
+                            <Badge variant={tierMeta.variant} className="text-[10px]">
+                              {tierMeta.label}
+                            </Badge>
+                          ) : null;
                         })()}
                       </div>
                       <p

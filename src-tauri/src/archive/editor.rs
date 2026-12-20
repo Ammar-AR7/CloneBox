@@ -409,6 +409,10 @@ pub fn edit_package_bundle_with_footprints(
                 linked_app_ids: fp.linked_app_ids.clone(),
                 original_install_location: fp.install_location.clone(),
                 memory_paths: fp.memory_items.clone(),
+                is_store_app: fp.app_id.starts_with("msstore::"),
+                package_family_name: fp.app_id.strip_prefix("msstore::").map(|s| s.to_string()),
+                winget_hint: None,
+                store_product_id: None,
             });
         }
     }

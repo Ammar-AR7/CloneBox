@@ -70,6 +70,19 @@ fn sanitize_settings(mut settings: AppSettings) -> AppSettings {
     }
     settings.extra_vault_dirs = cleaned_extra;
     settings.default_compression_level = settings.default_compression_level.clamp(1, 19);
+    settings.update_check_interval_minutes = if settings.update_check_interval_minutes == 0 {
+        30
+    } else {
+        settings.update_check_interval_minutes.clamp(15, 1440)
+    };
+    settings.last_update_check_at = settings
+        .last_update_check_at
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    settings.skipped_update_version = settings
+        .skipped_update_version
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     settings.custom_exclusion_globs = settings
         .custom_exclusion_globs
         .into_iter()
@@ -663,6 +676,10 @@ mod tests {
             custom_dev_stacks: Vec::new(),
             custom_apps: Vec::new(),
             app_path_overrides: std::collections::HashMap::new(),
+            auto_check_updates: true,
+            update_check_interval_minutes: 30,
+            last_update_check_at: None,
+            skipped_update_version: None,
         };
 
         let saved = save_settings_to_path(&updated, &settings_path).expect("save settings");

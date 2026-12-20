@@ -4,6 +4,7 @@ import type {
   PackResult,
   RestoreResult,
   UacResumeState,
+  UpdateCheckResult,
 } from '@/types/clonebox';
 
 function readInitialWindowUacResume(): UacResumeState | null {
@@ -65,6 +66,8 @@ interface JobState {
   pendingElevationArgs: string[] | null;
   pendingElevationResumeState: UacResumeState | null;
   pendingUacResume: UacResumeState | null;
+  availableUpdate: UpdateCheckResult | null;
+  updateDismissed: boolean;
 
   updateJobProgress: (event: JobProgressEvent) => void;
   clearActiveJob: () => void;
@@ -79,6 +82,8 @@ interface JobState {
   setPendingUacResume: (resume: UacResumeState | null) => void;
   requestAdminElevation: (args?: string[], resumeState?: UacResumeState) => void;
   clearElevationRequest: () => void;
+  setAvailableUpdate: (update: UpdateCheckResult | null) => void;
+  dismissUpdateBanner: () => void;
 }
 
 export const useJobStore = create<JobState>((set) => ({
@@ -94,6 +99,8 @@ export const useJobStore = create<JobState>((set) => ({
   pendingElevationArgs: null,
   pendingElevationResumeState: null,
   pendingUacResume: readInitialWindowUacResume(),
+  availableUpdate: null,
+  updateDismissed: false,
 
   updateJobProgress: (event) =>
     set((state) => {
@@ -202,4 +209,16 @@ export const useJobStore = create<JobState>((set) => ({
 
   clearElevationRequest: () =>
     set({ pendingElevationArgs: null, pendingElevationResumeState: null }),
+
+  setAvailableUpdate: (availableUpdate) =>
+    set((state) => ({
+      availableUpdate,
+      updateDismissed:
+        availableUpdate &&
+        state.availableUpdate?.latestVersion === availableUpdate.latestVersion
+          ? state.updateDismissed
+          : false,
+    })),
+
+  dismissUpdateBanner: () => set({ updateDismissed: true }),
 }));

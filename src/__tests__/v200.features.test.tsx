@@ -456,9 +456,10 @@ describe('v2.0.0 Features: Step2 Accordion, Safety Net, Archive Cleanup, Verdict
       />
     );
 
-    expect(grid.container.textContent).toContain('Medium confidence');
-    expect(grid.container.textContent).toContain('COM Setup DLLs re-registered offline');
-    expect(grid.container.textContent).toContain('New workloads require VS Installer');
+    expect(grid.container.textContent).toContain('Detected • Auto-remap');
+    clickEl(grid.container.querySelector('[data-testid="stack-details-btn-visual_studio"]'));
+    expect(document.body.textContent).toContain('COM Setup DLLs re-registered offline');
+    expect(document.body.textContent).toContain('New workloads require VS Installer');
     grid.unmount();
 
     const fp: AppFootprint = {
@@ -495,6 +496,7 @@ describe('v2.0.0 Features: Step2 Accordion, Safety Net, Archive Cleanup, Verdict
         onChangeExclusionGlobs={vi.fn()}
       />
     );
+    clickEl(findBtnByText(layers.container, 'Show auto-fix & notes'));
     expect(layers.container.textContent).toContain('COM Setup DLLs re-registered offline');
     expect(layers.container.textContent).toContain('New workloads require VS Installer');
   });

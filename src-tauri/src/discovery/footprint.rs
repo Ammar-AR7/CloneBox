@@ -3693,6 +3693,792 @@ fn build_generic_app_verdict(
     }
 }
 
+/// Computes directory byte size excluding named top-level subdirectories (e.g. `crashes`).
+fn dir_size_excluding_subdirs(dir: &Path, excluded_names_lc: &[&str]) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if is_reparse_point(&p) {
+            continue;
+        }
+        let name_lc = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if p.is_dir() && excluded_names_lc.contains(&name_lc.as_str()) {
+            continue;
+        }
+        total = total.saturating_add(dir_size_safe(&p));
+    }
+    total
+}
+
+/// Splits an Electron/Chromium app data directory into memory vs disposable cache layers.
+fn split_electron_app_data_dir(
+    root: &Path,
+    prefix: &str,
+    display_label: &str,
+    memory_items: &mut Vec<MemorySubItem>,
+    cache_paths: &mut Vec<HeavyDirInfo>,
+    seen_paths: &mut HashSet<String>,
+) -> bool {
+    if !root.is_dir() {
+        return false;
+    }
+    let cache_dir_names: &[&str] = &[
+        "cache",
+        "code cache",
+        "gpucache",
+        "gpupersistentcache",
+        "dawncache",
+        "dawngraphitecache",
+        "dawnwebgpucache",
+        "grshadercache",
+        "shadercache",
+        "crashpad",
+        "crashes",
+        "logs",
+        "blob_storage",
+        "media cache",
+    ];
+    let mut found_any = false;
+
+    for name in cache_dir_names {
+        let candidate = root.join(name);
+        if candidate.is_dir() {
+            let norm = normalize_path_lower(&candidate);
+            if seen_paths.insert(norm) {
+                let sz = dir_size_safe(&candidate);
+                if sz > 0 {
+                    let leaf = candidate
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(name);
+                    cache_paths.push(HeavyDirInfo {
+                        id: format!("{}_cache_{}", prefix, leaf.to_ascii_lowercase().replace(' ', "_")),
+                        label: format!("{} — {} (Cache)", display_label, leaf),
+                        path: candidate.to_string_lossy().to_string(),
+                        size_bytes: sz,
+                        safety: RelocationSafety::Relocatable,
+                        env_var_name: None,
+                        description: Some("Disposable AI desktop cache/logs".to_string()),
+                        confidence: Some(ConfidenceLevel::Confirmed),
+                        reason: Some("AI desktop app cache separated from state/data".to_string()),
+                    });
+                    found_any = true;
+                }
+            }
+        }
+    }
+
+    let root_norm = normalize_path_lower(root);
+    if seen_paths.insert(root_norm) {
+        let mem_sz = dir_size_excluding_subdirs(root, cache_dir_names);
+        if mem_sz > 0 {
+            memory_items.push(MemorySubItem {
+                subkey: format!("{}_app_data", prefix),
+                label: format!("{} (Data & Config)", display_label),
+                path: root.to_string_lossy().to_string(),
+                size_bytes: mem_sz,
+                selected_by_default: true,
+                confidence: Some(ConfidenceLevel::Confirmed),
+                reason: Some("AI desktop app settings, MCP configs, and session storage".to_string()),
+            });
+            found_any = true;
+        }
+    }
+
+    found_any
+}
+
+fn push_ai_memory_path(
+    memory_items: &mut Vec<MemorySubItem>,
+    seen_paths: &mut HashSet<String>,
+    path: &Path,
+    subkey: &str,
+    label: &str,
+    reason: &str,
+    excluded_subdirs_lc: &[&str],
+) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let norm = normalize_path_lower(path);
+    if !seen_paths.insert(norm) {
+        return false;
+    }
+    let size_bytes = if path.is_file() {
+        std::fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0)
+    } else if excluded_subdirs_lc.is_empty() {
+        dir_size_safe(path)
+    } else {
+        dir_size_excluding_subdirs(path, excluded_subdirs_lc)
+    };
+    if size_bytes == 0 {
+        return false;
+    }
+    memory_items.push(MemorySubItem {
+        subkey: subkey.to_string(),
+        label: label.to_string(),
+        path: path.to_string_lossy().to_string(),
+        size_bytes,
+        selected_by_default: true,
+        confidence: Some(ConfidenceLevel::Confirmed),
+        reason: Some(reason.to_string()),
+    });
+    true
+}
+
+fn push_ai_cache_path(
+    cache_paths: &mut Vec<HeavyDirInfo>,
+    seen_paths: &mut HashSet<String>,
+    path: &Path,
+    id: &str,
+    label: &str,
+    reason: &str,
+) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let norm = normalize_path_lower(path);
+    if !seen_paths.insert(norm) {
+        return false;
+    }
+    let size_bytes = dir_size_safe(path);
+    if size_bytes == 0 {
+        return false;
+    }
+    cache_paths.push(HeavyDirInfo {
+        id: id.to_string(),
+        label: label.to_string(),
+        path: path.to_string_lossy().to_string(),
+        size_bytes,
+        safety: RelocationSafety::Relocatable,
+        env_var_name: None,
+        description: Some(reason.to_string()),
+        confidence: Some(ConfidenceLevel::Confirmed),
+        reason: Some(reason.to_string()),
+    });
+    true
+}
+
+/// Discovers hidden AI desktop & agent dotdir state (conversations, brain artifacts, rules,
+/// skills, MCP configs, scripts, local models) missed by generic `%APPDATA%` scans.
+///
+/// Returns `true` if any AI agent dotdir state was added or detected.
+pub fn discover_ai_desktop_extra_layers(
+    app_name: &str,
+    install_location: Option<&str>,
+    home_dir: Option<&Path>,
+    roaming_dir: Option<&Path>,
+    local_dir: Option<&Path>,
+    memory_items: &mut Vec<MemorySubItem>,
+    cache_paths: &mut Vec<HeavyDirInfo>,
+    seen_paths: &mut HashSet<String>,
+) -> bool {
+    let name_lc = app_name.trim().to_ascii_lowercase();
+    let loc_lc = install_location
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let matches = |kw: &str| name_lc.contains(kw) || loc_lc.contains(kw);
+
+    let mut found_agent_dotdir = false;
+
+    // 1. Antigravity
+    if matches("antigravity") {
+        if let Some(roaming) = roaming_dir {
+            split_electron_app_data_dir(
+                &roaming.join("Antigravity"),
+                "antigravity_roaming",
+                "Antigravity",
+                memory_items,
+                cache_paths,
+                seen_paths,
+            );
+        }
+        if let Some(home) = home_dir {
+            let ag_dir = home.join(".gemini").join("antigravity");
+            found_agent_dotdir |= push_ai_cache_path(
+                cache_paths,
+                seen_paths,
+                &ag_dir.join("crashes"),
+                "antigravity_crashes",
+                "Antigravity Crashes (Cache)",
+                "Crash dumps excluded from agent state memory",
+            );
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &ag_dir,
+                "antigravity_agent_state",
+                "Antigravity Conversations, Brain, Rules & Scripts (.gemini/antigravity)",
+                "Antigravity agent conversations, brain artifacts, annotations, plugins & scripts",
+                &["crashes"],
+            );
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".gemini").join("config"),
+                "gemini_global_config",
+                "Gemini / Antigravity Global Config & Rules (.gemini/config)",
+                "Global rules, MCP server definitions, and agent configuration",
+                &[],
+            );
+        }
+    }
+
+    // 2. Gemini Desktop (excluding Antigravity)
+    if matches("gemini") && !matches("antigravity") {
+        if let Some(roaming) = roaming_dir {
+            split_electron_app_data_dir(
+                &roaming.join("Gemini"),
+                "gemini_roaming",
+                "Gemini Desktop",
+                memory_items,
+                cache_paths,
+                seen_paths,
+            );
+        }
+        if let Some(local) = local_dir {
+            let gemini_local = local.join("Google").join("Gemini");
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &gemini_local.join("Config"),
+                "gemini_desktop_config",
+                "Gemini Desktop Config (LocalAppData/Google/Gemini/Config)",
+                "Gemini Desktop local configuration and preferences",
+                &[],
+            );
+            push_ai_cache_path(
+                cache_paths,
+                seen_paths,
+                &gemini_local.join("Crashpad"),
+                "gemini_desktop_crashpad",
+                "Gemini Desktop Crashpad (Cache)",
+                "Crash dumps excluded from memory",
+            );
+            push_ai_cache_path(
+                cache_paths,
+                seen_paths,
+                &gemini_local.join("logs"),
+                "gemini_desktop_logs",
+                "Gemini Desktop Logs (Cache)",
+                "Diagnostic logs excluded from memory",
+            );
+        }
+        if let Some(home) = home_dir {
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".gemini").join("config"),
+                "gemini_global_config",
+                "Gemini / Antigravity Global Config & Rules (.gemini/config)",
+                "Global rules, MCP server definitions, and agent configuration",
+                &[],
+            );
+        }
+    }
+
+    // 3. Claude Desktop / Claude Code
+    if matches("claude") || matches("anthropic") {
+        if let Some(roaming) = roaming_dir {
+            split_electron_app_data_dir(
+                &roaming.join("Claude"),
+                "claude_roaming",
+                "Claude Desktop",
+                memory_items,
+                cache_paths,
+                seen_paths,
+            );
+        }
+        if let Some(local) = local_dir {
+            push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &local.join("AnthropicClaude"),
+                "claude_local_anthropic",
+                "Claude Desktop Local Data (AnthropicClaude)",
+                "Claude Desktop local app data",
+                &[],
+            );
+            push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &local.join("Claude"),
+                "claude_local",
+                "Claude Desktop Local Data (LocalAppData/Claude)",
+                "Claude Desktop local app data",
+                &[],
+            );
+        }
+        if let Some(home) = home_dir {
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".claude"),
+                "claude_code_dotdir",
+                "Claude Code Conversations, CLAUDE.md, Rules, Skills & Plugins (.claude)",
+                "Claude Code state, CLAUDE.md, rules, skills, commands, scripts & plugins",
+                &[],
+            );
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".claude.json"),
+                "claude_code_json",
+                "Claude Code Global Config (.claude.json)",
+                "Claude Code global settings and MCP server configuration",
+                &[],
+            );
+        }
+    }
+
+    // 4. ChatGPT Desktop / Codex
+    if matches("chatgpt") || matches("openai") || matches("codex") {
+        if let Some(roaming) = roaming_dir {
+            split_electron_app_data_dir(
+                &roaming.join("ChatGPT"),
+                "chatgpt_roaming",
+                "ChatGPT Desktop",
+                memory_items,
+                cache_paths,
+                seen_paths,
+            );
+            split_electron_app_data_dir(
+                &roaming.join("OpenAI"),
+                "openai_roaming",
+                "OpenAI Desktop",
+                memory_items,
+                cache_paths,
+                seen_paths,
+            );
+        }
+        if let Some(local) = local_dir {
+            push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &local.join("OpenAI"),
+                "openai_local",
+                "OpenAI Local Data (LocalAppData/OpenAI)",
+                "OpenAI desktop local app data",
+                &[],
+            );
+        }
+        if let Some(home) = home_dir {
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".codex"),
+                "codex_dotdir",
+                "Codex Sessions, AGENTS.md, Rules, Skills & Config (.codex)",
+                "Codex CLI/agent sessions, AGENTS.md, rules, skills, and configuration",
+                &[],
+            );
+        }
+    }
+
+    // 5. Cursor / Windsurf / Ollama / LM Studio
+    if matches("cursor") {
+        if let Some(home) = home_dir {
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".cursor"),
+                "cursor_dotdir",
+                "Cursor Rules, Skills, MCP & Config (.cursor)",
+                "Cursor agent rules, skills, MCP servers, and extensions metadata",
+                &[],
+            );
+        }
+    }
+    if matches("windsurf") {
+        if let Some(home) = home_dir {
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".windsurf"),
+                "windsurf_dotdir",
+                "Windsurf Rules, Skills, MCP & Config (.windsurf)",
+                "Windsurf IDE rules, skills, MCP servers, and configuration",
+                &[],
+            );
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".codeium"),
+                "codeium_dotdir",
+                "Codeium / Windsurf State (.codeium)",
+                "Codeium/Windsurf local configuration and agent state",
+                &[],
+            );
+        }
+    }
+    if matches("ollama") {
+        if let Some(home) = home_dir {
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".ollama"),
+                "ollama_dotdir",
+                "Ollama Models & Config (.ollama)",
+                "Ollama local LLM weights, manifests, and configuration",
+                &[],
+            );
+        }
+    }
+    if matches("lm studio") || matches("lmstudio") {
+        if let Some(home) = home_dir {
+            found_agent_dotdir |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".lmstudio"),
+                "lmstudio_dotdir",
+                "LM Studio Models & Config (.lmstudio)",
+                "LM Studio local LLM models, conversations, and configuration",
+                &[],
+            );
+        }
+    }
+
+    found_agent_dotdir
+}
+
+fn infer_home_dir_from_roots(roots: &DiscoveryRoots) -> Option<PathBuf> {
+    if let Some(ref la) = roots.localappdata {
+        // <HOME>\AppData\Local
+        if let Some(app_data) = la.parent() {
+            if let Some(home) = app_data.parent() {
+                if app_data
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("AppData"))
+                {
+                    return Some(home.to_path_buf());
+                }
+            }
+        }
+    }
+    if let Some(ref ad) = roots.appdata {
+        if let Some(app_data) = ad.parent() {
+            if let Some(home) = app_data.parent() {
+                if app_data
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("AppData"))
+                {
+                    return Some(home.to_path_buf());
+                }
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn apply_ai_agent_verdict_notes(portability: &mut PortabilityAssessment) {
+    let mut verdict = portability.verdict.clone().unwrap_or_else(|| {
+        PortabilityVerdict {
+            success_confidence: SuccessConfidence::Medium,
+            success_range_label: "75–90%".to_string(),
+            recommendation: PortabilityRecommendation::RecommendedWithNotes,
+            will_work_items: Vec::new(),
+            limitations_items: Vec::new(),
+        }
+    });
+    let work_note = "AI conversations, brain artifacts, scripts, skills, rules, MCP configs, and settings restore 100% (tokenized via {{USER_PROFILE}})".to_string();
+    if !verdict.will_work_items.iter().any(|s| s.contains("MCP configs")) {
+        verdict.will_work_items.insert(0, work_note);
+    }
+    let lim_note = "DPAPI-encrypted sign-in tokens may require a 1-time re-login on a brand-new PC".to_string();
+    if !verdict.limitations_items.iter().any(|s| s.contains("DPAPI")) {
+        verdict.limitations_items.push(lim_note);
+    }
+    portability.verdict = Some(verdict);
+}
+
+/// Discovers IDE extensions, plugins, User settings, keybindings, snippets, argv.json, and MCP configs
+/// for popular IDEs selected from Installed Apps (VS Code family, JetBrains IDEs, Android Studio,
+/// Zed, Sublime Text, Antigravity IDE dotdir).
+pub fn discover_ide_extra_layers(
+    app_name: &str,
+    install_location: Option<&str>,
+    home_dir: Option<&Path>,
+    roaming_dir: Option<&Path>,
+    local_dir: Option<&Path>,
+    memory_items: &mut Vec<MemorySubItem>,
+    cache_paths: &mut Vec<HeavyDirInfo>,
+    seen_paths: &mut HashSet<String>,
+) -> bool {
+    let name_lc = app_name.trim().to_ascii_lowercase();
+    let loc_lc = install_location
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let has = |kw: &str| name_lc.contains(kw) || loc_lc.contains(kw);
+    let mut found = false;
+
+    let is_insiders = has("insiders");
+    let is_codium = has("vscodium");
+    let is_vscode = !is_insiders
+        && !is_codium
+        && (has("visual studio code") || has("vscode") || name_lc == "code");
+
+    if is_vscode {
+        if let Some(home) = home_dir {
+            found |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".vscode"),
+                "vscode_dotdir",
+                "VS Code Extensions & Config (.vscode)",
+                "VS Code extensions, extensions.json, argv.json, and MCP configs",
+                &[],
+            );
+        }
+        if let Some(roaming) = roaming_dir {
+            found |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &roaming.join("Code").join("User"),
+                "vscode_user_data",
+                "VS Code User Settings, Keybindings & Snippets",
+                "VS Code settings.json, keybindings.json, snippets, profiles & storage",
+                &[],
+            );
+        }
+    } else if is_insiders {
+        if let Some(home) = home_dir {
+            found |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".vscode-insiders"),
+                "vscode_insiders_dotdir",
+                "VS Code Insiders Extensions & Config (.vscode-insiders)",
+                "VS Code Insiders extensions, extensions.json, and argv.json",
+                &[],
+            );
+        }
+        if let Some(roaming) = roaming_dir {
+            found |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &roaming.join("Code - Insiders").join("User"),
+                "vscode_insiders_user",
+                "VS Code Insiders User Settings & Profiles",
+                "VS Code Insiders settings.json, keybindings, snippets & storage",
+                &[],
+            );
+        }
+    } else if is_codium {
+        if let Some(home) = home_dir {
+            found |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".vscode-oss"),
+                "vscodium_dotdir",
+                "VSCodium Extensions & Config (.vscode-oss)",
+                "VSCodium extensions, extensions.json, and argv.json",
+                &[],
+            );
+        }
+        if let Some(roaming) = roaming_dir {
+            found |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &roaming.join("VSCodium").join("User"),
+                "vscodium_user",
+                "VSCodium User Settings & Profiles",
+                "VSCodium settings.json, keybindings, snippets & storage",
+                &[],
+            );
+        }
+    }
+
+    if has("antigravity") {
+        if let Some(home) = home_dir {
+            found |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &home.join(".antigravity"),
+                "antigravity_ide_dotdir",
+                "Antigravity IDE Extensions & Config (.antigravity)",
+                "Antigravity IDE extensions and metadata",
+                &[],
+            );
+        }
+    }
+
+    if name_lc == "zed" || name_lc.starts_with("zed ") || has("\\zed\\") {
+        if let Some(roaming) = roaming_dir {
+            found |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &roaming.join("Zed"),
+                "zed_config",
+                "Zed Settings, Keymaps & Extensions",
+                "Zed editor configuration and keybindings",
+                &[],
+            );
+        }
+        if let Some(local) = local_dir {
+            found |= push_ai_cache_path(
+                cache_paths,
+                seen_paths,
+                &local.join("Zed"),
+                "zed_local_cache",
+                "Zed Local Extensions & Cache",
+                "Zed local state and cache",
+            );
+        }
+    }
+
+    if has("sublime text") {
+        if let Some(roaming) = roaming_dir {
+            found |= push_ai_memory_path(
+                memory_items,
+                seen_paths,
+                &roaming.join("Sublime Text"),
+                "sublime_packages",
+                "Sublime Text Packages & User Settings",
+                "Sublime Text installed packages, plugins, and user settings",
+                &[],
+            );
+        }
+        if let Some(local) = local_dir {
+            found |= push_ai_cache_path(
+                cache_paths,
+                seen_paths,
+                &local.join("Sublime Text"),
+                "sublime_cache",
+                "Sublime Text Cache & Indexes",
+                "Sublime Text disposable caches",
+            );
+        }
+    }
+
+    let jetbrains_products = [
+        "pycharm", "intellij", "webstorm", "clion", "rider",
+        "goland", "phpstorm", "datagrip", "rustrover", "rubymine",
+    ];
+    for prod in jetbrains_products {
+        if has(prod) {
+            if let Some(roaming) = roaming_dir {
+                let jb_dir = roaming.join("JetBrains");
+                if let Ok(entries) = std::fs::read_dir(&jb_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        if p.is_dir() && fname.to_ascii_lowercase().starts_with(prod) {
+                            let subkey = format!("jetbrains_cfg_{}", fname.to_ascii_lowercase());
+                            let label = format!("{} Settings, Keymaps & Plugins", fname);
+                            found |= push_ai_memory_path(
+                                memory_items,
+                                seen_paths,
+                                &p,
+                                &subkey,
+                                &label,
+                                "JetBrains IDE configuration, keymaps, and installed plugins",
+                                &[],
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(local) = local_dir {
+                let jb_local = local.join("JetBrains");
+                if let Ok(entries) = std::fs::read_dir(&jb_local) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let fname = entry.file_name().to_string_lossy().to_string();
+                        if p.is_dir() && fname.to_ascii_lowercase().starts_with(prod) {
+                            let id = format!("jetbrains_cache_{}", fname.to_ascii_lowercase());
+                            let label = format!("{} System Cache & Indexes", fname);
+                            found |= push_ai_cache_path(
+                                cache_paths,
+                                seen_paths,
+                                &p,
+                                &id,
+                                &label,
+                                "JetBrains IDE system caches and indexes",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if has("android studio") {
+        if let Some(roaming) = roaming_dir {
+            let g_dir = roaming.join("Google");
+            if let Ok(entries) = std::fs::read_dir(&g_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if p.is_dir() && fname.to_ascii_lowercase().starts_with("androidstudio") {
+                        let subkey = format!("androidstudio_cfg_{}", fname.to_ascii_lowercase());
+                        let label = format!("{} Settings, Keymaps & Plugins", fname);
+                        found |= push_ai_memory_path(
+                            memory_items,
+                            seen_paths,
+                            &p,
+                            &subkey,
+                            &label,
+                            "Android Studio settings, keymaps, and installed plugins",
+                            &[],
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(local) = local_dir {
+            let g_local = local.join("Google");
+            if let Ok(entries) = std::fs::read_dir(&g_local) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if p.is_dir() && fname.to_ascii_lowercase().starts_with("androidstudio") {
+                        let id = format!("androidstudio_cache_{}", fname.to_ascii_lowercase());
+                        let label = format!("{} System Cache & Indexes", fname);
+                        found |= push_ai_cache_path(
+                            cache_paths,
+                            seen_paths,
+                            &p,
+                            &id,
+                            &label,
+                            "Android Studio system caches and indexes",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    found
+}
+
+fn apply_ide_verdict_notes(portability: &mut PortabilityAssessment) {
+    let mut verdict = portability.verdict.clone().unwrap_or_else(|| PortabilityVerdict {
+        success_confidence: SuccessConfidence::High,
+        success_range_label: "90–98%".to_string(),
+        recommendation: PortabilityRecommendation::RecommendedWithNotes,
+        will_work_items: Vec::new(),
+        limitations_items: Vec::new(),
+    });
+    let work_note = "IDE extensions, plugins, User settings, keybindings, snippets, and MCP configs restore cleanly (extensions.json paths rewritten automatically)".to_string();
+    if !verdict
+        .will_work_items
+        .iter()
+        .any(|s| s.contains("extensions.json"))
+    {
+        verdict.will_work_items.insert(0, work_note);
+    }
+    portability.verdict = Some(verdict);
+}
+
 fn enrich_browser_footprint(
     browser_family: super::browsers::BrowserFamily,
     memory_items: &mut Vec<MemorySubItem>,
@@ -3959,6 +4745,149 @@ pub fn collect_app_footprint_with_context(
     let icon_base64 = matched_app
         .and_then(|a| a.icon_base64.clone())
         .or_else(|| custom_app.and_then(|c| c.icon_base64.clone()));
+
+    // Microsoft Store / MSIX / UWP fast-path: NEVER copy DRM/TrustedInstaller-protected WindowsApps;
+    // collect strictly portable user data & cache layers under %LOCALAPPDATA%\Packages\<PackageFamilyName>.
+    let is_msstore_app = app_id.starts_with("msstore::")
+        || matched_app
+            .and_then(|a| a.registry_key.as_deref())
+            .is_some_and(|rk| rk.to_ascii_uppercase().starts_with("APPX\\"));
+    if is_msstore_app {
+        let pfn = app_id
+            .strip_prefix("msstore::")
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                matched_app
+                    .and_then(|a| a.registry_key.as_deref())
+                    .and_then(|rk| rk.rsplit('\\').next())
+                    .map(str::to_string)
+            });
+        let pkg_data_root = pfn
+            .as_deref()
+            .zip(roots.localappdata.as_deref())
+            .map(|(p, l)| l.join("Packages").join(p))
+            .filter(|p| p.is_dir());
+
+        let (mem_tuples, cache_tuples) = pkg_data_root
+            .as_deref()
+            .map(super::store_apps::build_store_app_data_layers)
+            .unwrap_or_default();
+
+        let mut memory_items: Vec<MemorySubItem> = mem_tuples
+            .into_iter()
+            .map(|(subkey, label, path, size_bytes)| MemorySubItem {
+                subkey,
+                label,
+                path,
+                size_bytes,
+                selected_by_default: true,
+                confidence: Some(ConfidenceLevel::Confirmed),
+                reason: Some("Microsoft Store / MSIX user data layer".to_string()),
+            })
+            .collect();
+        let mut cache_paths: Vec<HeavyDirInfo> = cache_tuples
+            .into_iter()
+            .map(|(id, label, path, size_bytes)| HeavyDirInfo {
+                id,
+                label,
+                path,
+                size_bytes,
+                safety: RelocationSafety::Relocatable,
+                env_var_name: None,
+                description: Some("Disposable Microsoft Store / MSIX cache".to_string()),
+                confidence: Some(ConfidenceLevel::Confirmed),
+                reason: Some("Store app cache separated from portable user data".to_string()),
+            })
+            .collect();
+
+        let mut seen_store_paths: HashSet<String> = memory_items
+            .iter()
+            .map(|m| normalize_path_lower(Path::new(&m.path)))
+            .chain(cache_paths.iter().map(|c| normalize_path_lower(Path::new(&c.path))))
+            .collect();
+        let store_home = infer_home_dir_from_roots(roots);
+        let store_has_ai_dotdir = discover_ai_desktop_extra_layers(
+            &app_name,
+            matched_app.map(|a| a.install_location.as_str()),
+            store_home.as_deref(),
+            roots.appdata.as_deref(),
+            roots.localappdata.as_deref(),
+            &mut memory_items,
+            &mut cache_paths,
+            &mut seen_store_paths,
+        );
+
+        let has_dpapi = memory_items
+            .iter()
+            .any(|m| check_local_state_dpapi(Path::new(&m.path)));
+        let (range_label, mut will_work_items, mut limitations_items) =
+            super::store_apps::build_store_app_portability_verdict("Store", has_dpapi);
+        if store_has_ai_dotdir {
+            will_work_items.insert(
+                0,
+                "AI conversations, brain artifacts, scripts, skills, rules, MCP configs, and settings restore 100% (tokenized via {{USER_PROFILE}})".to_string(),
+            );
+            if !limitations_items.iter().any(|s| s.contains("DPAPI")) {
+                limitations_items.push(
+                    "DPAPI-encrypted sign-in tokens may require a 1-time re-login on a brand-new PC".to_string(),
+                );
+            }
+        }
+
+        let mut warnings = vec![PortabilityWarning {
+            code: "uwp_sandbox".to_string(),
+            severity: "high".to_string(),
+            message: "Microsoft Store / MSIX binary under WindowsApps is DRM/TrustedInstaller-protected. CloneBox backs up user data under %LOCALAPPDATA%\\Packages cleanly and recommends reinstalling the app via `winget --source msstore` or Microsoft Store.".to_string(),
+        }];
+        if has_dpapi {
+            warnings.push(PortabilityWarning {
+                code: "dpapi_machine_bound".to_string(),
+                severity: "medium".to_string(),
+                message: "WAM/DPAPI session tokens inside package data may require a one-time sign-in on a new PC.".to_string(),
+            });
+        }
+
+        let relocation_items = cache_paths.clone();
+        let mem_bytes: u64 = memory_items.iter().map(|m| m.size_bytes).sum();
+        let cache_bytes: u64 = cache_paths.iter().map(|c| c.size_bytes).sum();
+        let mut fp = AppFootprint {
+            app_id: app_id.to_string(),
+            app_name,
+            version,
+            icon_base64,
+            install_location: None,
+            runtime_size_bytes: 0,
+            memory_items: std::mem::take(&mut memory_items),
+            cache_paths: std::mem::take(&mut cache_paths),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: mem_bytes.saturating_add(cache_bytes),
+            relocation_items,
+            portability: Some(PortabilityAssessment {
+                warnings,
+                requires_admin: false,
+                has_dpapi,
+                has_services: false,
+                has_com: false,
+                is_uwp: true,
+                has_drivers: false,
+                is_msi_bound: false,
+                portability_tier: "system_bound".to_string(),
+                verdict: Some(PortabilityVerdict {
+                    success_confidence: SuccessConfidence::Medium,
+                    success_range_label: range_label,
+                    recommendation: PortabilityRecommendation::RecommendedWithNotes,
+                    will_work_items,
+                    limitations_items,
+                }),
+            }),
+        };
+        apply_footprint_override(&mut fp, custom_app, override_cfg);
+        return Some(fp);
+    }
 
     let raw_install_location = matched_app
         .map(|a| a.install_location.trim().to_string())
@@ -4239,6 +5168,28 @@ pub fn collect_app_footprint_with_context(
         }
     }
 
+    let home_dir = infer_home_dir_from_roots(roots);
+    let ai_has_agent_dotdir = discover_ai_desktop_extra_layers(
+        &app_name,
+        install_location.as_deref(),
+        home_dir.as_deref(),
+        roots.appdata.as_deref(),
+        roots.localappdata.as_deref(),
+        &mut memory_items,
+        &mut cache_paths,
+        &mut seen_paths,
+    );
+    let ide_has_extra_layers = discover_ide_extra_layers(
+        &app_name,
+        install_location.as_deref(),
+        home_dir.as_deref(),
+        roots.appdata.as_deref(),
+        roots.localappdata.as_deref(),
+        &mut memory_items,
+        &mut cache_paths,
+        &mut seen_paths,
+    );
+
     let mut portability_val = assess_portability_with_recipe(
         install_location.as_deref(),
         primary_exe_path.as_deref(),
@@ -4246,6 +5197,12 @@ pub fn collect_app_footprint_with_context(
         &registry_keys,
         matched_recipe_id,
     );
+    if ai_has_agent_dotdir {
+        apply_ai_agent_verdict_notes(&mut portability_val);
+    }
+    if ide_has_extra_layers {
+        apply_ide_verdict_notes(&mut portability_val);
+    }
 
     let detected_browser_family = super::browsers::detect_browser_family(
         &app_name,
@@ -4301,6 +5258,12 @@ pub fn collect_app_footprint_with_context(
         let mut dummy_mem = fp.memory_items.clone();
         let mut dummy_cache = fp.cache_paths.clone();
         enrich_browser_footprint(bf, &mut dummy_mem, &mut dummy_cache, &mut updated_portability);
+    }
+    if ai_has_agent_dotdir {
+        apply_ai_agent_verdict_notes(&mut updated_portability);
+    }
+    if ide_has_extra_layers {
+        apply_ide_verdict_notes(&mut updated_portability);
     }
     fp.portability = Some(updated_portability);
     Some(fp)
@@ -5211,6 +6174,8 @@ mod tests {
             name: "Developer Dotfiles & Terminal".to_string(),
             description: "Dotfiles".to_string(),
             detected: true,
+            detection_status: "detected".to_string(),
+            detection_note: None,
             version: None,
             root_path: None,
             heavy_dirs: vec![
@@ -5276,5 +6241,293 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&chrom);
+    }
+
+    #[test]
+    fn msstore_app_footprint_uses_packages_data_and_never_copies_windowsapps() {
+        let root = make_temp_test_dir("msstore_fp");
+        let pfn = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm";
+        let pkg = root.join("Local").join("Packages").join(pfn);
+        std::fs::create_dir_all(pkg.join("LocalState")).unwrap();
+        std::fs::create_dir_all(pkg.join("TempState")).unwrap();
+        std::fs::write(pkg.join("LocalState").join("messages.db"), vec![1u8; 512]).unwrap();
+        std::fs::write(pkg.join("TempState").join("tmp.bin"), vec![2u8; 256]).unwrap();
+
+        let roots = DiscoveryRoots {
+            appdata: Some(root.join("Roaming")),
+            localappdata: Some(root.join("Local")),
+            locallow: Some(root.join("LocalLow")),
+            programdata: Some(root.join("ProgramData")),
+            documents: vec![root.join("Documents")],
+            saved_games: Some(root.join("Saved Games")),
+            public_documents: Some(root.join("PublicDocs")),
+            steam_userdata_roots: vec![],
+            common_files_dirs: vec![],
+        };
+        let app = InstalledApp {
+            id: format!("msstore::{}", pfn),
+            name: "WhatsApp".to_string(),
+            version: "2.24.0.0".to_string(),
+            publisher: "WhatsApp Inc.".to_string(),
+            install_location: r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.24.0.0_x64__cv1g1gvanyjgm".to_string(),
+            display_icon: String::new(),
+            icon_base64: None,
+            uninstall_string: None,
+            estimated_size_bytes: 768,
+            install_date: None,
+            category: AppCategory::App,
+            registry_key: Some(format!("APPX\\5319275A.WhatsAppDesktop_2.24.0.0_x64__cv1g1gvanyjgm")),
+            linked_app_ids: vec![],
+            recipe_id: None,
+            app_group: "apps".to_string(),
+            is_running: false,
+            is_custom: false,
+            executable_path: None,
+            protection: None,
+            browser_family: None,
+        };
+
+        let app_id = app.id.clone();
+        let fp = collect_app_footprint_with_context(&app_id, &[app], &[], None, None, &roots)
+            .expect("msstore footprint");
+        assert!(fp.install_location.is_none());
+        assert_eq!(fp.runtime_size_bytes, 0);
+        assert_eq!(fp.memory_items.len(), 1);
+        assert_eq!(fp.memory_items[0].size_bytes, 512);
+        assert_eq!(fp.cache_paths.len(), 1);
+        assert_eq!(fp.cache_paths[0].size_bytes, 256);
+        assert_eq!(fp.total_size_bytes, 768);
+        let port = fp.portability.expect("portability");
+        assert!(port.is_uwp);
+        assert!(port.verdict.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ai_desktop_apps_capture_conversations_rules_scripts_and_separate_crashes() {
+        let home = make_temp_test_dir("ai_desktop_home");
+        let appdata = home.join("AppData").join("Roaming");
+        let localappdata = home.join("AppData").join("Local");
+        let roots = DiscoveryRoots {
+            appdata: Some(appdata.clone()),
+            localappdata: Some(localappdata.clone()),
+            locallow: Some(home.join("AppData").join("LocalLow")),
+            programdata: Some(home.join("ProgramData")),
+            documents: vec![home.join("Documents")],
+            saved_games: None,
+            public_documents: None,
+            steam_userdata_roots: vec![],
+            common_files_dirs: vec![],
+        };
+
+        let write_sz = |p: &Path, len: usize| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![1u8; len]).unwrap();
+        };
+
+        // 1. Antigravity layout
+        write_sz(&home.join(".gemini").join("antigravity").join("conversations").join("c1.pb"), 100);
+        write_sz(&home.join(".gemini").join("antigravity").join("brain").join("plan.md"), 50);
+        write_sz(&home.join(".gemini").join("antigravity").join("conversation_summaries.db"), 200);
+        write_sz(&home.join(".gemini").join("antigravity").join("crashes").join("dump.dmp"), 400);
+        write_sz(&home.join(".gemini").join("config").join("rules.json"), 80);
+        write_sz(&appdata.join("Antigravity").join("app_storage.json"), 60);
+        write_sz(&appdata.join("Antigravity").join("GPUCache").join("index"), 300);
+
+        let ag_app = InstalledApp {
+            id: "antigravity".to_string(),
+            name: "Antigravity".to_string(),
+            version: "1.0.0".to_string(),
+            publisher: "Google".to_string(),
+            install_location: String::new(),
+            display_icon: String::new(),
+            icon_base64: None,
+            uninstall_string: None,
+            estimated_size_bytes: 0,
+            install_date: None,
+            category: AppCategory::App,
+            registry_key: None,
+            linked_app_ids: vec![],
+            recipe_id: None,
+            app_group: "dev".to_string(),
+            is_running: false,
+            is_custom: false,
+            executable_path: None,
+            protection: None,
+            browser_family: None,
+        };
+        let ag_fp = collect_app_footprint_with_context("antigravity", &[ag_app], &[], None, None, &roots)
+            .expect("antigravity footprint");
+        let ag_state = ag_fp
+            .memory_items
+            .iter()
+            .find(|m| m.subkey == "antigravity_agent_state")
+            .expect("antigravity_agent_state memory item");
+        assert_eq!(ag_state.size_bytes, 350); // 100 + 50 + 200, excluding crashes(400)
+        assert!(ag_fp.memory_items.iter().any(|m| m.subkey == "gemini_global_config" && m.size_bytes == 80));
+        assert!(ag_fp.cache_paths.iter().any(|c| c.id == "antigravity_crashes" && c.size_bytes == 400));
+        assert!(ag_fp.portability.as_ref().and_then(|p| p.verdict.as_ref()).is_some_and(|v| v.will_work_items.iter().any(|w| w.contains("MCP configs"))));
+
+        // Ensure zero duplicate memory paths
+        let mut norm_mem = HashSet::new();
+        for m in &ag_fp.memory_items {
+            assert!(norm_mem.insert(normalize_path_lower(Path::new(&m.path))), "duplicate memory path: {}", m.path);
+        }
+
+        // 2. Gemini Desktop layout
+        write_sz(&localappdata.join("Google").join("Gemini").join("Config").join("prefs.json"), 120);
+        write_sz(&localappdata.join("Google").join("Gemini").join("Crashpad").join("c.dmp"), 90);
+        let gemini_app = InstalledApp {
+            id: "gemini-desktop".to_string(),
+            name: "Google Gemini".to_string(),
+            version: "1.0.0".to_string(),
+            publisher: "Google".to_string(),
+            install_location: String::new(),
+            display_icon: String::new(),
+            icon_base64: None,
+            uninstall_string: None,
+            estimated_size_bytes: 0,
+            install_date: None,
+            category: AppCategory::App,
+            registry_key: None,
+            linked_app_ids: vec![],
+            recipe_id: None,
+            app_group: "apps".to_string(),
+            is_running: false,
+            is_custom: false,
+            executable_path: None,
+            protection: None,
+            browser_family: None,
+        };
+        let gem_fp = collect_app_footprint_with_context("gemini-desktop", &[gemini_app], &[], None, None, &roots)
+            .expect("gemini footprint");
+        assert!(gem_fp.memory_items.iter().any(|m| m.subkey == "gemini_desktop_config" && m.size_bytes == 120));
+        assert!(gem_fp.memory_items.iter().any(|m| m.subkey == "gemini_global_config" && m.size_bytes == 80));
+        assert!(gem_fp.cache_paths.iter().any(|c| c.id == "gemini_desktop_crashpad" && c.size_bytes == 90));
+
+        // 3. Claude Desktop (msstore::) captures .claude dir and .claude.json file without WindowsApps
+        write_sz(&home.join(".claude").join("CLAUDE.md"), 75);
+        write_sz(&home.join(".claude.json"), 45);
+        let claude_pfn = "Anthropic.ClaudeDesktop_abc123";
+        write_sz(&localappdata.join("Packages").join(claude_pfn).join("LocalState").join("s.dat"), 30);
+        let claude_id = format!("msstore::{}", claude_pfn);
+        let claude_app = InstalledApp {
+            id: claude_id.clone(),
+            name: "Claude".to_string(),
+            version: "1.0.0".to_string(),
+            publisher: "Anthropic".to_string(),
+            install_location: r"C:\Program Files\WindowsApps\Anthropic.ClaudeDesktop_1.0.0_x64__abc123".to_string(),
+            display_icon: String::new(),
+            icon_base64: None,
+            uninstall_string: None,
+            estimated_size_bytes: 0,
+            install_date: None,
+            category: AppCategory::App,
+            registry_key: Some("APPX\\Anthropic.ClaudeDesktop_1.0.0_x64__abc123".to_string()),
+            linked_app_ids: vec![],
+            recipe_id: None,
+            app_group: "apps".to_string(),
+            is_running: false,
+            is_custom: false,
+            executable_path: None,
+            protection: None,
+            browser_family: None,
+        };
+        let claude_fp = collect_app_footprint_with_context(&claude_id, &[claude_app], &[], None, None, &roots)
+            .expect("claude msstore footprint");
+        assert!(claude_fp.install_location.is_none());
+        assert!(claude_fp.memory_items.iter().any(|m| m.subkey == "uwp_local_state" && m.size_bytes == 30));
+        assert!(claude_fp.memory_items.iter().any(|m| m.subkey == "claude_code_dotdir" && m.size_bytes == 75));
+        assert!(claude_fp.memory_items.iter().any(|m| m.subkey == "claude_code_json" && m.size_bytes == 45));
+
+        // 4. ChatGPT / Codex (msstore::) captures .codex dir without WindowsApps
+        write_sz(&home.join(".codex").join("AGENTS.md"), 65);
+        let gpt_pfn = "OpenAI.ChatGPT-Desktop_xyz987";
+        write_sz(&localappdata.join("Packages").join(gpt_pfn).join("LocalState").join("d.dat"), 20);
+        let gpt_id = format!("msstore::{}", gpt_pfn);
+        let gpt_app = InstalledApp {
+            id: gpt_id.clone(),
+            name: "ChatGPT".to_string(),
+            version: "1.0.0".to_string(),
+            publisher: "OpenAI".to_string(),
+            install_location: r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.0.0_x64__xyz987".to_string(),
+            display_icon: String::new(),
+            icon_base64: None,
+            uninstall_string: None,
+            estimated_size_bytes: 0,
+            install_date: None,
+            category: AppCategory::App,
+            registry_key: Some("APPX\\OpenAI.ChatGPT-Desktop_1.0.0_x64__xyz987".to_string()),
+            linked_app_ids: vec![],
+            recipe_id: None,
+            app_group: "apps".to_string(),
+            is_running: false,
+            is_custom: false,
+            executable_path: None,
+            protection: None,
+            browser_family: None,
+        };
+        let gpt_fp = collect_app_footprint_with_context(&gpt_id, &[gpt_app], &[], None, None, &roots)
+            .expect("chatgpt msstore footprint");
+        assert!(gpt_fp.install_location.is_none());
+        assert!(gpt_fp.memory_items.iter().any(|m| m.subkey == "uwp_local_state" && m.size_bytes == 20));
+        assert!(gpt_fp.memory_items.iter().any(|m| m.subkey == "codex_dotdir" && m.size_bytes == 65));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ide_apps_capture_extensions_plugins_settings_and_caches() {
+        let home = make_temp_test_dir("ide_extra_home");
+        let appdata = home.join("AppData").join("Roaming");
+        let local = home.join("AppData").join("Local");
+        let vscode_ext = home.join(".vscode").join("extensions");
+        let vscode_user = appdata.join("Code").join("User");
+        let pycharm_cfg = appdata.join("JetBrains").join("PyCharm2025.1");
+        let pycharm_cache = local.join("JetBrains").join("PyCharm2025.1");
+        std::fs::create_dir_all(&vscode_ext).unwrap();
+        std::fs::create_dir_all(&vscode_user).unwrap();
+        std::fs::create_dir_all(&pycharm_cfg).unwrap();
+        std::fs::create_dir_all(&pycharm_cache).unwrap();
+        std::fs::write(vscode_ext.join("extensions.json"), b"[]").unwrap();
+        std::fs::write(home.join(".vscode").join("argv.json"), b"{}").unwrap();
+        std::fs::write(vscode_user.join("settings.json"), b"{}").unwrap();
+        std::fs::write(pycharm_cfg.join("options.xml"), b"<xml/>").unwrap();
+        std::fs::write(pycharm_cache.join("index.bin"), vec![1u8; 42]).unwrap();
+
+        let mut mem = Vec::new();
+        let mut cache = Vec::new();
+        let mut seen = HashSet::new();
+        assert!(discover_ide_extra_layers(
+            "Microsoft Visual Studio Code",
+            Some(r"C:\Users\Test\AppData\Local\Programs\Microsoft VS Code"),
+            Some(&home),
+            Some(&appdata),
+            Some(&local),
+            &mut mem,
+            &mut cache,
+            &mut seen,
+        ));
+        assert!(mem.iter().any(|m| m.subkey == "vscode_dotdir" && m.size_bytes == 4));
+        assert!(mem.iter().any(|m| m.subkey == "vscode_user_data" && m.size_bytes == 2));
+
+        let mut jb_mem = Vec::new();
+        let mut jb_cache = Vec::new();
+        let mut jb_seen = HashSet::new();
+        assert!(discover_ide_extra_layers(
+            "PyCharm 2025.1",
+            Some(r"C:\Program Files\JetBrains\PyCharm 2025.1"),
+            Some(&home),
+            Some(&appdata),
+            Some(&local),
+            &mut jb_mem,
+            &mut jb_cache,
+            &mut jb_seen,
+        ));
+        assert!(jb_mem.iter().any(|m| m.subkey == "jetbrains_cfg_pycharm2025.1"));
+        assert!(jb_cache.iter().any(|c| c.id == "jetbrains_cache_pycharm2025.1" && c.size_bytes == 42));
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -30,6 +30,7 @@ import {
   getPortabilityCopyBundle,
   getPortabilityVerdictMeta,
   localizePortabilityWarnings,
+  localizeVerdictItem,
   resolvePortabilityTone,
 } from '@/core/i18n/portabilityMessages';
 import type {
@@ -164,6 +165,7 @@ export const StepLayers: React.FC<StepLayersProps> = ({
   const [newLayerLabel, setNewLayerLabel] = useState('');
   const [newLayerPath, setNewLayerPath] = useState('');
   const [expandedTechByAppId, setExpandedTechByAppId] = useState<Record<string, boolean>>({});
+  const [expandedVerdictByAppId, setExpandedVerdictByAppId] = useState<Record<string, boolean>>({});
   const portCopy = getPortabilityCopyBundle(language);
 
   const toggleSubkey = (appId: string, subkey: string) => {
@@ -711,35 +713,66 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                         {verdict && verdictMeta && (
                           verdict.willWorkItems.length > 0 || verdict.limitationsItems.length > 0
                         ) && (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)]/70 dark:bg-slate-900/50 p-2.5 text-[11px]">
-                            {verdict.willWorkItems.length > 0 && (
-                              <div className="space-y-0.5">
-                                <p className="font-bold text-emerald-700 dark:text-emerald-300">
-                                  {verdictMeta.willWorkTitle}
-                                </p>
-                                <ul className="space-y-0.5 text-[var(--color-muted,#475E7A)]">
-                                  {verdict.willWorkItems.map((item, idx) => (
-                                    <li key={`lv-w-${idx}`} className="flex items-start gap-1">
-                                      <span className="text-emerald-500 shrink-0">✓</span>
-                                      <span>{item}</span>
-                                    </li>
-                                  ))}
-                                </ul>
-                              </div>
-                            )}
-                            {verdict.limitationsItems.length > 0 && (
-                              <div className="space-y-0.5">
-                                <p className="font-bold text-amber-700 dark:text-amber-300">
-                                  {verdictMeta.limitationsTitle}
-                                </p>
-                                <ul className="space-y-0.5 text-[var(--color-muted,#475E7A)]">
-                                  {verdict.limitationsItems.map((item, idx) => (
-                                    <li key={`lv-l-${idx}`} className="flex items-start gap-1">
-                                      <span className="text-amber-500 shrink-0">•</span>
-                                      <span>{item}</span>
-                                    </li>
-                                  ))}
-                                </ul>
+                          <div className="space-y-1.5">
+                            <button
+                              type="button"
+                              aria-expanded={Boolean(expandedVerdictByAppId[fp.appId])}
+                              onClick={() =>
+                                setExpandedVerdictByAppId((prev) => ({
+                                  ...prev,
+                                  [fp.appId]: !prev[fp.appId],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--color-primary,#00A0FF)] hover:underline"
+                            >
+                              <span>
+                                {expandedVerdictByAppId[fp.appId]
+                                  ? language === 'ar'
+                                    ? 'إخفاء تفاصيل النقل'
+                                    : 'Hide transfer details'
+                                  : language === 'ar'
+                                    ? 'عرض تفاصيل النقل التلقائي والملاحظات'
+                                    : 'Show auto-fix & notes'}
+                              </span>
+                              {expandedVerdictByAppId[fp.appId] ? (
+                                <ChevronUp className="w-3 h-3" />
+                              ) : (
+                                <ChevronDown className="w-3 h-3" />
+                              )}
+                            </button>
+
+                            {expandedVerdictByAppId[fp.appId] && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)]/70 dark:bg-slate-900/50 p-2.5 text-[11px]">
+                                {verdict.willWorkItems.length > 0 && (
+                                  <div className="space-y-0.5">
+                                    <p className="font-bold text-emerald-700 dark:text-emerald-300">
+                                      {verdictMeta.willWorkTitle}
+                                    </p>
+                                    <ul className="space-y-0.5 text-[var(--color-muted,#475E7A)]">
+                                      {verdict.willWorkItems.map((item, idx) => (
+                                        <li key={`lv-w-${idx}`} className="flex items-start gap-1">
+                                          <span className="text-emerald-500 shrink-0">✓</span>
+                                          <span>{localizeVerdictItem(item, language)}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
+                                {verdict.limitationsItems.length > 0 && (
+                                  <div className="space-y-0.5">
+                                    <p className="font-bold text-amber-700 dark:text-amber-300">
+                                      {verdictMeta.limitationsTitle}
+                                    </p>
+                                    <ul className="space-y-0.5 text-[var(--color-muted,#475E7A)]">
+                                      {verdict.limitationsItems.map((item, idx) => (
+                                        <li key={`lv-l-${idx}`} className="flex items-start gap-1">
+                                          <span className="text-amber-500 shrink-0">•</span>
+                                          <span>{localizeVerdictItem(item, language)}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>

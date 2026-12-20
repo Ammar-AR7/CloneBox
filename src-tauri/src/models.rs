@@ -262,6 +262,10 @@ pub struct EnvVarEntry {
     pub matched_tokens: Vec<String>,
 }
 
+fn default_detection_status() -> String {
+    "not_detected".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevStack {
@@ -270,6 +274,10 @@ pub struct DevStack {
     pub name: String,
     pub description: String,
     pub detected: bool,
+    #[serde(default = "default_detection_status")]
+    pub detection_status: String, // "detected" | "partial" | "not_detected"
+    #[serde(default)]
+    pub detection_note: Option<String>,
     pub version: Option<String>,
     pub root_path: Option<String>,
     pub heavy_dirs: Vec<HeavyDirInfo>,
@@ -508,6 +516,14 @@ pub struct PackageAppSummary {
     pub original_install_location: Option<String>,
     #[serde(default)]
     pub memory_paths: Vec<MemorySubItem>,
+    #[serde(default)]
+    pub is_store_app: bool,
+    #[serde(default)]
+    pub package_family_name: Option<String>,
+    #[serde(default)]
+    pub winget_hint: Option<String>,
+    #[serde(default)]
+    pub store_product_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -598,6 +614,40 @@ pub struct ExistingAppStatus {
     pub installed_version: Option<String>,
     pub install_location: Option<String>,
     pub is_running: bool,
+    #[serde(default)]
+    pub is_store_app: bool,
+    #[serde(default)]
+    pub package_family_name: Option<String>,
+    #[serde(default)]
+    pub winget_hint: Option<String>,
+    #[serde(default)]
+    pub store_product_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreInstallLogEvent {
+    pub app_id: String,
+    pub line: String,
+    pub stream: String,
+    pub done: bool,
+    #[serde(default)]
+    pub success: Option<bool>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreInstallResult {
+    pub app_id: String,
+    pub success: bool,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    pub command_preview: String,
+    pub output: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -927,6 +977,10 @@ pub struct DriveInfo {
     pub free_bytes: u64,
 }
 
+fn default_update_check_interval_minutes() -> u32 {
+    30
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -942,6 +996,14 @@ pub struct AppSettings {
     pub custom_apps: Vec<CustomAppEntry>,
     #[serde(default)]
     pub app_path_overrides: HashMap<String, AppFootprintOverride>,
+    #[serde(default = "default_true_val")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_update_check_interval_minutes")]
+    pub update_check_interval_minutes: u32,
+    #[serde(default)]
+    pub last_update_check_at: Option<String>,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -969,6 +1031,10 @@ impl Default for AppSettings {
             custom_dev_stacks: Vec::new(),
             custom_apps: Vec::new(),
             app_path_overrides: HashMap::new(),
+            auto_check_updates: true,
+            update_check_interval_minutes: 30,
+            last_update_check_at: None,
+            skipped_update_version: None,
         }
     }
 }

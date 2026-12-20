@@ -39,9 +39,14 @@ import type {
   RestoreConfig,
   RestoreResult,
   SfxBootstrapInfo,
+  StoreInstallLogEvent,
+  StoreInstallResult,
   SystemRestorePointResult,
   UacResumeState,
   UacStatus,
+  UpdateAssetInfo,
+  UpdateCheckResult,
+  UpdateDownloadResult,
   VaultPackageSummary,
   VerifyPackageResult,
 } from '@/types/clonebox';
@@ -302,6 +307,32 @@ export const cloneboxApi = {
   inspectBrowserProfiles: (): Promise<BrowserDiscoveryResult[]> =>
     safeInvoke<BrowserDiscoveryResult[]>('inspect_browser_profiles'),
 
+  // v2.1.0 Auto-Updater (GitHub Releases)
+  checkForUpdates: (): Promise<UpdateCheckResult> =>
+    safeInvoke<UpdateCheckResult>('check_for_updates'),
+
+  downloadUpdateInstaller: (params: {
+    asset: UpdateAssetInfo;
+    launch?: boolean;
+  }): Promise<UpdateDownloadResult> =>
+    safeInvoke<UpdateDownloadResult>('download_update_installer', {
+      asset: params.asset,
+      launch: params.launch ?? true,
+    }),
+
+  runStoreInstallCommand: (params: {
+    appId: string;
+    packageName?: string;
+    storeProductId?: string;
+    wingetHint?: string;
+  }): Promise<StoreInstallResult> =>
+    safeInvoke<StoreInstallResult>('run_store_install_command', {
+      appId: params.appId,
+      packageName: params.packageName,
+      storeProductId: params.storeProductId,
+      wingetHint: params.wingetHint,
+    }),
+
   // Tauri Event Listeners
   onJobProgress: (handler: (event: JobProgressEvent) => void): Promise<() => void> =>
     safeListen<JobProgressEvent>('clonebox://progress', handler),
@@ -311,4 +342,7 @@ export const cloneboxApi = {
 
   onNavigate: (handler: (route: string) => void): Promise<() => void> =>
     safeListen<string>('clonebox://navigate', handler),
+
+  onStoreInstallLog: (handler: (event: StoreInstallLogEvent) => void): Promise<() => void> =>
+    safeListen<StoreInstallLogEvent>('clonebox://store-install-log', handler),
 };

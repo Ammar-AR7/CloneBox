@@ -9,11 +9,11 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-v2.0.0-00A0FF?style=flat-square" alt="Version v2.0.0" />
+    <img src="https://img.shields.io/badge/Version-v2.1.0-00A0FF?style=flat-square" alt="Version v2.1.0" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-00A0FF?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Core-Tauri%20v2%20%2B%20Rust-0E284D?style=flat-square&logo=rust" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20TanStack-00A0FF?style=flat-square&logo=react" alt="React 19 + TanStack" />
-    <img src="https://img.shields.io/badge/Tests-52%20Vitest%20%2B%20134%20Rust%20Pass-10B981?style=flat-square" alt="52 Vitest + 134 Rust Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-58%20Vitest%20%2B%20155%20Rust%20Pass-10B981?style=flat-square" alt="58 Vitest + 155 Rust Tests Passing" />
     <img src="https://img.shields.io/badge/Docs-DOCUMENTATION.md-10B981?style=flat-square" alt="Documentation" />
   </p>
 
@@ -120,9 +120,33 @@
   - **نقطة استعادة Windows (`create_system_restore_point`):** إنشاء اختياري قبل الاستعادة (أو يدوياً من الإعدادات) عبر `Checkpoint-Computer` مع رسائل عربية/إنجليزية لحالات عدم وجود صلاحية مسؤول أو حد الـ 24 ساعة أو تعطيل الخدمة.
   - **لقطات متغيرات البيئة الدائمة (`ENV Snapshots`):** حفظ تلقائي ويدوي في `%LOCALAPPDATA%\CloneBox\env_backups\` بصيغتي **JSON + ملف `.reg` v5.00** للاستعادة المزدوجة في الطوارئ (مع الاحتفاظ بآخر 20 لقطة)، وعارض فروقات (`diff_env_backup`) واستعادة بنقرة واحدة (`restore_env_backup`) مع `WM_SETTINGCHANGE` ومُنقّي/مدمج `PATH` (`deduplicate_and_sanitize_path` / `merge_path_lists`).
 
-> للتفاصيل المعمارية الكاملة ومواصفات الصيغة الثنائية وجدول الـ 56 أمر IPC راجع [**DOCUMENTATION.md**](DOCUMENTATION.md).
+### 5. جديد `v2.1.0`: أتمتة Flutter الكاملة، الكشف الثلاثي الصارم، الواجهة الهادئة، التحديثات التلقائية، وتطبيقات المتجر
+- **أتمتة بيئة Flutter الكاملة + إصلاح Rust وPython وPHP/.NET/Java (`archive/contracts.rs` + `tokens.rs`):**
+  - `repair_flutter_ecosystem`: يكتشف تلقائياً `FLUTTER_ROOT` و`ANDROID_HOME`/`ANDROID_SDK_ROOT` و`JAVA_HOME` (مع بديل Android Studio `jbr`) و`PUB_CACHE` و`GRADLE_USER_HOME` و`ANDROID_USER_HOME` و`CHROME_EXECUTABLE`، ويحدّث `HKCU\Environment` و`PATH` (منقّى مع `WM_SETTINGCHANGE`)، وينفّذ `git config --global --add safe.directory` لتفادي خطأ `dubious ownership` بعد الفورمات، وأوامر `flutter config --android-sdk/--jdk-dir/--android-studio-dir`، ويتحقق من `licenses/` دون تزييف.
+  - **`flutter doctor -v` المدمج:** يحلّل `smoke_check_flutter_doctor` مخرجات الفحص إلى نتائج `SmokeTestCheckResult` قابلة للإصلاح التلقائي.
+  - **`repair_rust_ecosystem` و`repair_python_venv_launchers`:** إصلاح تلقائي لـ `CARGO_HOME`/`RUSTUP_HOME`/`PATH` وعقود VS COM/SDK، وترقيع ترويسات `#!` داخل `Scripts\*.exe` في بيئات Python venv.
+  - **مُعيدو كتابة جدد في `tokens.rs`:** `local.properties` (بترميز Java `.properties` الهارب)، `.flutter_settings`، `php.ini`، `NuGet.Config`، وMaven `settings.xml`.
+- **الكشف الثلاثي الصارم للبيئات الـ 21 (`discovery/recipes.rs` — صفر إيجابيات كاذبة):**
+  - يفصل كل وصفة بدقة إلى **`detected`** (SDK/CLI حقيقي موجود فعلاً)، أو **`partial`** (ملفات متبقية/ناقصة فقط مثل `.android\debug.keystore` بدون Android SDK مع ملاحظة `detectionNote` واضحة)، أو **`not_detected`**.
+- **واجهة بيئات التطوير الهادئة، نافذة التفاصيل، ودليل + برومبت AI (`DevStacksGrid` + `DevStackDetailsModal`):**
+  - بطاقات مدمجة ومريحة بشارة حالة واحدة فقط، وصف عربي مختصر من سطر واحد، إخفاء صفوف `0 بايت`، وفلتر **`ملفات متبقية (ناقصة)`** مستقل عن **`مكتشفة`**.
+  - نافذة **`DevStackDetailsModal`** تعرض شريط قائمة فحص Flutter الكاملة، وخطوات PowerShell قابلة للنسخ، وزر **«نسخ برومبت للذكاء الاصطناعي»** (متاح أيضاً داخل `Step4Execution` عند فشل أي اختبار دخان).
+- **تمرير موحّد وكثافة عرض أعلى بـ 1.5× في جدول البرامج (`InstalledAppsTable.tsx`):**
+  - إزالة حاوية التمرير الداخلية المزدوجة وربط `useVirtualizer` مباشرةً بالتمرير الرئيسي `#clonebox-main-scroll` مع ترويسة ثابتة (`sticky`) وصفوف مدمجة بارتفاع ~`62px` لعرض قرابة 1.5× عدد البرامج في نفس المساحة.
+- **فاحص التحديثات التلقائي الاختياري من GitHub (`src-tauri/src/updater.rs`):**
+  - فحص دوري بالخلفية لإصدارات `Ammar-AR7/CloneBox` (الافتراضي كل `30` دقيقة، قابل للتخصيص `15–1440` دقيقة أو التعطيل من الإعدادات)، عبر `curl.exe` المدمج في Windows بدون مكتبات إضافية، مع **التحقق من `SHA-256`** قبل تشغيل المثبّت، وشريط علوي رشيق + Toast + إشعار سطح مكتب.
+- **اكتشاف وتثبيت تطبيقات Microsoft Store / MSIX / UWP بأمان (`discovery/store_apps.rs` + `run_store_install_command`):**
+  - رصد تلقائي عبر `Get-AppxPackage` مع دمج ومنع تكرار في المستكشف، وفصل نظيف لبيانات المستخدم تحت `%LOCALAPPDATA%\Packages\<PFN>` (**الذاكرة:** `LocalState`/`RoamingState`/`LocalCache`/`Settings` مقابل **الكاش:** `AC`/`TempState`/`INetCache`)، دون المساس بصلاحيات `TrustedInstaller` أو `WindowsApps` DRM.
+  - أثناء الاستعادة (`Step3Preflight.tsx`)، يُفحص وجود تطبيقات المتجر تلقائياً: إذا كان مثبّتاً تُستعاد بياناته وإعداداته فقط، وإذا كان غير مثبّت تظهر بطاقة **«تثبيت تلقائي الآن (`winget`)»** مع كونسول مخرجات حي (`clonebox://store-install-log`) وأمر آمن قابل للنسخ وإعادة فحص تلقائية عند النجاح.
+- **التغطية العميقة لبرامج الذكاء الاصطناعي والـ IDEs وإضافاتها (`discovery/footprint.rs`):**
+  - **`discover_ai_desktop_extra_layers`:** يلتقط المحادثات، `brain`، القواعد، السكربتات، المهارات، وإعدادات الـ MCP لـ **Antigravity** (`.gemini\antigravity` مع فصل `crashes/` ككاش + `.gemini\config` + `%APPDATA%\Antigravity`)، و**Gemini Desktop** (`%APPDATA%\Gemini` + `%LOCALAPPDATA%\Google\Gemini\Config` + `.gemini\config`)، و**Claude Desktop / Code** (`.claude` + `.claude.json` + `%APPDATA%\Claude`)، و**ChatGPT / Codex** (`.codex` + `ChatGPT`/`OpenAI`)، و**Cursor / Windsurf / Ollama / LM Studio** (شاملة نسخ Microsoft Store!).
+  - **`discover_ide_extra_layers`:** عند اختيار أي IDE من جدول البرامج المثبتة يلتقط تلقائياً الإضافات والإعدادات واختصارات المفاتيح و`snippets` و`mcp.json` لـ **VS Code / Insiders / VSCodium** (`.vscode` + `Code\User`)، و**Antigravity IDE** (`.antigravity`)، و**JetBrains** (`PyCharm`/`IntelliJ`/`WebStorm`/`CLion`/`Rider`/`GoLand`/`PhpStorm`/`DataGrip`/`RustRover`/`RubyMine`)، و**Android Studio**، و**Zed**، و**Sublime Text**.
+- **درع حماية مفاتيح الريجستري (`is_safe_delete_registry_key` في `safety.rs` و`mover.rs`):**
+  - يحجب الحذف النظيف لأي مفتاح ريجستري نظامي أو مشترك حساس (جذور `HKLM`/`HKCU`/`SOFTWARE`/`Classes`/`Services`/`Control`/`Environment`/`Microsoft\Windows` — مع السماح فقط بمفاتيح البرامج المحددة مثل `Uninstall\<App>`) برمز `[SYSTEM_PROTECTED_APP] [UNSAFE_REGISTRY_KEY]`.
 
-> **سجل الاختبارات المُتحقَّق منها (`v2.0.0`):** `52` اختبار Vitest عبر `10` ملفات (بما فيها `src/__tests__/v200.features.test.tsx`) + `134` اختبار Rust (`125` اختبار وحدة في `clonebox_lib` + `9` محاكاة E2E معزولة في `simulation_e2e` شاملة `sim_9_v200_contracts_browsers_sparse_and_purge_shield` واختبار استعادة الملفات المفردة `.gitconfig` كملفات وليس مجلدات) مع اجتياز `npx tsc --noEmit` و`npm run build` بصفر أخطاء.
+> للتفاصيل المعمارية الكاملة ومواصفات الصيغة الثنائية وجدول الـ 59 أمر IPC راجع [**DOCUMENTATION.md**](DOCUMENTATION.md).
+
+> **سجل الاختبارات المُتحقَّق منها في `v2.1.0`:** **`213`** اختباراً ناجحاً بصفر أخطاء وصفر تحذيرات (`58` اختبار Vitest عبر `11` ملفاً + `155` اختبار Rust = `145` اختبار وحدة في `clonebox_lib` + `1` اختبار `clonebox` + `9` محاكاة E2E معزولة في `simulation_e2e`) مع اجتياز `npx tsc --noEmit` و`npm run build` و`cargo test --offline`.
 
 ---
 

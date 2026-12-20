@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Compass,
   Cpu,
+  Download,
   FileCheck2,
   FolderOpen,
   FolderPlus,
@@ -34,7 +35,7 @@ import { useUIStore } from '@/core/store/useUIStore';
 import { APP_VERSION } from '@/core/i18n/translations';
 import { useJobStore } from '@/core/store/useJobStore';
 import { useTourStore } from '@/features/tour';
-import type { AppSettings, EnvDiffEntry } from '@/types/clonebox';
+import type { AppSettings, EnvDiffEntry, UpdateCheckResult } from '@/types/clonebox';
 
 const DEFAULT_FALLBACK_SETTINGS: AppSettings = {
   vaultDir: 'C:\\CloneBoxVault',
@@ -77,6 +78,74 @@ export const EngineIntegrationPanel: React.FC = () => {
   const [diffSnapshotId, setDiffSnapshotId] = useState<string | null>(null);
   const [diffEntries, setDiffEntries] = useState<EnvDiffEntry[] | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+
+  const handleCheckUpdatesNow = async () => {
+    if (typeof cloneboxApi.checkForUpdates !== 'function') return;
+    setCheckingUpdates(true);
+    try {
+      const res = await cloneboxApi.checkForUpdates();
+      setUpdateResult(res);
+      updateDraft({ lastUpdateCheckAt: res.checkedAt });
+      if (res.updateAvailable) {
+        useJobStore.getState().setAvailableUpdate(res);
+      }
+      addToast({
+        title: res.error
+          ? isRtl
+            ? 'تعذر فحص التحديثات'
+            : 'Update Check Failed'
+          : res.updateAvailable
+            ? isRtl
+              ? `تحديث جديد متوفر: v${res.latestVersion}`
+              : `Update Available: v${res.latestVersion}`
+            : isRtl
+              ? 'أنت تستخدم أحدث إصدار'
+              : 'You are up to date',
+        description: res.error || (res.updateAvailable ? res.releaseName : `v${res.currentVersion}`),
+        variant: res.error ? 'warning' : res.updateAvailable ? 'info' : 'success',
+      });
+    } catch (err) {
+      addToast({
+        title: isRtl ? 'تعذر فحص التحديثات' : 'Update Check Failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const handleDownloadSettingsUpdate = async () => {
+    if (!updateResult?.preferredAsset || typeof cloneboxApi.downloadUpdateInstaller !== 'function') {
+      if (updateResult?.releaseUrl) {
+        window.open(updateResult.releaseUrl, '_blank', 'noopener,noreferrer');
+      }
+      return;
+    }
+    setDownloadingUpdate(true);
+    try {
+      const dl = await cloneboxApi.downloadUpdateInstaller({
+        asset: updateResult.preferredAsset,
+        launch: true,
+      });
+      addToast({
+        title: isRtl ? 'تم تحميل التحديث بنجاح' : 'Update Downloaded',
+        description: dl.filePath,
+        variant: 'success',
+      });
+    } catch (err) {
+      addToast({
+        title: isRtl ? 'فشل تحميل التحديث' : 'Update Download Failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setDownloadingUpdate(false);
+    }
+  };
 
   // ENV Backups Query
   const {
@@ -986,6 +1055,140 @@ export const EngineIntegrationPanel: React.FC = () => {
                 </div>
               );
             })}
+          </div>
+        )}
+      </Card>
+
+      {/* Auto-Update Checker (GitHub Releases) */}
+      <Card data-testid="settings-auto-update-card" className="p-4 sm:p-5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#00A0FF]/12 border border-[#00A0FF]/25 flex items-center justify-center text-[var(--color-primary,#00A0FF)] shrink-0">
+              <Download className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold text-[var(--color-title,#0E284D)] truncate">
+                {isRtl
+                  ? 'التحديثات التلقائية (GitHub Releases)'
+                  : 'Automatic Updates (GitHub Releases)'}
+              </h3>
+              <p className="text-xs text-[var(--color-muted,#475E7A)]">
+                {isRtl
+                  ? 'يفحص مستودع Ammar-AR7/CloneBox في الخلفية وينبّهك عند صدور نسخة جديدة.'
+                  : 'Silently checks Ammar-AR7/CloneBox releases and notifies you when a new version is available.'}
+              </p>
+            </div>
+          </div>
+
+          <Button
+            variant="primary"
+            size="sm"
+            data-testid="check-updates-now-btn"
+            loading={checkingUpdates}
+            onClick={() => void handleCheckUpdatesNow()}
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>{isRtl ? 'فحص التحديثات الآن' : 'Check for Updates Now'}</span>
+          </Button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+          <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40">
+            <Switch
+              checked={draft.autoCheckUpdates !== false}
+              onChange={(val) => updateDraft({ autoCheckUpdates: val })}
+              label={isRtl ? 'تفعيل الفحص التلقائي عن التحديثات' : 'Enable automatic update checks'}
+              description={
+                draft.lastUpdateCheckAt
+                  ? isRtl
+                    ? `آخر فحص: ${draft.lastUpdateCheckAt}`
+                    : `Last checked: ${draft.lastUpdateCheckAt}`
+                  : isRtl
+                    ? 'لم يتم إجراء فحص يدوي بعد'
+                    : 'Not checked yet'
+              }
+            />
+          </div>
+
+          <div className="p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40 flex flex-col justify-center gap-1.5">
+            <label className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+              {isRtl ? 'فترة الفحص التلقائي' : 'Check interval'}
+            </label>
+            <select
+              value={draft.updateCheckIntervalMinutes ?? 30}
+              onChange={(e) =>
+                updateDraft({ updateCheckIntervalMinutes: Number(e.target.value) })
+              }
+              disabled={draft.autoCheckUpdates === false}
+              className="h-9 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] px-3 text-xs font-semibold text-[var(--color-title,#0E284D)] disabled:opacity-50"
+            >
+              <option value={15}>{isRtl ? 'كل 15 دقيقة' : 'Every 15 minutes'}</option>
+              <option value={30}>{isRtl ? 'كل 30 دقيقة (الافتراضي)' : 'Every 30 minutes (default)'}</option>
+              <option value={60}>{isRtl ? 'كل ساعة' : 'Every hour'}</option>
+              <option value={360}>{isRtl ? 'كل 6 ساعات' : 'Every 6 hours'}</option>
+              <option value={1440}>{isRtl ? 'يومياً' : 'Daily'}</option>
+            </select>
+          </div>
+        </div>
+
+        {updateResult && (
+          <div
+            data-testid="settings-update-result"
+            className={`rounded-xl border p-3.5 space-y-2 text-xs ${
+              updateResult.error
+                ? 'border-amber-500/35 bg-amber-500/10'
+                : updateResult.updateAvailable
+                  ? 'border-[#00A0FF]/40 bg-[#00A0FF]/[0.07]'
+                  : 'border-emerald-500/35 bg-emerald-500/10'
+            }`}
+          >
+            {updateResult.error ? (
+              <p className="font-semibold text-amber-800 dark:text-amber-200">
+                {updateResult.error}
+              </p>
+            ) : updateResult.updateAvailable ? (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Badge variant="primary">v{updateResult.latestVersion}</Badge>
+                    <span className="font-bold text-[var(--color-title,#0E284D)]">
+                      {updateResult.releaseName}
+                    </span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={downloadingUpdate}
+                    onClick={() => void handleDownloadSettingsUpdate()}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {updateResult.preferredAsset
+                        ? isRtl
+                          ? 'تحميل وتثبيت'
+                          : 'Download & Install'
+                        : isRtl
+                          ? 'فتح صفحة الإصدار'
+                          : 'Open Release'}
+                    </span>
+                  </Button>
+                </div>
+                {updateResult.releaseNotes && (
+                  <pre className="text-[11px] font-mono whitespace-pre-wrap break-words max-h-32 overflow-y-auto bg-[var(--surface-card,#FFFFFF)]/70 dark:bg-slate-900/50 rounded-lg p-2 text-[var(--color-muted,#475E7A)]">
+                    {updateResult.releaseNotes}
+                  </pre>
+                )}
+              </>
+            ) : (
+              <div className="flex items-center gap-2 font-semibold text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>
+                  {isRtl
+                    ? `أنت تستخدم أحدث إصدار (v${updateResult.currentVersion})`
+                    : `CloneBox is up to date (v${updateResult.currentVersion})`}
+                </span>
+              </div>
+            )}
           </div>
         )}
       </Card>

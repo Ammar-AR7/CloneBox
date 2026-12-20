@@ -1,11 +1,11 @@
-# 📘 CloneBox Technical & User Documentation (التوثيق الشامل لمشروع CloneBox — v2.0.0)
+# 📘 CloneBox v2.1.0 Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
 
 <div align="center">
   <img src="docs/images/clonebox-hero-banner.jpg" alt="CloneBox Hero Banner" width="100%" />
 </div>
 
 > **توثيق مزدوج المستوى (Dual-Layer Documentation):**  
-> يشرح هذا الدليل **كل ميزة في CloneBox بلغة عربية/إنجليزية مبسطة** تناسب أي مستخدم، متبوعةً بـ **المواصفات التقنية الكاملة** (البنية المعمارية، أوامر IPC الـ 56، صيغة الملفات الثنائية `.clonebox`، عقود النظام `OS Contracts`، محرك المتصفحات، الفك والحذف `NTFS Sparse`، ودرع الحذف النظيف وشبكة أمان `ENV`) للمبرمجين ووكلاء الذكاء الاصطناعي.
+> يشرح هذا الدليل **كل ميزة في CloneBox بلغة عربية/إنجليزية مبسطة** تناسب أي مستخدم، متبوعةً بـ **المواصفات التقنية الكاملة** (البنية المعمارية، أوامر IPC الـ 59، صيغة الملفات الثنائية `.clonebox`، أتمتة Flutter/Rust الكاملة، الكشف الثلاثي الصارم، فاحص التحديثات الآمن، تطبيقات المتجر والتثبيت عبر `winget`، التغطية العميقة لبرامج الذكاء الاصطناعي والـ IDEs، `NTFS Sparse`، ودرع الحذف النظيف للنظام والريجستري وشبكة أمان `ENV`) للمبرمجين ووكلاء الذكاء الاصطناعي.
 
 - [🖼️ شعار النظام ومخطط المميزات (Features Showcase)](docs/images/clonebox-features-showcase.jpg)
 - [🖼️ الغلاف التعريفي (Hero Banner)](docs/images/clonebox-hero-banner.jpg)
@@ -21,54 +21,59 @@ e:\Projects\Desktop\CloneBox
 ├── src-tauri/                         # نواة Rust وخدمات Windows الأصلية
 │   ├── Cargo.toml                     # clonebox_lib + clonebox + clonebox-sfx-stub
 │   └── src/
-│       ├── main.rs                    # التهيئة، Single Instance (127.0.0.1:47839 + انتظار UAC Resume)، System Tray، 56 أمر IPC
-│       ├── lib.rs                     # تصدير الوحدات الأساسية (بما فيها pub mod safety)
-│       ├── models.rs                  # النماذج المشتركة (PortabilityVerdict, ArchiveCleanupMode, PackageManifest v2...)
+│       ├── main.rs                    # التهيئة، Single Instance (127.0.0.1:47839 + انتظار UAC Resume)، System Tray، 59 أمر IPC
+│       ├── lib.rs                     # تصدير الوحدات الأساسية (pub mod safety, pub mod updater...)
+│       ├── models.rs                  # النماذج المشتركة (DevStack 3-state detection, AppSettings update prefs, PortabilityVerdict...)
 │       ├── safety.rs                  # درع الحذف النظيف، Restore Point، لقطات ENV الدائمة (.json + .reg v5.00)، ومنقّي PATH
+│       ├── updater.rs                 # فاحص التحديثات التلقائي (GitHub Releases + curl.exe + تحقق SHA-256)
 │       ├── desktop.rs                 # Win32: ITaskbarList3, UAC, File Association, WinRT Toast, Single-Instance
 │       ├── process_guard.rs           # Toolhelp32 + Windows Restart Manager + إغلاق العمليات المقفولة
 │       ├── mover.rs                   # نقل الأقراص + إنفاذ Clean Purge Shield + launch_official_uninstaller + نسخ ENV التلقائي
-│       ├── vault.rs                   # فهرسة الخزنة (بما في ذلك مجلدات المثبّت الفرعية وحزم oversizeSfx)، السجل JSON/CSV، الإعدادات
+│       ├── vault.rs                   # فهرسة الخزنة، السجل JSON/CSV، الإعدادات (مع ضبط مدة فحص التحديثات 15..=1440 دقيقة)
 │       ├── bin/clonebox_sfx_stub.rs   # مشغل التثبيت الذاتي المستقل (CBXSFX01) + وضع .clonebox المرافق (companion)
 │       ├── discovery/                 # محرك الاكتشاف الذكي
+│       │   ├── mod.rs                 # دمج ومنع تكرار تطبيقات Win32 + Microsoft Store / MSIX في الفهرس الموحد
 │       │   ├── cache.rs               # كاش الفهرس والبصمات على القرص + توقيع التحديثات (catalog_cache.json)
 │       │   ├── games_db.rs            # قاعدة بيانات محلية لحفظ الألعاب الشائعة ومساراتها
 │       │   ├── registry.rs            # مسح Uninstall (HKLM/WOW6432Node/HKCU) + ربط protection وbrowser_family
+│       │   ├── store_apps.rs          # اكتشاف تطبيقات Microsoft Store / MSIX / UWP (Get-AppxPackage + Packages data layers)
 │       │   ├── browsers.rs            # اكتشاف والتحقق من بروفايلات Chrome/Edge/Brave/Opera/Vivaldi/Firefox (NSS vs v10/v20)
 │       │   ├── icons.rs               # استخراج الأيقونات بدقة تصل إلى 96×96 RGBA PNG
-│       │   ├── recipes.rs             # 21 وصفة + VS Setup COM + PortabilityVerdict الصادق + .vsconfig + wsl_export_hint
-│       │   └── footprint.rs           # البصمة العميقة + إثراء بروفايلات المتصفحات + إصلاح key4.db (ليس DPAPI)
+│       │   ├── recipes.rs             # 21 وصفة + الكشف الثلاثي الصارم (detected/partial/not_detected) + VS Setup COM + Verdict
+│       │   └── footprint.rs           # البصمة العميقة + مسار msstore:: الآمن + المتصفحات + إصلاح key4.db
 │       └── archive/                   # محرك صيغة .clonebox
 │           ├── format.rs              # CLONEBX1 + NTFS Sparse (FSCTL_SET_SPARSE/ZERO_DATA @ 64 KiB) + AES-256-GCM + SHA-256
-│           ├── contracts.rs           # استعادة عقود النظام (COM x64/x86، Dual Registry، KitsRoot10)، Auto-Repair، وSmoke Tests
-│           ├── tokens.rs              # ترميز UTF-8/UTF-16 LE + إعادة كتابة .android/avd/*.ini وpyvenv.cfg وextensions.json
+│           ├── contracts.rs           # أتمتة Flutter/Rust الكاملة، python venv patcher، COM/Dual-Registry، Auto-Repair، وflutter doctor -v
+│           ├── tokens.rs              # إعادة كتابة .android/avd/*.ini، pyvenv.cfg، extensions.json، local.properties، .flutter_settings، php.ini، NuGet.Config، settings.xml
 │           ├── packer.rs              # بث FILE_CHUNK/SYMLINK + osContracts + browserProfiles + مرفق Passwords.csv المشفر
 │           ├── mod.rs                 # أوامر التغليف ومقدّر الضغط + auto_repair_os_contracts + run_smoke_tests
 │           ├── editor.rs              # التعديل التدريجي على الحزم (edit_package_bundle) دون إعادة تغليف كاملة
-│           ├── restorer.rs            # 4 أوضاع فك + ArchiveCleanupMode (Delete/Sparse) + تطبيق العقود والتحقق من المتصفحات
+│           ├── restorer.rs            # 4 أوضاع فك + ArchiveCleanupMode + تشغيل auto_repair_os_contracts_with_roots تلقائياً
 │           ├── verifier.rs            # التحقق من سلامة كل كتلة (SHA-256 & AES-GCM Tag)
 │           └── sfx.rs                 # بناء .exe + سقف 3_800_000_000 بايت + package.ico / desktop.ini + find_companion_clonebox
 │
 └── src/                               # واجهة المستخدم (React 19 + Vite 8 + TanStack + Tailwind CSS)
     ├── __tests__/v200.features.test.tsx # اختبارات Vitest لميزات v2.0.0 (6 اختبارات)
+    ├── __tests__/v210.features.test.tsx # اختبارات Vitest لميزات v2.1.0 (5 اختبارات)
+    ├── App.tsx                        # UpdateCheckerBridge (فحص دوري بالخلفية وإشعارات سطح المكتب)
     ├── vite-env.d.ts                  # تعريف __APP_VERSION__ المحقون من package.json عبر Vite
-    ├── components/layout/AppShell.tsx # الشريط العلوي والقائمة الجانبية الثابتة + التمرير المستقل + CloneBox v{APP_VERSION}
+    ├── components/layout/AppShell.tsx # القائمة الثابتة + التمرير الموحد + شريط التحديث العلوي الرشيق
     ├── core/
-    │   ├── i18n/translations.ts       # التعريب الكامل (العربية RTL / الإنجليزية LTR) + APP_VERSION الديناميكي
-    │   ├── i18n/portabilityMessages.ts # ترجمة تنبيهات القابلية للنقل + شارات PortabilityVerdict والرموز الجديدة
-    │   ├── ipc/cloneboxApi.ts         # عميل Type-Safe لكافة أوامر Tauri الـ 56 والمستمعات
+    │   ├── i18n/translations.ts       # التعريب الكامل (العربية RTL / الإنجليزية LTR) + APP_VERSION (2.1.0)
+    │   ├── i18n/portabilityMessages.ts # أوصاف الوصفات الـ 21 + buildManualGuideAndAiPrompt + شارة الحالة الواحدة
+    │   ├── ipc/cloneboxApi.ts         # عميل Type-Safe لكافة أوامر Tauri الـ 59 والمستمعات
     │   ├── router/router.tsx          # المسارات الستة (/، /pack، /restore، /vault، /mover، /settings)
-    │   └── store/                     # useUIStore (الألوان، التباين WCAG، الخطوط) + useJobStore
+    │   └── store/                     # useUIStore + useJobStore (availableUpdate / updateDismissed)
     ├── shared/ui/
     │   ├── PlainTechHint.tsx          # مكون "ببساطة + تفاصيل تقنية قابلة للطي" الموحد في كل الشاشات
     │   └── ...                        # Button, Card, Badge, Modal, Switch, Input, ProgressBar, ToastContainer
     └── features/
-        ├── explorer/                  # المستكشف، الفلاتر الذكية، الأيقونات عالية الدقة، وشارات PortabilityVerdict
+        ├── explorer/                  # DevStacksGrid الهادئ، DevStackDetailsModal، فلتر partial، InstalledAppsTable المدمج
         ├── pack/                      # معالج التغليف (PortabilityVerdict + بروفايلات المتصفح + Passwords.csv + أمان)
-        ├── restore/                   # Runtime-First Step 2 + Step 3 (ArchiveCleanupMode/Safety) + Step 4 (Smoke/Browser)
+        ├── restore/                   # Runtime-First Step 2 + Step 3 (ArchiveCleanupMode) + Step 4 (Smoke/AI Prompt/Browser)
         ├── vault/                     # خزنة الحزم وفحص السلامة وتصدير .exe
         ├── mover/                     # ناقل الأقراص + Clean Purge Shield (إخفاء/قفل + المزيل الرسمي)
-        ├── settings/                  # الهوية البصرية + لوحة System Safety Net (Restore Point + ENV Snapshots/Diff)
+        ├── settings/                  # الهوية البصرية + System Safety Net + بطاقة التحديثات التلقائية (GitHub Releases)
         └── tour/                      # الجولة الإرشادية التفاعلية (Spotlight + Welcome Prompt + Simple Guide Modal)
 ```
 
@@ -185,7 +190,7 @@ e:\Projects\Desktop\CloneBox
   - `sourceMachineFingerprint: Option<String>` — بصمة الجهاز المصدر (`MachineGuid` + اسم المستخدم من `HKLM\SOFTWARE\Microsoft\Cryptography`) للتمييز الصادق بين نفس الجهاز وجهاز جديد دون لمس مفاتيح DPAPI.
   - `vsconfigJson: Option<String>` — إعدادات Visual Studio Workloads التلقائية.
   - `verdict: Option<PortabilityVerdict>` على `PortabilityAssessment` (`successConfidence`, `successRangeLabel`, `recommendation`, `willWorkItems`, `limitationsItems`).
-- **إعادة كتابة ملفات التهيئة الحساسة (`archive/tokens.rs`):** توكنة وفك توكنة وإعادة كتابة آمنة لكلٍ من `.android\avd\*.ini` (`path=`, `path.rel=`)، و`pyvenv.cfg` (`home`, `executable`, `command`)، وVS Code / Cursor `extensions.json` (`location.path`, `location.fsPath`, `location.external` مع ترميز `file:///`) مع استبعاد Firefox `extensions.json`.
+- **إعادة كتابة ملفات التهيئة الحساسة (`archive/tokens.rs`):** توكنة وفك توكنة وإعادة كتابة آمنة لكلٍ من `.android\avd\*.ini` (`path=`, `path.rel=`)، و`pyvenv.cfg` (`home`, `executable`, `command`)، وVS Code / Cursor `extensions.json` (`location.path`, `location.fsPath`, `location.external` مع ترميز `file:///`) مع استبعاد Firefox `extensions.json`، إضافةً لإضافات `v2.1.0`: `local.properties` (بترميز Java `.properties` الهارب)، و`.flutter_settings`، و`php.ini`، و`NuGet.Config`، وMaven `settings.xml`.
 - **آلية الفك والحذف التدريجي (`ArchiveCleanupMode` & `NTFS/ReFS Sparse` — `archive/format.rs`):**
   - `keep`: الاحتفاظ بالأرشيف (افتراضي).
   - `delete_after_success`: حذف ملف `.clonebox` فقط بعد نجاح الفك والتحقق الكامل دون `Rollback` (يُتخطى للـ `.exe` SFX النشط).
@@ -207,19 +212,28 @@ e:\Projects\Desktop\CloneBox
   - عند تجاوز هذا الحد (أو اختيار وضع `installer_folder`)، يُنتج المحرك مجلداً `<PackageName>/` مزوداً بأيقونة الحزمة (`package.ico` + `desktop.ini` بسمات Win32 `HIDDEN | SYSTEM` والمجلد `READONLY` عبر `apply_folder_icon_and_desktop_ini`) ويحتوي على `<PackageName>-Setup.exe` الخفيف + `<PackageName>.clonebox` (مع `visual_studio.vsconfig` عند تغليف Visual Studio).
   - يبحث `clonebox_sfx_stub.rs` و`main.rs` عن الملف المرافق (`find_companion_clonebox`) ليطلق CloneBox المثبّت على معالج الاستعادة أو يشغّل واجهة `CloneBox Setup` المستقلة مباشرةً، كما تتعرف `vault.rs` على مجلدات المثبّت الفرعية (`isInstallerFolder: true`) والحزم المتضخمة (`oversizeSfx: true`) وتتيح تحويلها بالبث المباشر دون إعادة ضغط عبر `convert_package_to_installer_folder`.
 
-### د. مرجع أوامر Tauri IPC والأحداث (56 Command + 3 Events)
+- **معمارية `v2.1.0` (Flutter/Rust Automation، الكشف الثلاثي، التحديثات التلقائية، وتطبيقات المتجر):**
+  - **أتمتة بيئات التطوير (`archive/contracts.rs`):** تضيف `repair_flutter_ecosystem` و`smoke_check_flutter_doctor` (تحليل `flutter doctor -v` مع مهلة 25 ثانية وكتم التحليلات) و`repair_rust_ecosystem` و`repair_python_venv_launchers` (ترقيع ترويسة `#!` في `Scripts\*.exe`) ضمن `auto_repair_os_contracts_with_roots` الذي يُستدعى تلقائياً بعد الاستعادة عند تفعيل `apply_os_contracts` دون إسقاط الاستعادة عند فشل أوامر HKLM/CLI الاختيارية.
+  - **الكشف الثلاثي الصارم (`discovery/recipes.rs`):** حقول `detection_status` (`"detected" | "partial" | "not_detected"`) و`detection_note` على `DevStack`؛ لا تُعلَّم أي وصفة كـ `detected` إلا عند وجود SDK/CLI فعلي حقيقي، بينما تُفرز بقايا الكاش/الإعدادات كـ `partial` (ولم يعد `dart` وحده يُحتسب كـ Flutter، ولا يربط `apply_dynamic_android_studio_links` سوى البيئات المكتشفة فعلياً).
+  - **فاحص التحديثات الآمن (`src-tauri/src/updater.rs`):** يستدعي `curl.exe` بنافذة مخفية (`CREATE_NO_WINDOW`) لفحص `https://api.github.com/repos/Ammar-AR7/CloneBox/releases/latest` (على `spawn_blocking`)، ويختار المثبّت المفضّل (`x64-setup.exe` ← `*-setup.exe` ← `.exe` ← `.msi`)، ويفرض قائمة HTTPS موثوقة (`github.com/` و`objects.githubusercontent.com/`) مع حذف الملف تلقائياً عند عدم تطابق `SHA-256`.
+  - **اكتشاف وتثبيت تطبيقات Microsoft Store / MSIX / UWP (`discovery/store_apps.rs` + `run_store_install_command`):** يستدعي `Get-AppxPackage` بنافذة مخفية (مهلة 12 ثانية)، ويقرأ `AppxManifest.xml` بوضع القراءة فقط، ويدمج التطبيقات بدون تكرار في الفهرس (`id = "msstore::<PFN>"`)، ويعزل بيانات المستخدم تحت `%LOCALAPPDATA%\Packages\<PFN>` مع `install_location = None` و`runtime_size_bytes = 0` لتجنّب المساس بـ `WindowsApps`/`TrustedInstaller` DRM تماماً. يحفظ `PackageAppSummary` حقول `isStoreApp`/`packageFamilyName`/`wingetHint`/`storeProductId`، ويفحص `preflight_restore` وجودها تلقائياً؛ مع أمر `run_store_install_command` الآمن (`build_safe_winget_store_args` بدون `cmd.exe /C` وبحظر حقن الخيارات) وبث المخرجات الحية عبر حدث `clonebox://store-install-log`.
+  - **التغطية العميقة لبرامج الذكاء الاصطناعي والـ IDEs (`discovery/footprint.rs`):** تضيف `discover_ai_desktop_extra_layers` (التقاط `.gemini\antigravity` مع فصل `crashes/` ككاش و`.gemini\config` و`.claude` و`.claude.json` و`.codex` و`.cursor` و`.windsurf` و`.codeium` و`.ollama` و`.lmstudio` ومجلدات Electron لـ Antigravity/Gemini/Claude/ChatGPT، شاملة نسخ المتجر `msstore::`)، وتضيف `discover_ide_extra_layers` (إضافات وإعدادات VS Code / Insiders / VSCodium / Antigravity IDE / Zed / Sublime Text / JetBrains / Android Studio).
+  - **حماية مفاتيح الريجستري (`safety::is_safe_delete_registry_key`):** تُفحص قبل الحذف في `mover.rs` (داخل `validate_purge_config_safety` وقبل `delete_registry_subtree`) لرفض جذور `HKLM`/`HKCU`/`SOFTWARE`/`Classes`/`Services`/`Control`/`Environment`/`Microsoft\Windows` برمز `[SYSTEM_PROTECTED_APP] [UNSAFE_REGISTRY_KEY]`.
+
+### د. مرجع أوامر Tauri IPC والأحداث (59 Command + 4 Events)
 
 المسجّلة في `src-tauri/src/main.rs` والمغلّفة في `src/core/ipc/cloneboxApi.ts`:
 
 - **الاكتشاف والبيئات والألعاب المخصصة (13):** `scan_installed_apps`, `scan_installed_apps_with_options`, `scan_dev_stacks`, `inspect_app_footprint`, `inspect_app_footprint_with_options`, `invalidate_discovery_cache`, `add_custom_dev_stack`, `remove_custom_dev_stack`, `probe_custom_app_source`, `add_custom_app`, `remove_custom_app`, `save_app_path_override`, `measure_path_size`.
 - **الأرشفة والاستعادة والتحقق ومقدّر الضغط والعقود واختبارات الدخان (13):** `pack_bundle`, `estimate_compression_profile`, `inspect_package`, `verify_package_integrity`, `export_sfx_exe`, `convert_package_to_installer_folder`, `edit_package_bundle`, `preflight_restore`, `restore_bundle`, `health_check_stack`, `auto_repair_os_contracts`, `run_smoke_tests`, `cancel_job`.
-- **النقل والحذف وحارس العمليات والأمان و`ENV` والمتصفحات (12):** `move_local_app`, `purge_app`, `purge_apps_batch`, `launch_official_uninstaller`, `create_system_restore_point`, `backup_env_vars`, `list_env_backups`, `diff_env_backup`, `restore_env_backup`, `inspect_browser_profiles`, `check_locking_processes`, `terminate_processes`.
+- **النقل والحذف وحارس العمليات والأمان و`ENV` والمتصفحات والتحديثات وتثبيت المتجر (15):** `move_local_app`, `purge_app`, `purge_apps_batch`, `launch_official_uninstaller`, `create_system_restore_point`, `backup_env_vars`, `list_env_backups`, `diff_env_backup`, `restore_env_backup`, `inspect_browser_profiles`, `check_for_updates`, `download_update_installer`, `run_store_install_command`, `check_locking_processes`, `terminate_processes`.
 - **الخزنة والسجلات والإعدادات (6):** `list_vault_packages`, `delete_vault_package`, `get_activity_logs`, `export_activity_logs`, `get_app_settings`, `save_app_settings`.
 - **تكامل Windows وإدارة النافذة وSFX (12):** `get_system_drives`, `get_uac_status`, `restart_as_admin`, `get_uac_resume_state`, `get_file_association_status`, `set_file_association`, `send_desktop_notification`, `open_in_explorer`, `get_pending_open_package`, `get_sfx_bootstrap_info`, `show_main_window`, `hide_to_tray`.
 - **أحداث البث المباشر (Events):**
   - `clonebox://progress` (`JobProgressEvent`) — بث حي لنسبة التقدم والسرعة والوقت المتبقي وشريط مهام Windows.
   - `clonebox://open-package` (`string`) — عند فتح حزمة `.clonebox` عبر النقر المزدوج أو سطر الأوامر وإيقاظ النسخة المفتوحة عبر `127.0.0.1:47839`.
   - `clonebox://navigate` (`string`) — للتنقل بين المسارات من الأحداث الأصلية.
+  - `clonebox://store-install-log` (`StoreInstallLogEvent`) — بث حي لمخرجات `winget` عند تثبيت تطبيقات Microsoft Store من `Step3Preflight.tsx`.
 
 ---
 
@@ -230,13 +244,13 @@ e:\Projects\Desktop\CloneBox
 # 1. فحص TypeScript
 npx tsc --noEmit
 
-# 2. اختبارات الواجهة وتدفقات المستخدم (Vitest + jsdom — 52 اختباراً عبر 10 ملفات)
+# 2. اختبارات الواجهة وتدفقات المستخدم (Vitest + jsdom — 58 اختباراً عبر 11 ملفاً في v2.1.0)
 npm run test
 
 # 3. بناء الواجهة (Vite)
 npm run build
 
-# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (125 unit + 9 E2E = 134 اختباراً)
+# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (145 unit + 1 main + 9 E2E = 155 اختباراً؛ المجموع 213 اختباراً)
 cd src-tauri
 cargo test --offline
 

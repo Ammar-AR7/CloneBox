@@ -54,7 +54,7 @@ import {
 type ExplorerTab = 'apps' | 'stacks';
 type SortOption = 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc';
 type CategoryFilter = 'all' | AppCategory;
-type StackFilter = 'all' | 'detected' | 'not_detected';
+type StackFilter = 'all' | 'detected' | 'partial' | 'not_detected';
 
 export const ExplorerPage: React.FC = () => {
   const language = useUIStore((s) => s.language);
@@ -234,11 +234,32 @@ export const ExplorerPage: React.FC = () => {
     });
   }, [apps, searchQuery, categoryFilter, smartFilter, sortOption]);
 
+  const stackFilterCounts = useMemo(() => {
+    const counts = { detected: 0, partial: 0, all: stacks.length, not_detected: 0 };
+    for (const s of stacks) {
+      const status = s.detectionStatus ?? (s.detected ? 'detected' : 'not_detected');
+      if (status === 'partial') {
+        counts.partial += 1;
+      } else if (s.detected || s.isCustom) {
+        counts.detected += 1;
+      } else {
+        counts.not_detected += 1;
+      }
+    }
+    return counts;
+  }, [stacks]);
+
   const filteredStacks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return stacks.filter((stack) => {
-      if (stackFilter === 'detected' && !stack.detected && !stack.isCustom) return false;
-      if (stackFilter === 'not_detected' && (stack.detected || stack.isCustom)) return false;
+      const status = stack.detectionStatus ?? (stack.detected ? 'detected' : 'not_detected');
+      if (stackFilter === 'detected' && (status === 'partial' || (!stack.detected && !stack.isCustom))) {
+        return false;
+      }
+      if (stackFilter === 'partial' && status !== 'partial') return false;
+      if (stackFilter === 'not_detected' && (status === 'partial' || stack.detected || stack.isCustom)) {
+        return false;
+      }
       if (!q) return true;
       return (
         stack.name.toLowerCase().includes(q) ||
@@ -332,7 +353,10 @@ export const ExplorerPage: React.FC = () => {
 
   const selectedArray = useMemo(() => Array.from(selectedIds), [selectedIds]);
   const detectedStacksCount = useMemo(
-    () => stacks.filter((s) => s.detected).length,
+    () =>
+      stacks.filter(
+        (s) => s.detected && s.detectionStatus !== 'partial'
+      ).length,
     [stacks]
   );
 
@@ -460,15 +484,62 @@ export const ExplorerPage: React.FC = () => {
                 </Button>
               </>
             ) : (
-              <select
-                value={stackFilter}
-                onChange={(e) => setStackFilter(e.target.value as StackFilter)}
-                className="h-9 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/70 dark:bg-slate-900/70 px-3 text-xs font-semibold text-[var(--color-title,#0E284D)] focus:border-[var(--color-primary,#00A0FF)] focus:outline-none"
+              <div
+                data-testid="stack-filter-pills"
+                className="flex flex-wrap items-center gap-1.5"
               >
-                <option value="detected">{copy.toolbar.detectedOnly}</option>
-                <option value="all">{copy.toolbar.allStacks}</option>
-                <option value="not_detected">{copy.toolbar.notDetectedOnly}</option>
-              </select>
+                {(
+                  [
+                    {
+                      key: 'detected' as const,
+                      label: language === 'ar' ? 'مكتشفة' : 'Detected',
+                      count: stackFilterCounts.detected,
+                    },
+                    {
+                      key: 'partial' as const,
+                      label:
+                        language === 'ar'
+                          ? 'ملفات متبقية (ناقصة)'
+                          : 'Leftover files (partial)',
+                      count: stackFilterCounts.partial,
+                    },
+                    {
+                      key: 'all' as const,
+                      label: language === 'ar' ? 'الكل' : 'All',
+                      count: stackFilterCounts.all,
+                    },
+                    {
+                      key: 'not_detected' as const,
+                      label: language === 'ar' ? 'غير مثبتة' : 'Not detected',
+                      count: stackFilterCounts.not_detected,
+                    },
+                  ] as const
+                ).map((pill) => {
+                  const active = stackFilter === pill.key;
+                  return (
+                    <button
+                      key={pill.key}
+                      type="button"
+                      data-testid={`stack-filter-${pill.key}`}
+                      onClick={() => setStackFilter(pill.key)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold border transition-all ${
+                        active
+                          ? 'bg-[var(--color-primary,#00A0FF)] text-[var(--color-primary-foreground,#FFFFFF)] border-[var(--color-primary,#00A0FF)] shadow-xs'
+                          : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:text-[var(--color-title,#0E284D)] hover:border-[var(--color-primary,#00A0FF)]/50'
+                      }`}
+                    >
+                      <span>{pill.label}</span>
+                      <span
+                        className={`px-1.5 py-0 rounded-full text-[10px] tabular-nums ${
+                          active ? 'bg-white/20 text-white' : 'bg-slate-500/10'
+                        }`}
+                      >
+                        {pill.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             )}
 
             <Button

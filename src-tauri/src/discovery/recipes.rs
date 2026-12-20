@@ -54,7 +54,7 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
             description: "Flutter/Dart SDK, Pub Cache, Gradle caches, Android SDK/AVDs, and Android Studio linkage"
                 .to_string(),
             icon_key: "flutter".to_string(),
-            executable_probes: vec!["flutter".to_string(), "dart".to_string()],
+            executable_probes: vec!["flutter".to_string()],
             version_command: Some(("flutter".to_string(), vec!["--version".to_string()])),
             root_env_vars: vec!["FLUTTER_ROOT".to_string(), "FLUTTER_HOME".to_string()],
             candidate_root_paths: vec![
@@ -1863,11 +1863,130 @@ fn extract_clean_version(raw: &str) -> Option<String> {
     Some(first_line.chars().take(32).collect())
 }
 
+fn is_flutter_sdk_root(path: &Path) -> bool {
+    path.join("bin").join("flutter.bat").is_file()
+        || path.join("bin").join("flutter").is_file()
+        || path.join("flutter.bat").is_file()
+}
+
+fn find_fvm_flutter_sdk(fvm_root: &Path) -> Option<PathBuf> {
+    let versions = fvm_root.join("versions");
+    if let Ok(rd) = std::fs::read_dir(&versions) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() && is_flutter_sdk_root(&p) {
+                return Some(p);
+            }
+        }
+    }
+    let default_link = fvm_root.join("default");
+    if default_link.is_dir() && is_flutter_sdk_root(&default_link) {
+        return Some(default_link);
+    }
+    None
+}
+
+fn is_android_sdk_root(path: &Path) -> bool {
+    dir_has_real_content(&path.join("platforms"))
+        || dir_has_real_content(&path.join("build-tools"))
+        || dir_has_real_content(&path.join("platform-tools"))
+        || path.join("platform-tools").join("adb.exe").is_file()
+}
+
+fn any_subdir_matches<F: Fn(&Path) -> bool>(parent: &Path, predicate: F) -> bool {
+    std::fs::read_dir(parent)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let p = e.path();
+                p.is_dir() && predicate(&p)
+            })
+        })
+        .unwrap_or(false)
+}
+
 fn is_valid_candidate_root(recipe_id: &str, path: &Path) -> bool {
     if !dir_has_real_content(path) {
         return false;
     }
     match recipe_id {
+        "flutter" => is_flutter_sdk_root(path) || find_fvm_flutter_sdk(path).is_some(),
+        "android_sdk" => is_android_sdk_root(path),
+        "android_studio" => {
+            path.join("bin").join("studio64.exe").is_file()
+                || path.join("bin").join("studio.exe").is_file()
+        }
+        "node_nodered" => {
+            path.join("node.exe").is_file()
+                || path.join("npm.cmd").is_file()
+                || path.join("bin").join("node.exe").is_file()
+        }
+        "python" => {
+            path.join("python.exe").is_file()
+                || path.join("py.exe").is_file()
+                || path.join("Scripts").join("pip.exe").is_file()
+                || any_subdir_matches(path, |p| p.join("python.exe").is_file())
+        }
+        "rust_cargo" => {
+            path.join("bin").join("rustc.exe").is_file()
+                || path.join("bin").join("cargo.exe").is_file()
+                || path.join("bin").join("rustup.exe").is_file()
+                || path.join("rustc.exe").is_file()
+                || path.join("cargo.exe").is_file()
+                || dir_has_real_content(&path.join("toolchains"))
+        }
+        "dotnet" => {
+            path.join("dotnet.exe").is_file() || dir_has_real_content(&path.join("sdk"))
+        }
+        "golang" => {
+            path.join("bin").join("go.exe").is_file() || path.join("go.exe").is_file()
+        }
+        "php_web" => {
+            let has_php = |p: &Path| {
+                p.join("php.exe").is_file()
+                    || p.join("composer.phar").is_file()
+                    || p.join("composer.bat").is_file()
+            };
+            has_php(path) || any_subdir_matches(path, has_php)
+        }
+        "ruby" => {
+            let has_ruby = |p: &Path| p.join("bin").join("ruby.exe").is_file();
+            has_ruby(path) || any_subdir_matches(path, has_ruby)
+        }
+        "vscode" => {
+            path.join("Code.exe").is_file() || path.join("bin").join("code.cmd").is_file()
+        }
+        "cursor_ide" => {
+            path.join("Cursor.exe").is_file() || path.join("bin").join("cursor.cmd").is_file()
+        }
+        "docker" => {
+            path.join("Docker Desktop.exe").is_file()
+                || path.join("resources").join("bin").join("docker.exe").is_file()
+        }
+        "git_cli" => {
+            path.join("cmd").join("git.exe").is_file()
+                || path.join("bin").join("git.exe").is_file()
+                || path.join("gh.exe").is_file()
+                || path.join("bin").join("gh.exe").is_file()
+        }
+        "cpp_toolchain" => {
+            path.join("vcpkg.exe").is_file()
+                || path.join("msys2.exe").is_file()
+                || path.join("usr").join("bin").join("bash.exe").is_file()
+                || path.join("bin").join("cmake.exe").is_file()
+                || path.join("bin").join("clang.exe").is_file()
+                || path.join("bin").join("gcc.exe").is_file()
+                || path.join("mingw64").join("bin").join("gcc.exe").is_file()
+        }
+        "gamedev" => {
+            let has_engine = |p: &Path| {
+                p.join("Unity Hub.exe").is_file()
+                    || p.join("Unity.exe").is_file()
+                    || p.join("Editor").join("Unity.exe").is_file()
+                    || p.join("godot.exe").is_file()
+                    || p.join("godot4.exe").is_file()
+            };
+            has_engine(path) || any_subdir_matches(path, has_engine)
+        }
         "java_jdk" => {
             // `C:\Program Files\Microsoft` always exists; only count if it actually holds a `jdk*` dir with `bin/java.exe`
             let lower = path.to_string_lossy().to_ascii_lowercase();
@@ -1882,57 +2001,77 @@ fn is_valid_candidate_root(recipe_id: &str, path: &Path) -> bool {
                     })
                     .unwrap_or(false);
             }
-            std::fs::read_dir(path)
-                .map(|rd| {
-                    rd.flatten().any(|e| {
-                        let p = e.path();
-                        p.join("bin").join("java.exe").is_file()
-                            || (p.is_dir() && dir_has_real_content(&p))
-                    })
-                })
-                .unwrap_or(false)
+            path.join("bin").join("java.exe").is_file()
+                || any_subdir_matches(path, |p| p.join("bin").join("java.exe").is_file())
         }
         "visual_studio" => {
-            if path.join("Common7").join("IDE").join("devenv.exe").is_file()
-                || dir_has_real_content(&path.join("VC").join("Tools").join("MSVC"))
-                || path
-                    .join("MSBuild")
-                    .join("Current")
-                    .join("Bin")
-                    .join("MSBuild.exe")
-                    .is_file()
-            {
-                return true;
-            }
-            std::fs::read_dir(path)
-                .map(|rd| {
-                    rd.flatten().any(|e| {
-                        let p = e.path();
-                        p.is_dir()
-                            && (p.join("Common7").join("IDE").join("devenv.exe").is_file()
-                                || dir_has_real_content(&p.join("VC").join("Tools").join("MSVC"))
-                                || p.join("MSBuild")
-                                    .join("Current")
-                                    .join("Bin")
-                                    .join("MSBuild.exe")
-                                    .is_file())
-                    })
-                })
-                .unwrap_or(false)
+            let has_vs = |p: &Path| {
+                p.join("Common7").join("IDE").join("devenv.exe").is_file()
+                    || dir_has_real_content(&p.join("VC").join("Tools").join("MSVC"))
+                    || p.join("MSBuild")
+                        .join("Current")
+                        .join("Bin")
+                        .join("MSBuild.exe")
+                        .is_file()
+            };
+            has_vs(path) || any_subdir_matches(path, has_vs)
         }
         "jetbrains" => {
             // Toolbox dir must contain real apps/bin, not just an empty folder
             dir_has_real_content(&path.join("apps")) || dir_has_real_content(&path.join("bin"))
         }
-        "databases" => std::fs::read_dir(path)
-            .map(|rd| {
-                rd.flatten().any(|e| {
-                    let p = e.path();
-                    p.is_file() || (p.is_dir() && dir_has_real_content(&p))
-                })
-            })
-            .unwrap_or(false),
+        "databases" => {
+            let has_db = |p: &Path| {
+                p.join("bin").join("postgres.exe").is_file()
+                    || p.join("bin").join("mysqld.exe").is_file()
+                    || p.join("bin").join("mongod.exe").is_file()
+                    || p.join("bin").join("psql.exe").is_file()
+                    || p.join("PG_VERSION").is_file()
+            };
+            has_db(path) || any_subdir_matches(path, has_db)
+        }
         _ => true,
+    }
+}
+
+fn partial_detection_note(recipe_id: &str) -> String {
+    match recipe_id {
+        "flutter" => "Found leftover cache/config files only; Flutter SDK (bin\\flutter.bat) is missing.".to_string(),
+        "android_sdk" => "Found leftover ~/.android or cache files only; Android SDK (platforms/build-tools/platform-tools) is missing.".to_string(),
+        "android_studio" => "Found leftover cache/config files only; Android Studio executable is missing.".to_string(),
+        "python" => "Found leftover pip/cache files only; Python executable (python.exe) is missing.".to_string(),
+        "node_nodered" => "Found leftover npm/pnpm/Node-RED cache files only; Node.js executable (node.exe) is missing.".to_string(),
+        "rust_cargo" => "Found leftover .cargo/.rustup files only; Rust toolchain (rustc.exe/cargo.exe) is missing.".to_string(),
+        "dotnet" => "Found leftover NuGet/tool cache files only; .NET SDK (dotnet.exe) is missing.".to_string(),
+        "java_jdk" => "Found leftover .m2/.gradle cache files only; JDK (bin\\java.exe) is missing.".to_string(),
+        "golang" => "Found leftover Go module/build cache only; Go compiler (go.exe) is missing.".to_string(),
+        "php_web" => "Found leftover Composer cache/config only; PHP executable (php.exe) is missing.".to_string(),
+        "ruby" => "Found leftover Ruby gem files only; Ruby executable (ruby.exe) is missing.".to_string(),
+        "docker" => "Found leftover ~/.docker config or data only; Docker Desktop executable is missing.".to_string(),
+        "cpp_toolchain" => "Found leftover C/C++ cache files only; compiler/MSYS2/vcpkg executable is missing.".to_string(),
+        "visual_studio" => "Found leftover Visual Studio cache/config only; IDE/BuildTools instance is missing.".to_string(),
+        "jetbrains" => "Found leftover JetBrains cache/config only; IDE installation is missing.".to_string(),
+        "vscode" => "Found leftover VS Code settings/extensions only; VS Code executable (Code.exe) is missing.".to_string(),
+        "cursor_ide" => "Found leftover Cursor settings/extensions only; Cursor executable is missing.".to_string(),
+        "git_cli" => "Found leftover Git/SSH config files only; Git/GitHub CLI executable is missing.".to_string(),
+        "databases" => "Found leftover client/pgAdmin config only; local database server is missing.".to_string(),
+        "gamedev" => "Found leftover engine cache/project settings only; Unity/Godot executable is missing.".to_string(),
+        _ => "Found leftover cache/config files only; main executable or SDK root is missing.".to_string(),
+    }
+}
+
+fn finalize_detection_state(stack: &mut DevStack) {
+    if stack.detected {
+        stack.detection_status = "detected".to_string();
+        stack.detection_note = None;
+    } else if stack.heavy_dirs.iter().any(|hd| hd.size_bytes > 0) {
+        stack.detection_status = "partial".to_string();
+        if stack.detection_note.is_none() {
+            stack.detection_note = Some(partial_detection_note(&stack.recipe_id));
+        }
+    } else {
+        stack.detection_status = "not_detected".to_string();
+        stack.detection_note = None;
     }
 }
 
@@ -1942,7 +2081,7 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
     for env_name in &recipe.root_env_vars {
         if let Ok(val) = std::env::var(env_name) {
             let trimmed = val.trim().to_string();
-            if !trimmed.is_empty() && dir_has_real_content(Path::new(&trimmed)) {
+            if !trimmed.is_empty() && is_valid_candidate_root(&recipe.id, Path::new(&trimmed)) {
                 root_path = Some(trimmed);
                 break;
             }
@@ -2021,12 +2160,12 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
         });
     }
 
-    // `dev_dotfiles` is only detected when at least one dotfile/config actually exists;
-    // `android_studio` & `jetbrains` & `visual_studio` refine detection in `resolve_dynamic_stack_dirs`.
+    // Strict detection: leftover cache/config folders NEVER mark a stack `detected = true`
+    // (only `dev_dotfiles` is defined by its dotfiles existing). Refined further in `resolve_dynamic_stack_dirs`.
     let detected = if recipe.id == "dev_dotfiles" {
         any_heavy_exists
     } else {
-        exe_found || root_found || any_heavy_exists
+        exe_found || root_found
     };
 
     // 3. Probe version only when executable/root is detected (with short timeout)
@@ -2072,6 +2211,8 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
         name: recipe.name.clone(),
         description: recipe.description.clone(),
         detected,
+        detection_status: "not_detected".to_string(),
+        detection_note: None,
         version,
         root_path,
         heavy_dirs,
@@ -2083,6 +2224,7 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
     };
 
     resolve_dynamic_stack_dirs(&mut stack, exe_found, root_found);
+    finalize_detection_state(&mut stack);
     stack.portability = Some(assess_stack_portability(
         &stack.recipe_id,
         stack.root_path.as_deref(),
@@ -2097,6 +2239,38 @@ fn probe_single_recipe(recipe: &DevStackRecipe, all_env_vars: &[EnvVarEntry]) ->
 /// so unrelated apps (e.g. Chrome under `Google`) or empty leftover folders NEVER trigger false positives.
 fn resolve_dynamic_stack_dirs(stack: &mut DevStack, exe_found: bool, root_found: bool) {
     match stack.recipe_id.as_str() {
+        "flutter" => {
+            let mut fvm_sdk_root: Option<PathBuf> = None;
+            if let Some(fvm_hd) = stack.heavy_dirs.iter().find(|h| h.id == "flutter_fvm_cache") {
+                if fvm_hd.size_bytes > 0 {
+                    fvm_sdk_root = find_fvm_flutter_sdk(Path::new(&fvm_hd.path));
+                }
+            }
+            let has_real_flutter = exe_found
+                || stack
+                    .root_path
+                    .as_deref()
+                    .is_some_and(|rp| is_flutter_sdk_root(Path::new(rp)))
+                || fvm_sdk_root.is_some();
+            if stack.root_path.is_none() {
+                if let Some(sdk) = fvm_sdk_root {
+                    stack.root_path = Some(sdk.to_string_lossy().to_string());
+                }
+            }
+            stack.detected = has_real_flutter;
+        }
+        "android_sdk" => {
+            let has_real_sdk = exe_found
+                || stack
+                    .root_path
+                    .as_deref()
+                    .is_some_and(|rp| is_android_sdk_root(Path::new(rp)))
+                || stack
+                    .heavy_dirs
+                    .iter()
+                    .any(|h| h.id == "android_sdk_dir" && is_android_sdk_root(Path::new(&h.path)));
+            stack.detected = has_real_sdk;
+        }
         "android_studio" => {
             let mut refined: Vec<HeavyDirInfo> = Vec::new();
             let mut found_studio_dir = false;
@@ -2179,12 +2353,8 @@ fn resolve_dynamic_stack_dirs(stack: &mut DevStack, exe_found: bool, root_found:
             stack.detected = exe_found || root_found || found_ide_dir;
         }
         "java_jdk" => {
-            // `.gradle` is shared with Android/Flutter; only mark Java/JDK detected if a JDK, `java` CLI, or `.m2/repository` exists.
-            let has_maven_repo = stack
-                .heavy_dirs
-                .iter()
-                .any(|hd| hd.id == "maven_repo" && hd.size_bytes > 0);
-            stack.detected = exe_found || root_found || has_maven_repo;
+            // `.gradle` & `.m2` caches alone do not prove a JDK is installed; require `java`/`javac`/`mvn` CLI or valid `root_path`.
+            stack.detected = exe_found || root_found;
         }
         "visual_studio" => {
             let mut has_real_vs_instance = false;
@@ -2360,6 +2530,18 @@ pub fn probe_custom_stack(custom: &CustomDevStack, all_env_vars: &[EnvVarEntry])
         name: custom.name.clone(),
         description: custom.description.clone(),
         detected: root_exists || any_heavy_exists,
+        detection_status: if root_exists {
+            "detected".to_string()
+        } else if any_heavy_exists {
+            "partial".to_string()
+        } else {
+            "not_detected".to_string()
+        },
+        detection_note: if !root_exists && any_heavy_exists {
+            Some("Configured root path is missing; only secondary directories exist.".to_string())
+        } else {
+            None
+        },
         version: None,
         root_path,
         heavy_dirs,
@@ -2532,7 +2714,7 @@ pub fn assess_stack_portability(
             warnings.push(PortabilityWarning {
                 code: "python_venv_hardcoded".to_string(),
                 severity: "medium".to_string(),
-                message: "Existing project virtual environments (venv) embed Python's path in pyvenv.cfg and Scripts\\*.exe. Keep Python's path via NTFS Junction when moving drives, or use the captured pip freeze snapshot on a fresh machine.".to_string(),
+                message: "Existing project virtual environments (venv) embed Python's path in pyvenv.cfg and Scripts\\*.exe. CloneBox rewrites pyvenv.cfg and patches Scripts\\*.exe launchers automatically, and captures a pip freeze snapshot as backup.".to_string(),
             });
             return PortabilityAssessment {
                 warnings,
@@ -2545,15 +2727,15 @@ pub fn assess_stack_portability(
                 is_msi_bound,
                 portability_tier: "relocatable_remap".to_string(),
                 verdict: Some(PortabilityVerdict {
-                    success_confidence: SuccessConfidence::Medium,
-                    success_range_label: "80–90%".to_string(),
+                    success_confidence: SuccessConfidence::High,
+                    success_range_label: "85–95%".to_string(),
                     recommendation: PortabilityRecommendation::RecommendedWithNotes,
                     will_work_items: vec![
                         "Python runtime, PATH entries, pip/uv caches, and pip freeze snapshot restore cleanly".to_string(),
-                        "pyvenv.cfg (home/executable/command) paths are rewritten automatically".to_string(),
+                        "pyvenv.cfg (home/executable/command) and Scripts\\*.exe shebang launchers are patched automatically".to_string(),
                     ],
                     limitations_items: vec![
-                        "Binary Scripts\\*.exe launchers inside old venvs embed absolute shebang paths; recreate or run `pip install --force-reinstall` if moved".to_string(),
+                        "If a complex binary launcher cannot be patched, recreate the venv or run `pip install --force-reinstall`".to_string(),
                     ],
                 }),
             };
@@ -2722,13 +2904,26 @@ pub fn assess_stack_portability(
 
 fn build_default_stack_verdict(recipe_id: &str, tier: &str) -> PortabilityVerdict {
     match recipe_id {
-        "flutter" | "android_sdk" | "android_studio" => PortabilityVerdict {
+        "flutter" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::High,
+            success_range_label: "90–98%".to_string(),
+            recommendation: PortabilityRecommendation::Recommended,
+            will_work_items: vec![
+                "Auto-repairs FLUTTER_ROOT, ANDROID_HOME, JAVA_HOME/JBR, PUB_CACHE, GRADLE_USER_HOME, and PATH".to_string(),
+                "Runs git safe.directory, flutter config, local.properties, and .android\\avd\\*.ini rewrites automatically".to_string(),
+                "Runs real flutter doctor -v verification after restore".to_string(),
+            ],
+            limitations_items: vec![
+                "Android SDK licenses (flutter doctor --android-licenses) and emulator AEHD/WHPX may need one-time confirmation on a fresh PC".to_string(),
+            ],
+        },
+        "android_sdk" | "android_studio" => PortabilityVerdict {
             success_confidence: SuccessConfidence::High,
             success_range_label: "85–95%".to_string(),
             recommendation: PortabilityRecommendation::RecommendedWithNotes,
             will_work_items: vec![
                 "SDK, Pub/Gradle caches, IDE settings, and PATH/ANDROID_HOME variables remap automatically".to_string(),
-                "Android emulator AVD descriptors (.android\\avd\\*.ini) are rewritten automatically".to_string(),
+                "Android emulator AVD descriptors (.android\\avd\\*.ini) and local.properties are rewritten automatically".to_string(),
             ],
             limitations_items: vec![
                 "Emulator hardware acceleration (AEHD / Windows Hypervisor Platform) may need enabling on the target PC".to_string(),
@@ -2864,20 +3059,20 @@ fn build_default_stack_verdict(recipe_id: &str, tier: &str) -> PortabilityVerdic
 /// on the machine; removes the link otherwise (and likewise strips absent `visual_studio` links)
 /// so users aren't prompted for an absent IDE.
 pub fn apply_dynamic_android_studio_links(stacks: &mut [DevStack]) {
-    let android_studio_detected = stacks
-        .iter()
-        .any(|s| s.recipe_id == "android_studio" && s.detected);
-    let vs_present_and_absent = stacks
-        .iter()
-        .any(|s| s.recipe_id == "visual_studio")
-        && !stacks
+    let is_fully_detected = |id: &str| {
+        stacks
             .iter()
-            .any(|s| s.recipe_id == "visual_studio" && s.detected);
+            .any(|s| s.recipe_id == id && s.detected && s.detection_status != "partial")
+    };
+    let android_studio_detected = is_fully_detected("android_studio");
+    let flutter_detected = is_fully_detected("flutter");
+    let android_sdk_detected = is_fully_detected("android_sdk");
+    let vs_present_and_absent = stacks.iter().any(|s| s.recipe_id == "visual_studio")
+        && !is_fully_detected("visual_studio");
 
-    if android_studio_detected {
-        let flutter_detected = stacks.iter().any(|s| s.recipe_id == "flutter" && s.detected);
-        for stack in stacks.iter_mut() {
-            if stack.recipe_id == "flutter" || stack.recipe_id == "android_sdk" {
+    for stack in stacks.iter_mut() {
+        if stack.recipe_id == "flutter" || stack.recipe_id == "android_sdk" {
+            if android_studio_detected {
                 if !stack
                     .linked_stack_ids
                     .iter()
@@ -2885,18 +3080,25 @@ pub fn apply_dynamic_android_studio_links(stacks: &mut [DevStack]) {
                 {
                     stack.linked_stack_ids.push("android_studio".to_string());
                 }
-            } else if stack.recipe_id == "android_studio" && flutter_detected {
+            } else {
+                stack.linked_stack_ids.retain(|id| id != "android_studio");
+            }
+            if stack.recipe_id == "flutter" && !android_sdk_detected {
+                stack.linked_stack_ids.retain(|id| id != "android_sdk");
+            }
+            if stack.recipe_id == "android_sdk" && !flutter_detected {
+                stack.linked_stack_ids.retain(|id| id != "flutter");
+            }
+        } else if stack.recipe_id == "android_studio" {
+            if flutter_detected {
                 if !stack.linked_stack_ids.iter().any(|id| id == "flutter") {
                     stack.linked_stack_ids.push("flutter".to_string());
                 }
+            } else {
+                stack.linked_stack_ids.retain(|id| id != "flutter");
             }
-        }
-    } else {
-        for stack in stacks.iter_mut() {
-            if stack.recipe_id == "flutter" || stack.recipe_id == "android_sdk" {
-                stack
-                    .linked_stack_ids
-                    .retain(|id| id != "android_studio");
+            if !android_sdk_detected {
+                stack.linked_stack_ids.retain(|id| id != "android_sdk");
             }
         }
     }
@@ -3268,6 +3470,12 @@ mod tests {
             name: id.to_string(),
             description: String::new(),
             detected,
+            detection_status: if detected {
+                "detected".to_string()
+            } else {
+                "not_detected".to_string()
+            },
+            detection_note: None,
             version: None,
             root_path: None,
             heavy_dirs: vec![],
@@ -3474,5 +3682,138 @@ mod tests {
             docker.verdict.unwrap().recommendation,
             PortabilityRecommendation::NotRecommendedRaw
         );
+
+        let flutter = assess_stack_portability("flutter", None, &[], false)
+            .verdict
+            .unwrap();
+        assert_eq!(flutter.success_confidence, SuccessConfidence::High);
+        assert_eq!(flutter.success_range_label, "90–98%");
+        assert_eq!(flutter.recommendation, PortabilityRecommendation::Recommended);
+
+        let rust = assess_stack_portability("rust_cargo", None, &[], false)
+            .verdict
+            .unwrap();
+        assert_eq!(rust.success_confidence, SuccessConfidence::High);
+        assert_eq!(rust.success_range_label, "90–98%");
+
+        let python = assess_stack_portability("python", None, &[], false)
+            .verdict
+            .unwrap();
+        assert_eq!(python.success_confidence, SuccessConfidence::High);
+        assert_eq!(python.success_range_label, "85–95%");
+    }
+
+    #[test]
+    fn leftover_android_keystore_marks_flutter_and_android_sdk_partial_not_detected() {
+        let root = std::env::temp_dir().join(format!(
+            "clonebox_partial_android_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dot_android = root.join(".android");
+        std::fs::create_dir_all(&dot_android).unwrap();
+        std::fs::write(dot_android.join("debug.keystore"), vec![1u8; 2560]).unwrap();
+
+        let flutter_recipe = DevStackRecipe {
+            id: "flutter".to_string(),
+            name: "Flutter & Dart SDK".to_string(),
+            description: String::new(),
+            icon_key: "flutter".to_string(),
+            executable_probes: vec!["__clonebox_no_flutter_999__".to_string()],
+            version_command: None,
+            root_env_vars: vec![],
+            candidate_root_paths: vec![root.join("missing_flutter").to_string_lossy().to_string()],
+            heavy_dirs: vec![HeavyDirRecipe {
+                id: "flutter_android_avd".to_string(),
+                label: "Android AVD".to_string(),
+                path_template: dot_android.to_string_lossy().to_string(),
+                env_var_name: None,
+                safety: RelocationSafety::Relocatable,
+                description: String::new(),
+                is_cache: false,
+            }],
+            env_var_names: vec![],
+            linked_stack_ids: vec![],
+            app_match_keywords: vec![],
+        };
+        let android_recipe = DevStackRecipe {
+            id: "android_sdk".to_string(),
+            name: "Android SDK".to_string(),
+            description: String::new(),
+            icon_key: "android_sdk".to_string(),
+            executable_probes: vec!["__clonebox_no_adb_999__".to_string()],
+            version_command: None,
+            root_env_vars: vec![],
+            candidate_root_paths: vec![root.join("missing_sdk").to_string_lossy().to_string()],
+            heavy_dirs: vec![HeavyDirRecipe {
+                id: "android_avd".to_string(),
+                label: "Android AVD".to_string(),
+                path_template: dot_android.to_string_lossy().to_string(),
+                env_var_name: None,
+                safety: RelocationSafety::Relocatable,
+                description: String::new(),
+                is_cache: false,
+            }],
+            env_var_names: vec![],
+            linked_stack_ids: vec![],
+            app_match_keywords: vec![],
+        };
+
+        let flutter_probed = probe_single_recipe(&flutter_recipe, &[]);
+        assert!(!flutter_probed.detected);
+        assert_eq!(flutter_probed.detection_status, "partial");
+        assert!(flutter_probed
+            .detection_note
+            .as_deref()
+            .is_some_and(|n| n.contains("flutter.bat")));
+
+        let android_probed = probe_single_recipe(&android_recipe, &[]);
+        assert!(!android_probed.detected);
+        assert_eq!(android_probed.detection_status, "partial");
+        assert!(android_probed
+            .detection_note
+            .as_deref()
+            .is_some_and(|n| n.contains("platforms")));
+
+        // Real mock Flutter SDK (`bin/flutter.bat`) -> detected
+        let mock_flutter = root.join("flutter");
+        std::fs::create_dir_all(mock_flutter.join("bin")).unwrap();
+        std::fs::write(mock_flutter.join("bin").join("flutter.bat"), b"@echo off\r\n").unwrap();
+        let mut flutter_real_recipe = flutter_recipe;
+        flutter_real_recipe.candidate_root_paths = vec![mock_flutter.to_string_lossy().to_string()];
+        let flutter_real = probe_single_recipe(&flutter_real_recipe, &[]);
+        assert!(flutter_real.detected);
+        assert_eq!(flutter_real.detection_status, "detected");
+        assert!(flutter_real.detection_note.is_none());
+
+        // Real mock Android SDK (`platforms/android-34`) -> detected
+        let mock_sdk = root.join("Android").join("Sdk");
+        std::fs::create_dir_all(mock_sdk.join("platforms").join("android-34")).unwrap();
+        std::fs::write(
+            mock_sdk.join("platforms").join("android-34").join("android.jar"),
+            b"jar",
+        )
+        .unwrap();
+        let mut android_real_recipe = android_recipe;
+        android_real_recipe.candidate_root_paths = vec![mock_sdk.to_string_lossy().to_string()];
+        let android_real = probe_single_recipe(&android_real_recipe, &[]);
+        assert!(android_real.detected);
+        assert_eq!(android_real.detection_status, "detected");
+        assert!(android_real.detection_note.is_none());
+
+        // Also ensure dynamic links ignore partial stacks
+        let mut link_test = vec![
+            make_stub_stack("flutter", true, &["android_sdk", "android_studio"]),
+            {
+                let mut s = make_stub_stack("android_sdk", false, &["flutter"]);
+                s.detection_status = "partial".to_string();
+                s
+            },
+            make_stub_stack("android_studio", false, &["flutter", "android_sdk"]),
+        ];
+        apply_dynamic_android_studio_links(&mut link_test);
+        assert!(link_test[0].linked_stack_ids.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

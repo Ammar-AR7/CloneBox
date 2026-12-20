@@ -1636,6 +1636,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
               backupEnvBeforeRestore={backupEnvBeforeRestore}
               onBackupEnvBeforeRestoreChange={setBackupEnvBeforeRestore}
               isRunningSfxExe={standaloneSfxMode || packagePath.toLowerCase().endsWith('.exe')}
+              manifestApps={inspection.manifest.apps}
             />
           )}
 

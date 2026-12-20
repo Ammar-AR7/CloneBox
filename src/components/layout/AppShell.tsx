@@ -4,6 +4,7 @@ import {
   Archive,
   BookOpen,
   Compass,
+  Download,
   FolderSync,
   HardDrive,
   Languages,
@@ -50,12 +51,17 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     cancellingJobId,
     pendingElevationArgs,
     pendingElevationResumeState,
+    availableUpdate,
+    updateDismissed,
     setCancellingJobId,
     requestAdminElevation,
     clearElevationRequest,
+    setAvailableUpdate,
+    dismissUpdateBanner,
     addToast,
   } = useJobStore();
   const [isSwitchingElevation, setIsSwitchingElevation] = useState(false);
+  const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
   const navigate = useNavigate();
   const openGuideModal = useTourStore((s) => s.openGuideModal);
   const isRtl = language === 'ar';
@@ -165,6 +171,57 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         description: err instanceof Error ? err.message : String(err),
         variant: 'danger',
       });
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (!availableUpdate) return;
+    if (availableUpdate.preferredAsset && typeof cloneboxApi.downloadUpdateInstaller === 'function') {
+      setIsDownloadingUpdate(true);
+      try {
+        const dl = await cloneboxApi.downloadUpdateInstaller({
+          asset: availableUpdate.preferredAsset,
+          launch: true,
+        });
+        addToast({
+          title: isRtl ? 'تم تحميل التحديث بنجاح' : 'Update Downloaded',
+          description: dl.verifiedSha256
+            ? isRtl
+              ? `تم التحقق من البصمة SHA-256: ${dl.filePath}`
+              : `SHA-256 verified: ${dl.filePath}`
+            : dl.filePath,
+          variant: 'success',
+        });
+      } catch (err) {
+        addToast({
+          title: t.common.error,
+          description: err instanceof Error ? err.message : String(err),
+          variant: 'danger',
+        });
+      } finally {
+        setIsDownloadingUpdate(false);
+      }
+      return;
+    }
+    if (availableUpdate.releaseUrl) {
+      window.open(availableUpdate.releaseUrl, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  const handleSkipUpdateVersion = async () => {
+    if (!availableUpdate) return;
+    const version = availableUpdate.latestVersion;
+    dismissUpdateBanner();
+    setAvailableUpdate(null);
+    try {
+      const current = await cloneboxApi.getAppSettings();
+      if (current) {
+        await cloneboxApi.saveAppSettings({
+          settings: { ...current, skippedUpdateVersion: version },
+        });
+      }
+    } catch {
+      // Non-fatal in preview/tests
     }
   };
 
@@ -324,6 +381,64 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           </button>
         </div>
       </header>
+
+      {/* Sleek Auto-Update Banner */}
+      {availableUpdate?.updateAvailable && !updateDismissed && (
+        <div
+          data-testid="app-update-banner"
+          className="shrink-0 z-30 px-3 sm:px-5 py-2 border-b border-[#00A0FF]/30 bg-[#00A0FF]/10 flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Download className="w-4 h-4 text-[var(--color-primary,#00A0FF)] shrink-0" />
+            <span className="font-bold text-[var(--color-title,#0E284D)] truncate">
+              {isRtl
+                ? `إصدار جديد متوفر: v${availableUpdate.latestVersion}`
+                : `New CloneBox update available: v${availableUpdate.latestVersion}`}
+            </span>
+            {availableUpdate.releaseName && (
+              <span className="hidden sm:inline text-[var(--color-muted,#475E7A)] truncate">
+                — {availableUpdate.releaseName}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Button
+              size="sm"
+              variant="primary"
+              loading={isDownloadingUpdate}
+              onClick={() => void handleDownloadUpdate()}
+              className="h-7 text-[11px]"
+            >
+              <Download className="w-3 h-3" />
+              <span>
+                {availableUpdate.preferredAsset
+                  ? isRtl
+                    ? 'تحميل وتثبيت'
+                    : 'Download & Install'
+                  : isRtl
+                    ? 'فتح الإصدار'
+                    : 'Open Release'}
+              </span>
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => void handleSkipUpdateVersion()}
+              className="h-7 text-[11px]"
+            >
+              {isRtl ? 'تجاهل هذا الإصدار' : 'Skip version'}
+            </Button>
+            <button
+              type="button"
+              onClick={dismissUpdateBanner}
+              aria-label={isRtl ? 'إغلاق إشعار التحديث' : 'Dismiss update banner'}
+              className="p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Body: Fixed Non-Scrolling Sidebar + Independent Scrollable Content Pane */}
       <div className="flex flex-1 min-h-0 min-w-0 w-full overflow-hidden">

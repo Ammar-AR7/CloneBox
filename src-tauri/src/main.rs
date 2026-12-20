@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use clonebox_lib::models::JobRegistry;
-use clonebox_lib::{archive, desktop, discovery, mover, process_guard, safety, vault};
+use clonebox_lib::{archive, desktop, discovery, mover, process_guard, safety, updater, vault};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
@@ -145,6 +145,259 @@ async fn launch_official_uninstaller(uninstall_string: String) -> Result<String,
     tauri::async_runtime::spawn_blocking(move || mover::launch_official_uninstaller(&uninstall_string))
         .await
         .map_err(|e| format!("Launch uninstaller task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(|| Ok(updater::check_for_updates(env!("CARGO_PKG_VERSION"))))
+        .await
+        .map_err(|e| format!("Check for updates task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn download_update_installer(
+    asset: updater::UpdateAssetInfo,
+    launch: bool,
+) -> Result<updater::UpdateDownloadResult, String> {
+    tauri::async_runtime::spawn_blocking(move || updater::download_and_verify_update(&asset, launch))
+        .await
+        .map_err(|e| format!("Download update task panicked: {}", e))?
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+fn sanitize_store_product_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.len() > 64
+        || has_control_chars(trimmed)
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_id_from_winget_hint(hint: &str) -> Option<String> {
+    let tokens: Vec<&str> = hint.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if pair[0].eq_ignore_ascii_case("--id") || pair[0].eq_ignore_ascii_case("-e") {
+            if pair[0].eq_ignore_ascii_case("--id") {
+                return sanitize_store_product_id(pair[1].trim_matches('"'));
+            }
+        }
+    }
+    None
+}
+
+fn build_safe_winget_store_args(
+    package_name: Option<&str>,
+    store_product_id: Option<&str>,
+    winget_hint: Option<&str>,
+) -> Result<(Vec<String>, String), String> {
+    let validated_id = if let Some(raw_id) = store_product_id.filter(|s| !s.trim().is_empty()) {
+        let Some(id) = sanitize_store_product_id(raw_id) else {
+            return Err(format!("Invalid Microsoft Store product ID '{}'", raw_id));
+        };
+        Some(id)
+    } else if let Some(hint) = winget_hint.filter(|s| !s.trim().is_empty()) {
+        extract_id_from_winget_hint(hint)
+    } else {
+        None
+    };
+
+    if let Some(id) = validated_id {
+        let args = vec![
+            "install".to_string(),
+            "--id".to_string(),
+            id.clone(),
+            "--source".to_string(),
+            "msstore".to_string(),
+            "--accept-package-agreements".to_string(),
+            "--accept-source-agreements".to_string(),
+        ];
+        let preview = format!(
+            "winget install --id {} --source msstore --accept-package-agreements --accept-source-agreements",
+            id
+        );
+        return Ok((args, preview));
+    }
+
+    let raw_name = package_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing Microsoft Store product ID or package name".to_string())?;
+    if raw_name.starts_with('-') || has_control_chars(raw_name) || raw_name.len() > 160 {
+        return Err(format!("Invalid Microsoft Store package name '{}'", raw_name));
+    }
+    let args = vec![
+        "install".to_string(),
+        "--name".to_string(),
+        raw_name.to_string(),
+        "--source".to_string(),
+        "msstore".to_string(),
+        "--accept-package-agreements".to_string(),
+        "--accept-source-agreements".to_string(),
+    ];
+    let preview = format!(
+        "winget install --name \"{}\" --source msstore --accept-package-agreements --accept-source-agreements",
+        raw_name.replace('"', "\\\"")
+    );
+    Ok((args, preview))
+}
+
+#[tauri::command]
+async fn run_store_install_command(
+    app: tauri::AppHandle,
+    app_id: String,
+    package_name: Option<String>,
+    store_product_id: Option<String>,
+    winget_hint: Option<String>,
+) -> Result<clonebox_lib::models::StoreInstallResult, String> {
+    let (args, preview) = build_safe_winget_store_args(
+        package_name.as_deref(),
+        store_product_id.as_deref(),
+        winget_hint.as_deref(),
+    )?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use clonebox_lib::models::{StoreInstallLogEvent, StoreInstallResult};
+        use std::process::{Command, Stdio};
+
+        let emit_line = |line: String, stream: &str, done: bool, success: Option<bool>, exit_code: Option<i32>| {
+            let _ = app.emit(
+                "clonebox://store-install-log",
+                StoreInstallLogEvent {
+                    app_id: app_id.clone(),
+                    line,
+                    stream: stream.to_string(),
+                    done,
+                    success,
+                    exit_code,
+                },
+            );
+        };
+
+        emit_line(format!("> {}", preview), "stdout", false, None, None);
+
+        let mut cmd = Command::new("winget");
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let err_msg = format!("Failed to start winget: {}", e);
+                emit_line(err_msg.clone(), "stderr", true, Some(false), None);
+                return Ok(StoreInstallResult {
+                    app_id,
+                    success: false,
+                    exit_code: None,
+                    command_preview: preview,
+                    output: err_msg.clone(),
+                    error: Some(err_msg),
+                });
+            }
+        };
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let app_out = app.clone();
+        let app_id_out = app_id.clone();
+        let out_handle = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            if let Some(s) = stdout_pipe {
+                for line in BufReader::new(s).lines().map_while(Result::ok) {
+                    let _ = app_out.emit(
+                        "clonebox://store-install-log",
+                        StoreInstallLogEvent {
+                            app_id: app_id_out.clone(),
+                            line: line.clone(),
+                            stream: "stdout".to_string(),
+                            done: false,
+                            success: None,
+                            exit_code: None,
+                        },
+                    );
+                    lines.push(line);
+                }
+            }
+            lines
+        });
+
+        let app_err = app.clone();
+        let app_id_err = app_id.clone();
+        let err_handle = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            if let Some(s) = stderr_pipe {
+                for line in BufReader::new(s).lines().map_while(Result::ok) {
+                    let _ = app_err.emit(
+                        "clonebox://store-install-log",
+                        StoreInstallLogEvent {
+                            app_id: app_id_err.clone(),
+                            line: line.clone(),
+                            stream: "stderr".to_string(),
+                            done: false,
+                            success: None,
+                            exit_code: None,
+                        },
+                    );
+                    lines.push(line);
+                }
+            }
+            lines
+        });
+
+        let status = child.wait().map_err(|e| format!("Failed waiting on winget: {}", e))?;
+        let out_lines = out_handle.join().unwrap_or_default();
+        let err_lines = err_handle.join().unwrap_or_default();
+        let exit_code = status.code();
+        let success = status.success();
+
+        let mut combined = out_lines;
+        combined.extend(err_lines);
+        let output = combined.join("\n");
+        let error = if success {
+            None
+        } else {
+            Some(format!("winget exited with code {:?}", exit_code))
+        };
+
+        emit_line(
+            if success {
+                "Store installation completed successfully.".to_string()
+            } else {
+                format!("Store installation failed (exit {:?}).", exit_code)
+            },
+            if success { "stdout" } else { "stderr" },
+            true,
+            Some(success),
+            exit_code,
+        );
+
+        Ok(StoreInstallResult {
+            app_id,
+            success,
+            exit_code,
+            command_preview: preview,
+            output,
+            error,
+        })
+    })
+    .await
+    .map_err(|e| format!("Store install task panicked: {}", e))?
 }
 
 #[tauri::command]
@@ -300,6 +553,9 @@ fn main() {
             diff_env_backup,
             restore_env_backup,
             inspect_browser_profiles,
+            check_for_updates,
+            download_update_installer,
+            run_store_install_command,
             process_guard::check_locking_processes,
             process_guard::terminate_processes,
             vault::list_vault_packages,
@@ -452,4 +708,39 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_safe_winget_store_args;
+
+    #[test]
+    fn winget_store_args_prefers_id_falls_back_to_name_and_blocks_injection() {
+        let (args, preview) = build_safe_winget_store_args(
+            Some("WhatsApp"),
+            Some("9NKSQGP7F2NH"),
+            None,
+        )
+        .expect("id args");
+        assert!(args.windows(2).any(|w| w == ["--id", "9NKSQGP7F2NH"]));
+        assert!(args.windows(2).any(|w| w == ["--source", "msstore"]));
+        assert!(preview.contains("--accept-package-agreements"));
+
+        let (hint_args, _) = build_safe_winget_store_args(
+            Some("Spotify"),
+            None,
+            Some("winget install --id 9NCBCSZSJRSB --source msstore"),
+        )
+        .expect("hint id args");
+        assert!(hint_args.windows(2).any(|w| w == ["--id", "9NCBCSZSJRSB"]));
+
+        let (name_args, _) = build_safe_winget_store_args(Some("Telegram Desktop"), None, None)
+            .expect("name fallback");
+        assert!(name_args.windows(2).any(|w| w == ["--name", "Telegram Desktop"]));
+
+        assert!(build_safe_winget_store_args(Some("--override"), None, None).is_err());
+        assert!(build_safe_winget_store_args(None, Some("9NKS;calc.exe"), None).is_err());
+        assert!(build_safe_winget_store_args(Some("Bad\nName"), None, None).is_err());
+        assert!(build_safe_winget_store_args(None, None, None).is_err());
+    }
 }

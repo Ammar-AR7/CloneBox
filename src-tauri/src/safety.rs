@@ -482,6 +482,201 @@ pub fn is_safe_delete_root(path: &Path) -> bool {
     true
 }
 
+/// Returns `true` only if `raw_key` is a safe, app-specific Windows Registry subkey for deletion.
+/// Rejects hive roots, `SOFTWARE`/`SYSTEM`/`Classes` roots, OS/service/driver subtrees,
+/// `Environment` keys, and broad vendor roots with fewer than 2 subkey levels after `SOFTWARE`.
+pub fn is_safe_delete_registry_key(raw_key: &str) -> bool {
+    let trimmed = raw_key.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('*') || trimmed.contains('?')
+    {
+        return false;
+    }
+
+    let normalized = trimmed.replace('/', "\\");
+    let parts: Vec<String> = normalized
+        .split('\\')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if parts.is_empty() {
+        return false;
+    }
+
+    // Must start with a recognized registry hive alias.
+    let hive = match parts[0].as_str() {
+        "hklm" | "hkey_local_machine" => "hklm",
+        "hkcu" | "hkey_current_user" => "hkcu",
+        "hkcr" | "hkey_classes_root" => "hkcr",
+        "hku" | "hkey_users" => "hku",
+        "hkcc" | "hkey_current_config" => "hkcc",
+        _ => return false,
+    };
+
+    // Reject bare hive roots (`HKLM`, `HKCU`, ...).
+    let sub = &parts[1..];
+    if sub.is_empty() {
+        return false;
+    }
+
+    // Never allow deleting directly inside HKCR root / top-level classes/COM trees or HKU/HKCC roots.
+    if hive == "hkcr" || hive == "hkcc" {
+        return false;
+    }
+    if hive == "hku" && sub.len() < 3 {
+        return false;
+    }
+
+    // Reject `HKCU\Environment` (or any trailing `\Environment` under hive root).
+    if sub[0] == "environment" {
+        return false;
+    }
+    // Reject `HKLM\SYSTEM` root and critical subtrees.
+    if sub[0] == "system" {
+        if sub.len() == 1 {
+            return false;
+        }
+        // `SYSTEM\CurrentControlSet` (or `ControlSet001`, etc.)
+        if sub[1] == "currentcontrolset" || sub[1].starts_with("controlset") {
+            if sub.len() == 2 {
+                return false;
+            }
+            if sub[2] == "control" {
+                return false;
+            }
+            if sub[2] == "services" {
+                if sub.len() == 3 {
+                    return false;
+                }
+                const CRITICAL_SERVICES: &[&str] = &[
+                    "wuauserv",
+                    "bits",
+                    "cryptsvc",
+                    "rpcss",
+                    "dcomlaunch",
+                    "winmgmt",
+                    "windefend",
+                    "eventlog",
+                    "dhcp",
+                    "dnscache",
+                    "mpssvc",
+                    "trustedinstaller",
+                    "msiserver",
+                ];
+                if CRITICAL_SERVICES.contains(&sub[3].as_str()) {
+                    return false;
+                }
+            } else {
+                // Reject other direct `CurrentControlSet\*` roots (e.g. Enum, Hardware Profiles, Policies).
+                if sub.len() <= 3 {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Reject broad hive-level roots (`SOFTWARE`, `SOFTWARE\WOW6432Node`, `SOFTWARE\Classes`, `SYSTEM`, ...).
+    if sub[0] == "software" {
+        if sub.len() == 1 {
+            return false;
+        }
+        // Normalize past `WOW6432Node` so both 64-bit and 32-bit views share the exact same checks.
+        let eff = if sub[1] == "wow6432node" {
+            if sub.len() == 2 {
+                return false;
+            }
+            &sub[2..]
+        } else {
+            &sub[1..]
+        };
+
+        if eff.is_empty() {
+            return false;
+        }
+
+        // `SOFTWARE\Classes` root and top-level COM roots.
+        if eff[0] == "classes" {
+            if eff.len() == 1 {
+                return false;
+            }
+            if matches!(
+                eff[1].as_str(),
+                "clsid" | "typelib" | "interface" | "appid" | "mime" | "installer"
+            ) && eff.len() == 2
+            {
+                return false;
+            }
+            if eff.len() < 3 {
+                return false;
+            }
+        }
+
+        // Protect critical `Microsoft\*` subtrees (allowing ONLY explicit per-app `Uninstall\<subkey>`).
+        if eff[0] == "microsoft" {
+            if eff.len() == 1 {
+                return false;
+            }
+            let second = eff[1].as_str();
+            if second == "windows" {
+                // Allow ONLY `...\Microsoft\Windows\CurrentVersion\Uninstall\<app_subkey>`
+                let is_specific_uninstall_entry = eff.len() >= 5
+                    && eff[2] == "currentversion"
+                    && eff[3] == "uninstall"
+                    && !eff[4].is_empty();
+                if !is_specific_uninstall_entry {
+                    return false;
+                }
+            } else if second == "windows nt"
+                || second == "windows defender"
+                || second.starts_with("windows defender ")
+                || second == "shared tools"
+                || second == ".netframework"
+                || second == "visualcpp"
+                || second == "edgeupdate"
+                || second == "edgewebview"
+                || second == "cryptography"
+            {
+                return false;
+            }
+        }
+
+        // Reject broad vendor roots with fewer than 2 subkey levels after `SOFTWARE` (e.g. `HKLM\SOFTWARE\Google`).
+        if eff.len() < 2 {
+            // Allow single-level app key under `HKCU\SOFTWARE\<MyApp>` ONLY when not a known broad vendor.
+            if hive == "hkcu"
+                && !matches!(
+                    eff[0].as_str(),
+                    "microsoft"
+                        | "google"
+                        | "adobe"
+                        | "oracle"
+                        | "mozilla"
+                        | "apple"
+                        | "intel"
+                        | "nvidia"
+                        | "amd"
+                        | "valve"
+                        | "meta"
+                        | "policies"
+                        | "classes"
+                        | "clients"
+                        | "registeredapplications"
+                )
+            {
+                return true;
+            }
+            return false;
+        }
+    }
+
+    // Reject `*\Policies` root directly under any hive.
+    if sub[0] == "policies" && sub.len() <= 2 {
+        return false;
+    }
+
+    true
+}
+
 fn has_protected_windows_install_path(install_location: &str) -> bool {
     let trimmed = install_location.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
@@ -1822,5 +2017,80 @@ mod tests {
         assert_eq!(diffs[1].current_value.as_deref(), Some(r"C:\New"));
         assert_eq!(diffs[2].name, "REMOVED_VAR");
         assert_eq!(diffs[2].kind, EnvDiffKind::Removed);
+    }
+
+    #[test]
+    fn safe_delete_registry_key_blocks_os_roots_and_allows_app_keys() {
+        let unsafe_keys = [
+            "",
+            "   ",
+            "HKLM",
+            "HKCU",
+            "HKEY_LOCAL_MACHINE\\SOFTWARE",
+            "HKCU\\SOFTWARE",
+            "HKLM\\SOFTWARE\\WOW6432Node",
+            "HKLM\\SYSTEM",
+            "HKLM\\SYSTEM\\CurrentControlSet",
+            "HKLM\\SYSTEM\\CurrentControlSet\\Services",
+            "HKLM\\SYSTEM\\CurrentControlSet\\Services\\wuauserv",
+            "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WinDefend",
+            "HKLM\\SYSTEM\\CurrentControlSet\\Services\\TrustedInstaller",
+            "HKLM\\SYSTEM\\CurrentControlSet\\Services\\msiserver",
+            "HKLM\\SYSTEM\\CurrentControlSet\\Control",
+            "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+            "HKLM\\SYSTEM\\CurrentControlSet\\Control\\SafeBoot",
+            "HKLM\\SOFTWARE\\Classes",
+            "HKCU\\SOFTWARE\\Classes",
+            "HKLM\\SOFTWARE\\Classes\\CLSID",
+            "HKLM\\SOFTWARE\\Classes\\TypeLib",
+            "HKLM\\SOFTWARE\\Classes\\Interface",
+            "HKLM\\SOFTWARE\\Microsoft",
+            "HKCU\\SOFTWARE\\Microsoft",
+            "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft",
+            "HKLM\\SOFTWARE\\Google",
+            "HKLM\\SOFTWARE\\Adobe",
+            "HKLM\\SOFTWARE\\Microsoft\\Windows",
+            "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+            "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+            "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies",
+            "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+            "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions",
+            "HKLM\\SOFTWARE\\Microsoft\\Shared Tools\\MSInfo",
+            "HKLM\\SOFTWARE\\Microsoft\\.NETFramework\\v4.0.30319",
+            "HKLM\\SOFTWARE\\Microsoft\\VisualCpp\\14.0",
+            "HKLM\\SOFTWARE\\Microsoft\\EdgeUpdate\\Clients",
+            "HKLM\\SOFTWARE\\Microsoft\\EdgeWebView",
+            "HKLM\\SOFTWARE\\Microsoft\\Cryptography",
+            "HKCU\\Environment",
+            "HKCR\\*\\shell",
+            "HKLM\\SOFTWARE\\MyApp\\*",
+        ];
+
+        for k in unsafe_keys {
+            assert!(
+                !is_safe_delete_registry_key(k),
+                "Expected unsafe registry key: {}",
+                k
+            );
+        }
+
+        let safe_keys = [
+            r"HKLM\SOFTWARE\MyVendor\MyApp",
+            r"HKCU\SOFTWARE\MyApp",
+            r"HKCU\SOFTWARE\MyVendor\MyApp",
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MyApp",
+            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\{1234-5678}",
+            r"HKLM\SOFTWARE\WOW6432Node\MyVendor\MyApp",
+            r"HKLM\SYSTEM\CurrentControlSet\Services\MyCustomAppSvc",
+        ];
+
+        for k in safe_keys {
+            assert!(
+                is_safe_delete_registry_key(k),
+                "Expected safe registry key: {}",
+                k
+            );
+        }
     }
 }

@@ -1935,6 +1935,16 @@ fn validate_purge_config_safety(config: &PurgeConfig) -> Result<(), String> {
         }
     }
 
+    for raw_key in &config.registry_keys {
+        let trimmed = raw_key.trim();
+        if !trimmed.is_empty() && !crate::safety::is_safe_delete_registry_key(trimmed) {
+            return Err(format!(
+                "[SYSTEM_PROTECTED_APP] [UNSAFE_REGISTRY_KEY] Refusing to delete protected or broad registry key '{}' / تم رفض حذف مفتاح سجل محمي أو واسع '{}'",
+                trimmed, trimmed
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -1971,6 +1981,13 @@ fn execute_single_app_purge_cleanup(
     }
 
     for raw_key in &config.registry_keys {
+        if !crate::safety::is_safe_delete_registry_key(raw_key) {
+            errors.push(format!(
+                "[SYSTEM_PROTECTED_APP] [UNSAFE_REGISTRY_KEY] Refusing to delete protected or broad registry key '{}'",
+                raw_key
+            ));
+            continue;
+        }
         let Some((hive, key_path)) = parse_registry_hive_and_path(raw_key) else {
             continue;
         };
@@ -2980,6 +2997,34 @@ mod tests {
             .expect_err("batch purge must abort when any app is protected");
         assert!(batch_err.contains("[SYSTEM_PROTECTED_APP]"));
         assert!(safe_dir.exists(), "safe app must remain untouched on abort");
+
+        let unsafe_reg_keys = [
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            r"HKLM\SOFTWARE\Microsoft",
+            r"HKCU\Environment",
+        ];
+        for reg_key in unsafe_reg_keys {
+            let cfg = PurgeConfig {
+                app_id: "normal_app".to_string(),
+                install_location: None,
+                memory_paths: Vec::new(),
+                cache_paths: Vec::new(),
+                registry_keys: vec![reg_key.to_string()],
+                env_var_names: Vec::new(),
+                create_backup_snapshot: false,
+                backup_output_dir: None,
+                use_vault_backup: false,
+            };
+            let err = purge_app_sync_in_data_dir(&cfg, &data_dir)
+                .expect_err(&format!("Expected registry key blocked: {}", reg_key));
+            assert!(
+                err.contains("[SYSTEM_PROTECTED_APP]") && err.contains("[UNSAFE_REGISTRY_KEY]"),
+                "Missing shield tags for {}: {}",
+                reg_key,
+                err
+            );
+        }
 
         let _ = remove_path_robust(&root);
     }
