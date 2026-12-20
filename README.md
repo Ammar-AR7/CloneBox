@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-v2.0.0%20Ready%20(pkg%201.2.0)-00A0FF?style=flat-square" alt="Version v2.0.0 Ready (package.json 1.2.0)" />
+    <img src="https://img.shields.io/badge/Version-v2.0.0-00A0FF?style=flat-square" alt="Version v2.0.0" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-00A0FF?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Core-Tauri%20v2%20%2B%20Rust-0E284D?style=flat-square&logo=rust" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20TanStack-00A0FF?style=flat-square&logo=react" alt="React 19 + TanStack" />
@@ -122,7 +122,7 @@
 
 > للتفاصيل المعمارية الكاملة ومواصفات الصيغة الثنائية وجدول الـ 56 أمر IPC راجع [**DOCUMENTATION.md**](DOCUMENTATION.md).
 
-> **سجل الاختبارات المُتحقَّق منها (`v2.0.0 Ready`, `package.json v1.2.0`):** `52` اختبار Vitest عبر `10` ملفات (بما فيها `src/__tests__/v200.features.test.tsx`) + `134` اختبار Rust (`125` اختبار وحدة في `clonebox_lib` + `9` محاكاة E2E معزولة في `simulation_e2e` شاملة `sim_9_v200_contracts_browsers_sparse_and_purge_shield`) مع اجتياز `npx tsc --noEmit` و`npm run build` بصفر أخطاء.
+> **سجل الاختبارات المُتحقَّق منها (`v2.0.0`):** `52` اختبار Vitest عبر `10` ملفات (بما فيها `src/__tests__/v200.features.test.tsx`) + `134` اختبار Rust (`125` اختبار وحدة في `clonebox_lib` + `9` محاكاة E2E معزولة في `simulation_e2e` شاملة `sim_9_v200_contracts_browsers_sparse_and_purge_shield` واختبار استعادة الملفات المفردة `.gitconfig` كملفات وليس مجلدات) مع اجتياز `npx tsc --noEmit` و`npm run build` بصفر أخطاء.
 
 ---
 

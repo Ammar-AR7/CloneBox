@@ -230,8 +230,8 @@ describe('v1.2.0 Features: Dynamic Version, Localized Portability, Installer Fol
     }
   });
 
-  it('renders dynamic v1.2.0 version across AppShell and EngineIntegrationPanel (no stale v1.0.4)', async () => {
-    expect(APP_VERSION).toBe('1.2.0');
+  it('renders dynamic APP_VERSION across AppShell and EngineIntegrationPanel (no stale v1.0.4)', async () => {
+    expect(APP_VERSION).toBe('2.0.0');
 
     const shell = mountEl(
       <AppShell>
@@ -239,13 +239,13 @@ describe('v1.2.0 Features: Dynamic Version, Localized Portability, Installer Fol
       </AppShell>
     );
     await waitForCondition(() => {
-      expect(shell.container.textContent).toContain('CloneBox v1.2.0');
+      expect(shell.container.textContent).toContain(`CloneBox v${APP_VERSION}`);
       expect(shell.container.textContent).not.toContain('v1.0.4');
     });
 
     const settingsPanel = mountEl(<EngineIntegrationPanel />);
     await waitForCondition(() => {
-      expect(settingsPanel.container.textContent).toContain('v1.2.0');
+      expect(settingsPanel.container.textContent).toContain(`v${APP_VERSION}`);
       expect(settingsPanel.container.textContent).not.toContain('v1.0.4');
     });
   });
