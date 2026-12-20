@@ -13,11 +13,12 @@ import {
   ShieldCheck,
   Skull,
   Terminal,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import { Badge, Button, Card, PlainTechHint, ProgressBar, cn } from '@/shared/ui';
 import type { SupportedLanguage } from '@/core/store/useUIStore';
-import type { ConflictPolicy, PreflightReport } from '@/types/clonebox';
+import type { ArchiveCleanupMode, ConflictPolicy, PreflightReport } from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
 import { restoreTexts } from '../restoreI18n';
 
@@ -34,6 +35,15 @@ interface Step3PreflightProps {
   onElevateAdmin: () => void;
   onKillLockingProcesses: (pids: number[]) => void;
   onSkipExistingApps?: () => void;
+  archiveCleanupMode?: ArchiveCleanupMode;
+  onArchiveCleanupModeChange?: (mode: ArchiveCleanupMode) => void;
+  streamingConfirmed?: boolean;
+  onStreamingConfirmedChange?: (val: boolean) => void;
+  createSystemRestorePoint?: boolean;
+  onCreateSystemRestorePointChange?: (val: boolean) => void;
+  backupEnvBeforeRestore?: boolean;
+  onBackupEnvBeforeRestoreChange?: (val: boolean) => void;
+  isRunningSfxExe?: boolean;
 }
 
 export const Step3Preflight: React.FC<Step3PreflightProps> = ({
@@ -49,6 +59,15 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
   onElevateAdmin,
   onKillLockingProcesses,
   onSkipExistingApps,
+  archiveCleanupMode = 'keep',
+  onArchiveCleanupModeChange,
+  streamingConfirmed = false,
+  onStreamingConfirmedChange,
+  createSystemRestorePoint = true,
+  onCreateSystemRestorePointChange,
+  backupEnvBeforeRestore = true,
+  onBackupEnvBeforeRestoreChange,
+  isRunningSfxExe = false,
 }) => {
   const txt = restoreTexts[language].step3;
 
@@ -88,6 +107,16 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
     'overwrite_with_backup',
     'merge_newer',
   ];
+
+  const cleanupModeOptions: ArchiveCleanupMode[] = [
+    'keep',
+    'delete_after_success',
+    'streaming_reclaim',
+  ];
+
+  const streamingAllowed = Boolean(report.supportsSparseReclaim) && !isRunningSfxExe;
+  const streamingDisableReason =
+    report.sparseReclaimReason?.trim() || txt.streamingDisabledFallback;
 
   const flaggedExistingApps = (report.existingApps ?? []).filter(
     (app) => app.alreadyInstalled || app.isRunning
@@ -513,6 +542,207 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
           </div>
         </div>
       </Card>
+
+      {/* System Safety Net (Windows Restore Point + ENV Snapshot) */}
+      {(onCreateSystemRestorePointChange || onBackupEnvBeforeRestoreChange) && (
+        <Card data-testid="step3-safety-net-card" className="space-y-3">
+          <div>
+            <h3 className="text-xs font-extrabold text-[var(--color-title,#0E284D)] flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4 text-emerald-500" />
+              {txt.safetyNetTitle}
+            </h3>
+            <p className="text-[11px] text-[var(--color-muted,#475E7A)] mt-0.5">
+              {txt.safetyNetDesc}
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {onCreateSystemRestorePointChange && (
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40 cursor-pointer hover:border-[var(--color-primary,#00A0FF)]/50 transition-colors">
+                <input
+                  type="checkbox"
+                  checked={createSystemRestorePoint}
+                  onChange={(e) => onCreateSystemRestorePointChange(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[var(--color-primary,#00A0FF)] rounded shrink-0"
+                />
+                <div className="min-w-0 space-y-0.5">
+                  <span className="block text-xs font-bold text-[var(--color-title,#0E284D)]">
+                    {txt.createRestorePointLabel}
+                  </span>
+                  <span className="block text-[11px] text-[var(--color-muted,#475E7A)] leading-relaxed">
+                    {txt.createRestorePointDesc}
+                  </span>
+                </div>
+              </label>
+            )}
+            {onBackupEnvBeforeRestoreChange && (
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40 cursor-pointer hover:border-[var(--color-primary,#00A0FF)]/50 transition-colors">
+                <input
+                  type="checkbox"
+                  checked={backupEnvBeforeRestore}
+                  onChange={(e) => onBackupEnvBeforeRestoreChange(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[var(--color-primary,#00A0FF)] rounded shrink-0"
+                />
+                <div className="min-w-0 space-y-0.5">
+                  <span className="block text-xs font-bold text-[var(--color-title,#0E284D)]">
+                    {txt.backupEnvLabel}
+                  </span>
+                  <span className="block text-[11px] text-[var(--color-muted,#475E7A)] leading-relaxed">
+                    {txt.backupEnvDesc}
+                  </span>
+                </div>
+              </label>
+            )}
+          </div>
+        </Card>
+      )}
+
+      {/* Optional Archive Cleanup Selector */}
+      {onArchiveCleanupModeChange && (
+        <Card data-testid="step3-archive-cleanup-card" className="space-y-3">
+          <div>
+            <h3 className="text-xs font-extrabold text-[var(--color-title,#0E284D)] flex items-center gap-1.5">
+              <Trash2 className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
+              {txt.archiveCleanupTitle}
+            </h3>
+            <p className="text-[11px] text-[var(--color-muted,#475E7A)] mt-0.5">
+              {txt.archiveCleanupDesc}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            {cleanupModeOptions.map((opt) => {
+              const isStreaming = opt === 'streaming_reclaim';
+              const disabled = isStreaming && !streamingAllowed;
+              const selected = archiveCleanupMode === opt;
+              const copy = txt.archiveCleanupModes[opt];
+
+              return (
+                <button
+                  key={opt}
+                  type="button"
+                  disabled={disabled}
+                  data-testid={`cleanup-mode-${opt}`}
+                  onClick={() => {
+                    if (disabled) return;
+                    onArchiveCleanupModeChange(opt);
+                    if (opt !== 'streaming_reclaim' && onStreamingConfirmedChange) {
+                      onStreamingConfirmedChange(false);
+                    }
+                  }}
+                  className={cn(
+                    'text-start p-3 rounded-xl border transition-all space-y-1.5 flex flex-col justify-between',
+                    disabled
+                      ? 'opacity-60 cursor-not-allowed border-[var(--surface-border,#DDE7F3)] bg-slate-100/60 dark:bg-slate-900/30'
+                      : selected
+                        ? isStreaming
+                          ? 'border-rose-500 bg-rose-500/10 ring-2 ring-rose-500/20'
+                          : 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/10 ring-2 ring-[#00A0FF]/20'
+                        : 'border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40 hover:border-[var(--color-primary,#00A0FF)]/50'
+                  )}
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+                        {copy.title}
+                      </span>
+                      <span
+                        className={cn(
+                          'w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 mt-0.5',
+                          selected
+                            ? isStreaming
+                              ? 'border-rose-500'
+                              : 'border-[var(--color-primary,#00A0FF)]'
+                            : 'border-slate-400'
+                        )}
+                      >
+                        {selected && (
+                          <span
+                            className={cn(
+                              'w-2 h-2 rounded-full',
+                              isStreaming
+                                ? 'bg-rose-500'
+                                : 'bg-[var(--color-primary,#00A0FF)]'
+                            )}
+                          />
+                        )}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[var(--color-muted,#475E7A)] leading-relaxed">
+                      {copy.desc}
+                    </p>
+                  </div>
+
+                  {disabled && (
+                    <div className="pt-1 space-y-1">
+                      <Badge variant="warning" className="text-[10px]">
+                        {txt.streamingDisabledBadge}
+                      </Badge>
+                      <p className="text-[10px] text-amber-700 dark:text-amber-300 leading-snug">
+                        {streamingDisableReason}
+                      </p>
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Streaming Reclaim Space Savings + Mandatory Red Warning */}
+          {archiveCleanupMode === 'streaming_reclaim' && streamingAllowed && (
+            <div className="space-y-2.5 pt-1">
+              {(report.streamingPeakRequiredBytes !== undefined ||
+                report.streamingSavingsBytes !== undefined) && (
+                <div className="flex flex-wrap items-center gap-2 text-xs p-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200">
+                  {report.streamingPeakRequiredBytes !== undefined && (
+                    <Badge variant="neutral">
+                      {txt.streamingPeakLabel}:{' '}
+                      <BidiBytes bytes={report.streamingPeakRequiredBytes} lang={language} />
+                    </Badge>
+                  )}
+                  {report.streamingSavingsBytes !== undefined &&
+                    report.streamingSavingsBytes > 0 && (
+                      <Badge variant="success">
+                        {txt.streamingSavedLabel}:{' '}
+                        <BidiBytes bytes={report.streamingSavingsBytes} lang={language} />
+                      </Badge>
+                    )}
+                </div>
+              )}
+
+              <div
+                data-testid="step3-streaming-warning"
+                className="rounded-xl border-2 border-rose-500/60 bg-rose-500/10 p-3.5 space-y-2.5"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0 space-y-0.5">
+                    <h4 className="text-xs font-black text-rose-800 dark:text-rose-200">
+                      {txt.streamingWarningTitle}
+                    </h4>
+                    <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 leading-relaxed">
+                      {txt.streamingWarningDesc}
+                    </p>
+                  </div>
+                </div>
+                {onStreamingConfirmedChange && (
+                  <label className="flex items-start gap-2 pt-2 border-t border-rose-500/30 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      data-testid="step3-streaming-confirm-checkbox"
+                      checked={streamingConfirmed}
+                      onChange={(e) => onStreamingConfirmedChange(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-rose-600 rounded shrink-0"
+                    />
+                    <span className="text-xs font-bold text-rose-900 dark:text-rose-100 leading-snug">
+                      {txt.streamingConfirmLabel}
+                    </span>
+                  </label>
+                )}
+              </div>
+            </div>
+          )}
+        </Card>
+      )}
 
       {/* Warnings */}
       {report.warnings.length > 0 && (

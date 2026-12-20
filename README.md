@@ -9,11 +9,11 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.2.0%20(Beta)-00A0FF?style=flat-square" alt="Version 1.2.0 (Beta)" />
+    <img src="https://img.shields.io/badge/Version-v2.0.0%20Ready%20(pkg%201.2.0)-00A0FF?style=flat-square" alt="Version v2.0.0 Ready (package.json 1.2.0)" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-00A0FF?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Core-Tauri%20v2%20%2B%20Rust-0E284D?style=flat-square&logo=rust" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20TanStack-00A0FF?style=flat-square&logo=react" alt="React 19 + TanStack" />
-    <img src="https://img.shields.io/badge/Tests-46%20Vitest%20%2B%20105%20Rust%20Pass-10B981?style=flat-square" alt="46 Vitest + 105 Rust Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-52%20Vitest%20%2B%20134%20Rust%20Pass-10B981?style=flat-square" alt="52 Vitest + 134 Rust Tests Passing" />
     <img src="https://img.shields.io/badge/Docs-DOCUMENTATION.md-10B981?style=flat-square" alt="Documentation" />
   </p>
 
@@ -97,9 +97,32 @@
 - **ناقل الأقراص المحلي والحذف النظيف:** نقل البرامج ومجلدات الكاش الثقيلة بين الأقراص (`C:` ← `D:`) عبر `NTFS Directory Junction` أو تحديث الريجستري و`ENV` مع تحقق `SHA-256`، وحارس العمليات المقفولة (`Process Guard`). يتضمن **الحذف النظيف (`Clean Purge`)** وحماية التحديد المتعدد وفحص `UAC` + رصد `[ADMIN_REQUIRED]` مع زر رفع صلاحيات بنقرة واحدة.
 - **تكامل Windows الأصلي:** منع فتح التطبيق أكثر من مرة (`Single Instance IPC 127.0.0.1:47839`)، ربط امتداد `.clonebox`، شريط التقدم على شريط المهام (`ITaskbarList3`)، صينية النظام (`System Tray`)، إشعارات `WinRT`، والرفع الذكي لصلاحيات `UAC` مع نافذة حماية تمنع مقاطعة العمليات النشطة.
 
-> للتفاصيل المعمارية الكاملة ومواصفات الصيغة الثنائية وجدول الـ 47 أمر IPC راجع [**DOCUMENTATION.md**](DOCUMENTATION.md).
+### 4. منظومة `v1.3.0 → v2.0.0`: العقود، المتصفحات، الفك والحذف الذكي، ودرع الأمان
+- **مستعيد عقود النظام واختبارات الدخان الحقيقية (`archive/contracts.rs`):**
+  - استعادة أوفلاين كاملة لتكامل **`Rust + Visual Studio 2022 + Windows Kits/SDK`** عبر حفظ `C:\ProgramData\Microsoft\VisualStudio\Setup` (مصنّف `Pinned`)، وتسجيل COM DLLs (`regsvr32.exe /s` لـ `x64` و`x86` من `System32`/`SysWOW64`)، والكتابة المزدوجة في الريجستري (`KEY_WOW64_64KEY` و`KEY_WOW64_32KEY`) لمفاتيح `KitsRoot10` و`Microsoft SDKs\Windows\v10.0` باكتشاف ديناميكي لأحدث إصدار SDK فعلي يحتوي على `um\x64\kernel32.lib`.
+  - **اختبارات دخان حقيقية (`run_smoke_tests`)** بعد الاستعادة: فحص فعلي لبناء وربط `rustc` (`fn main(){}` في `%TEMP%` مع تنظيف تلقائي)، فحص `vswhere.exe`، `python`/`pip`، `node`/`npm`، `flutter`+متغيرات البيئة، `dotnet`، `java`، و`go`.
+  - زر **«إصلاح تلقائي لعقود النظام» (`auto_repair_os_contracts`)** بنقرة واحدة لإعادة تطبيق العقود دون إعادة فك الأرشيف.
+- **مراجعة الوصفات الـ 21 والحكم الصادق على القابلية للنقل (`PortabilityVerdict` + `tokens.rs`):**
+  - تقييم شفاف قبل التغليف لكل بيئة وبرامج مختارة يتضمن **مستوى الثقة** (`high` 95–100% | `medium` 75–90% | `low` <50%)، والتوصية (`recommended` / `recommended_with_notes` / `not_recommended_raw`)، وقائمة واضحة بـ **«ما سيعمل تلقائياً / القيود أو الخطوات الإضافية»**.
+  - إعادة كتابة المسارات تلقائياً عند النقل في `archive/tokens.rs` لملفات **`.android\avd\*.ini`** (`path=`, `path.rel=`)، و**`pyvenv.cfg`** (`home`, `executable`, `command`)، وملف إضافات **VS Code / Cursor `extensions.json`** (`location.path`, `fsPath`, `external` مع ترميز `file:///`) مع استثناء Firefox `extensions.json`.
+- **الخطوة 2 من معالج الاستعادة — المسارات الأساسية أولاً (`Step2HeavyPaths`):**
+  - عرض **مسارات تثبيت البرامج الأساسية (Runtime Install Paths)** بارزةً ومفتوحة دائماً في أعلى الشاشة مع اختيار القرص والمساحة الحية، بينما جُمِعت التفاصيل العميقة والمتقدمة (`AppData`، مجلدات الكاش، معاينة `ENV`، مفاتيح `NTFS Junction`/الاختصارات) داخل قائمة قابلة للطي (`Accordion`) مطوية افتراضياً في وضعي `full` و`custom` ومفتوحة تلقائياً في `memory_only` و`cache_merge` مع شارات العدادات والتعديلات النشطة.
+- **الفك والحذف الاختياري لتوفير المساحة (`ArchiveCleanupMode`):**
+  - **`keep` (افتراضي):** الإبقاء على ملف الحزمة آمناً.
+  - **`delete_after_success`:** حذف ملف `.clonebox` تلقائياً فقط بعد اكتمال الفك والتحقق بنجاح مع إبقاء التراجع (`Rollback`) سليماً وتجنب حذف ملفات `.exe` SFX النشطة.
+  - **`streaming_reclaim` (NTFS/ReFS Sparse):** تحرير المساحة تدريجياً أثناء الفك عبر `FSCTL_SET_SPARSE` وتفريغ النطاقات المحاذاة داخلياً عند حد `64 KiB` (`FSCTL_SET_ZERO_DATA`) بعد استخراج والتحقق من كل كتلة — مع إظهار **ذروة المساحة المطلوبة والتوفير المتوقع**، وتحذير أحمر صريح + خانة تأكيد إجبارية (لأن انقطاع الكهرباء يتلف الأرشيف الأصلي ويعطّل `Rollback`)، وتعطيل تلقائي على `FAT32`/`exFAT` أو عند تشغيل `.exe` SFX.
+- **محرك بروفايلات وحسابات المتصفحات (`discovery/browsers.rs`):**
+  - دعم **Chrome وEdge وBrave وOpera / Opera GX وVivaldi وFirefox** بقراءة الأسماء الحقيقية وإيميلات الحسابات، وفصل **ملفات التشغيل / ذاكرة البروفايل / مجلدات الكاش** (وإزالة خطأ تصنيف `key4.db` كـ DPAPI في `footprint.rs`).
+  - تصنيف صادق للتشفير دون أي محاولة لتجاوز أو فك App-Bound: **`firefox_portable_nss`** (محمول 100% بين الأجهزة) مقابل **`chromium_dpapi_v10`** و**`chromium_app_bound_v20`** (يعمل على نفس الجهاز، ويتطلب إعادة تسجيل دخول على جهاز جديد مع خيار إرفاق **`Passwords.csv`** مشفراً بـ `AES-256-GCM` وروابط التصدير السريعة).
+  - **تحقق ما بعد الاستعادة (`BrowserVerificationResult`):** شارات واضحة (`PortableReady` / `SameMachineReady` / `ReloginRequired` / `MissingProfile`) وفحص وجود المفضلة والإضافات والسجل والكوكيز وبيانات الدخول.
+- **درع الحذف النظيف وشبكة الأمان للنظام (`safety.rs`):**
+  - **Clean Purge Shield:** إخفاء ومنع حذف مكونات نظام Windows والتعريفات (`NVIDIA`/`AMD`/`Intel`/`Realtek`...) والمكتبات الأساسية (`VC++ Redist`, `.NET Runtime`, `Edge`/`WebView2`, `DirectX`, `OpenAL`, `Vulkan`) وبرامج الحماية (`Defender`, `Avast`, `Kaspersky`...) وتطبيق `CloneBox` نفسه، وقفل تطبيقات `system_bound` (مثل `SQL Server`, `Hyper-V`, `WSL`, `VirtualBox`, `VMware`, `Visual Studio Core`) مع زر **«تشغيل مزيل ويندوز الرسمي»** (`launch_official_uninstaller`)، وحظر الجذور غير الآمنة (`C:\`, `C:\Windows*`, `C:\Program Files`, `Users\<user>`, `AppData`, `Documents`, `Desktop`, `Downloads`, `Public`, `WindowsApps`) برمز `[SYSTEM_PROTECTED_APP]` / `[UNSAFE_DELETE_ROOT]` قبل أي لمس للملفات.
+  - **نقطة استعادة Windows (`create_system_restore_point`):** إنشاء اختياري قبل الاستعادة (أو يدوياً من الإعدادات) عبر `Checkpoint-Computer` مع رسائل عربية/إنجليزية لحالات عدم وجود صلاحية مسؤول أو حد الـ 24 ساعة أو تعطيل الخدمة.
+  - **لقطات متغيرات البيئة الدائمة (`ENV Snapshots`):** حفظ تلقائي ويدوي في `%LOCALAPPDATA%\CloneBox\env_backups\` بصيغتي **JSON + ملف `.reg` v5.00** للاستعادة المزدوجة في الطوارئ (مع الاحتفاظ بآخر 20 لقطة)، وعارض فروقات (`diff_env_backup`) واستعادة بنقرة واحدة (`restore_env_backup`) مع `WM_SETTINGCHANGE` ومُنقّي/مدمج `PATH` (`deduplicate_and_sanitize_path` / `merge_path_lists`).
 
-> **سجل الاختبارات المُتحقَّق منها في `v1.2.0 (Beta)`:** `46` اختبار Vitest عبر `9` ملفات + `105` اختبار Rust (`97` اختبار وحدة في `clonebox_lib` + `8` محاكاة E2E معزولة في `simulation_e2e`) مع اجتياز `npx tsc --noEmit` وبناء `clonebox-sfx-stub`.
+> للتفاصيل المعمارية الكاملة ومواصفات الصيغة الثنائية وجدول الـ 56 أمر IPC راجع [**DOCUMENTATION.md**](DOCUMENTATION.md).
+
+> **سجل الاختبارات المُتحقَّق منها (`v2.0.0 Ready`, `package.json v1.2.0`):** `52` اختبار Vitest عبر `10` ملفات (بما فيها `src/__tests__/v200.features.test.tsx`) + `134` اختبار Rust (`125` اختبار وحدة في `clonebox_lib` + `9` محاكاة E2E معزولة في `simulation_e2e` شاملة `sim_9_v200_contracts_browsers_sparse_and_purge_shield`) مع اجتياز `npx tsc --noEmit` و`npm run build` بصفر أخطاء.
 
 ---
 

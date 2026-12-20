@@ -693,6 +693,7 @@ fn apply_remap_strategy(
     if !config.env_var_names.is_empty() {
         let current_envs = crate::discovery::registry::read_env_vars();
         let mut env_changed = false;
+        let mut env_backed_up = false;
 
         for env_name in &config.env_var_names {
             let trimmed = env_name.trim();
@@ -706,7 +707,11 @@ fn apply_remap_strategy(
                 let (replaced, changed) =
                     replace_path_case_insensitive(&entry.value, source_clean, target_clean);
                 let new_val = if changed {
-                    replaced
+                    if entry.is_path_list || entry.name.eq_ignore_ascii_case("PATH") {
+                        crate::safety::deduplicate_and_sanitize_path(&replaced, 32_760)
+                    } else {
+                        replaced
+                    }
                 } else if !entry.is_path_list
                     && !crate::discovery::registry::is_protected_env_var(&entry.name)
                 {
@@ -717,6 +722,14 @@ fn apply_remap_strategy(
                 };
 
                 if new_val != entry.value {
+                    if !env_backed_up {
+                        let reason = format!(
+                            "before_move:{}",
+                            config.app_id.as_deref().unwrap_or("app")
+                        );
+                        let _ = crate::safety::backup_env_vars(&reason);
+                        env_backed_up = true;
+                    }
                     state.env_backups.push((
                         entry.scope.clone(),
                         entry.name.clone(),
@@ -1861,6 +1874,9 @@ fn create_purge_backup_archive(
         footprint_overrides: HashMap::new(),
         app_layer_selections: HashMap::new(),
         turbo_mode: true,
+        create_system_restore_point: false,
+        backup_env_before_pack: false,
+        browser_password_csv_paths: HashMap::new(),
     };
 
     let res = crate::archive::packer::pack_bundle_with_options(
@@ -1876,6 +1892,52 @@ fn create_purge_backup_archive(
     Ok(res.package_path)
 }
 
+fn validate_purge_config_safety(config: &PurgeConfig) -> Result<(), String> {
+    let normalized_name = config.app_id.replace(['-', '_'], " ");
+    let install_loc = config.install_location.as_deref().unwrap_or("");
+    let verdict = crate::safety::is_system_protected_app(
+        &normalized_name,
+        "",
+        install_loc,
+        "",
+        None,
+        false,
+        None,
+    );
+
+    if verdict.block_manual_purge {
+        let unsafe_tag = if verdict
+            .reasons
+            .contains(&crate::safety::SystemProtectionReason::UnsafeRootPath)
+        {
+            " [UNSAFE_DELETE_ROOT]"
+        } else {
+            ""
+        };
+        let reason_en = verdict
+            .reason_en
+            .unwrap_or_else(|| "Protected system application".to_string());
+        let reason_ar = verdict
+            .reason_ar
+            .unwrap_or_else(|| "تطبيق نظام محمي".to_string());
+        return Err(format!(
+            "[SYSTEM_PROTECTED_APP]{} Refusing manual purge of '{}': {} / تم رفض الحذف اليدوي للتطبيق '{}': {}",
+            unsafe_tag, config.app_id, reason_en, config.app_id, reason_ar
+        ));
+    }
+
+    for p in collect_deduped_purge_paths(config) {
+        if !crate::safety::is_safe_delete_root(Path::new(&p)) {
+            return Err(format!(
+                "[SYSTEM_PROTECTED_APP] [UNSAFE_DELETE_ROOT] Refusing to delete unsafe root directory '{}' / تم رفض حذف مسار جذري غير آمن '{}'",
+                p, p
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 fn execute_single_app_purge_cleanup(
     config: &PurgeConfig,
     current_envs: &[EnvVarEntry],
@@ -1888,6 +1950,13 @@ fn execute_single_app_purge_cleanup(
 
     for p in &unique_paths {
         let target = Path::new(p);
+        if !crate::safety::is_safe_delete_root(target) {
+            errors.push(format!(
+                "[SYSTEM_PROTECTED_APP] [UNSAFE_DELETE_ROOT] Refusing to delete unsafe root directory '{}'",
+                p
+            ));
+            continue;
+        }
         if fs::symlink_metadata(target).is_err() {
             continue;
         }
@@ -1985,6 +2054,9 @@ fn purge_app_sync_internal(
     free_space_override: Option<(&str, u64)>,
 ) -> Result<PurgeResult, String> {
     let started = Instant::now();
+    // Enforce Clean Purge Shield before backing up or touching any file/registry/ENV.
+    validate_purge_config_safety(config)?;
+
     let current_envs = if config.env_var_names.is_empty() {
         Vec::new()
     } else {
@@ -2014,6 +2086,10 @@ fn purge_app_sync_internal(
     } else {
         None
     };
+
+    if !config.env_var_names.is_empty() && !current_envs.is_empty() {
+        let _ = crate::safety::backup_env_vars(&format!("before_purge:{}", config.app_id));
+    }
 
     let (removed_paths, removed_registry_keys, freed_bytes, env_removed, errors) =
         execute_single_app_purge_cleanup(config, &current_envs);
@@ -2093,6 +2169,11 @@ fn purge_apps_batch_sync_internal(
         return Err("No applications selected for batch purge.".to_string());
     }
 
+    // 0. Enforce Clean Purge Shield on every selected app BEFORE lock checks, backups, or deletions
+    for app_cfg in &config.apps {
+        validate_purge_config_safety(app_cfg)?;
+    }
+
     // 1. Collect & deduplicate all target paths across selected apps and check locks first
     let mut seen_lock_paths = HashSet::new();
     let mut all_lock_paths: Vec<String> = Vec::new();
@@ -2170,6 +2251,13 @@ fn purge_apps_batch_sync_internal(
     };
 
     // 3. Safely remove files, registry keys, and env vars per app
+    if needs_envs && !current_envs.is_empty() {
+        let _ = crate::safety::backup_env_vars(&format!(
+            "before_batch_purge:{}",
+            config.apps.len()
+        ));
+    }
+
     let mut results: Vec<BatchPurgeAppResult> = Vec::with_capacity(config.apps.len());
     let mut total_freed_bytes: u64 = 0;
     let mut any_env_removed = false;
@@ -2263,6 +2351,93 @@ pub async fn purge_apps_batch(config: BatchPurgeConfig) -> Result<BatchPurgeResu
     tauri::async_runtime::spawn_blocking(move || purge_apps_batch_sync(&config))
         .await
         .map_err(|e| format!("Batch purge task panicked: {}", e))?
+}
+
+fn split_uninstall_command(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(close_idx) = rest.find('"') {
+            let exe = rest[..close_idx].trim().to_string();
+            let args = rest[close_idx + 1..].trim().to_string();
+            return (exe, args);
+        }
+    }
+    if let Some(ws_idx) = trimmed.find(char::is_whitespace) {
+        (
+            trimmed[..ws_idx].trim().to_string(),
+            trimmed[ws_idx..].trim().to_string(),
+        )
+    } else {
+        (trimmed.to_string(), String::new())
+    }
+}
+
+/// Safely launches an application's official Windows uninstaller string without deleting
+/// any files manually. Spawns non-blockingly so the UI stays responsive.
+pub fn launch_official_uninstaller(uninstall_string: &str) -> Result<String, String> {
+    let trimmed = uninstall_string.trim();
+    if trimmed.is_empty() {
+        return Err("Uninstall command must not be empty.".to_string());
+    }
+    if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err("Uninstall command contains invalid control characters.".to_string());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = trimmed;
+        Err("Launching official Windows uninstallers is only supported on Windows.".to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let (exe_part, args_part) = split_uninstall_command(trimmed);
+        let exe_lower = exe_part.to_ascii_lowercase();
+
+        // Direct spawn for msiexec avoids shell metacharacter handling.
+        if exe_lower == "msiexec"
+            || exe_lower == "msiexec.exe"
+            || exe_lower.ends_with("\\msiexec.exe")
+        {
+            let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let msiexec = PathBuf::from(sys_root).join("System32").join("msiexec.exe");
+            let mut cmd = std::process::Command::new(msiexec);
+            if !args_part.is_empty() {
+                cmd.raw_arg(&args_part);
+            }
+            cmd.spawn()
+                .map_err(|e| tag_admin_required_if_denied(format!("Failed to launch msiexec: {}", e)))?;
+            return Ok(format!("Launched official uninstaller: {}", trimmed));
+        }
+
+        // Direct spawn when quoted/unquoted executable path exists on disk.
+        if !exe_part.is_empty() && Path::new(&exe_part).is_file() {
+            let mut cmd = std::process::Command::new(&exe_part);
+            if !args_part.is_empty() {
+                cmd.raw_arg(&args_part);
+            }
+            cmd.spawn().map_err(|e| {
+                tag_admin_required_if_denied(format!(
+                    "Failed to launch official uninstaller '{}': {}",
+                    exe_part, e
+                ))
+            })?;
+            return Ok(format!("Launched official uninstaller: {}", exe_part));
+        }
+
+        // Fallback via cmd.exe /D /S /C for shell-resolved uninstall commands.
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.raw_arg(format!("/D /S /C \"{}\"", trimmed));
+        cmd.spawn().map_err(|e| {
+            tag_admin_required_if_denied(format!(
+                "Failed to launch official uninstaller command: {}",
+                e
+            ))
+        })?;
+        Ok(format!("Launched official uninstaller: {}", trimmed))
+    }
 }
 
 #[cfg(test)]
@@ -2720,5 +2895,107 @@ mod tests {
         let normal_err = std::io::Error::new(std::io::ErrorKind::NotFound, "not found");
         let normal_msg = format_io_err("Missing file", normal_err);
         assert!(!normal_msg.contains("[ADMIN_REQUIRED]"));
+    }
+
+    #[test]
+    fn clean_purge_shield_blocks_protected_apps_and_unsafe_roots() {
+        let root = make_temp_dir("purge_shield");
+        let data_dir = root.join("Data");
+        let safe_dir = root.join("NormalApp");
+        fs::create_dir_all(&safe_dir).unwrap();
+        fs::write(safe_dir.join("ok.bin"), b"ok").unwrap();
+
+        let cases = [
+            ("microsoft-edge-webview2-runtime", None),
+            ("Microsoft Visual C++ 2015-2022 Redistributable (x64)", None),
+            ("nvidia-graphics-driver", None),
+            ("clonebox", None),
+            ("some-normal-app", Some(r"C:\Program Files")),
+            ("some-normal-app", Some(r"C:\Windows\System32\driver")),
+            ("some-normal-app", Some(r"C:\Users\Alice\AppData\Local")),
+        ];
+
+        for (app_id, loc) in cases {
+            let cfg = PurgeConfig {
+                app_id: app_id.to_string(),
+                install_location: loc.map(str::to_string),
+                memory_paths: Vec::new(),
+                cache_paths: Vec::new(),
+                registry_keys: Vec::new(),
+                env_var_names: Vec::new(),
+                create_backup_snapshot: false,
+                backup_output_dir: None,
+                use_vault_backup: false,
+            };
+            let err = purge_app_sync_in_data_dir(&cfg, &data_dir)
+                .expect_err(&format!("Expected purge blocked for {} ({:?})", app_id, loc));
+            assert!(
+                err.contains("[SYSTEM_PROTECTED_APP]"),
+                "Missing [SYSTEM_PROTECTED_APP] tag for {} ({:?}): {}",
+                app_id,
+                loc,
+                err
+            );
+            if loc.is_some() {
+                assert!(
+                    err.contains("[UNSAFE_DELETE_ROOT]") || app_id == "clonebox",
+                    "Missing [UNSAFE_DELETE_ROOT] for {:?}: {}",
+                    loc,
+                    err
+                );
+            }
+        }
+
+        // Batch purge must abort BEFORE deleting even the safe app if any item is protected.
+        let batch_cfg = BatchPurgeConfig {
+            apps: vec![
+                PurgeConfig {
+                    app_id: "normal_app".to_string(),
+                    install_location: Some(safe_dir.to_string_lossy().to_string()),
+                    memory_paths: Vec::new(),
+                    cache_paths: Vec::new(),
+                    registry_keys: Vec::new(),
+                    env_var_names: Vec::new(),
+                    create_backup_snapshot: false,
+                    backup_output_dir: None,
+                    use_vault_backup: false,
+                },
+                PurgeConfig {
+                    app_id: "nvidia-graphics-driver".to_string(),
+                    install_location: None,
+                    memory_paths: Vec::new(),
+                    cache_paths: Vec::new(),
+                    registry_keys: Vec::new(),
+                    env_var_names: Vec::new(),
+                    create_backup_snapshot: false,
+                    backup_output_dir: None,
+                    use_vault_backup: false,
+                },
+            ],
+            single_archive_path: None,
+            backup_output_dir: None,
+            create_backup_snapshot: false,
+        };
+        let batch_err = purge_apps_batch_sync_in_data_dir(&batch_cfg, &data_dir)
+            .expect_err("batch purge must abort when any app is protected");
+        assert!(batch_err.contains("[SYSTEM_PROTECTED_APP]"));
+        assert!(safe_dir.exists(), "safe app must remain untouched on abort");
+
+        let _ = remove_path_robust(&root);
+    }
+
+    #[test]
+    fn launch_official_uninstaller_validates_and_splits_quoted_commands() {
+        assert!(launch_official_uninstaller("").is_err());
+        assert!(launch_official_uninstaller("   ").is_err());
+        assert!(launch_official_uninstaller("msiexec.exe /x {1}\r\nwhoami").is_err());
+
+        let (exe, args) = split_uninstall_command(r#""C:\Program Files\Demo\unins000.exe" /SILENT /NORESTART"#);
+        assert_eq!(exe, r"C:\Program Files\Demo\unins000.exe");
+        assert_eq!(args, "/SILENT /NORESTART");
+
+        let (msi, msi_args) = split_uninstall_command("msiexec.exe /X{1234-5678}");
+        assert_eq!(msi, "msiexec.exe");
+        assert_eq!(msi_args, "/X{1234-5678}");
     }
 }

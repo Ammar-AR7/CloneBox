@@ -14,6 +14,199 @@ export interface PortabilityWarning {
 
 export type PortabilityTier = 'portable' | 'relocatable_remap' | 'system_bound';
 
+export type SuccessConfidence = 'high' | 'medium' | 'low';
+
+export type PortabilityRecommendation =
+  | 'recommended'
+  | 'recommended_with_notes'
+  | 'not_recommended_raw';
+
+export interface PortabilityVerdict {
+  successConfidence: SuccessConfidence;
+  successRangeLabel: string;
+  recommendation: PortabilityRecommendation;
+  willWorkItems: string[];
+  limitationsItems: string[];
+}
+
+export type ArchiveCleanupMode = 'keep' | 'delete_after_success' | 'streaming_reclaim';
+
+export type BrowserFamily = 'chrome' | 'edge' | 'brave' | 'opera' | 'vivaldi' | 'firefox';
+
+export type BrowserCredentialMode =
+  | 'firefox_portable_nss'
+  | 'chromium_dpapi_v10'
+  | 'chromium_app_bound_v20';
+
+export interface BrowserProfileInfo {
+  browser: BrowserFamily;
+  browserName: string;
+  profileDirName: string;
+  displayName: string;
+  accountEmail?: string;
+  profilePath: string;
+  userDataRoot: string;
+  memorySizeBytes: number;
+  cacheSizeBytes: number;
+  cachePaths: string[];
+  credentialMode: BrowserCredentialMode;
+  hasBookmarks: boolean;
+  hasHistory: boolean;
+  hasExtensions: boolean;
+  hasLogins: boolean;
+  hasCookies: boolean;
+  isDefault: boolean;
+  exportPasswordsUrl: string;
+  importPasswordsUrl: string;
+}
+
+export interface BrowserDiscoveryResult {
+  browser: BrowserFamily;
+  browserName: string;
+  userDataRoot: string;
+  localStatePath?: string;
+  credentialMode: BrowserCredentialMode;
+  profiles: BrowserProfileInfo[];
+  totalMemoryBytes: number;
+  totalCacheBytes: number;
+  warnings: string[];
+}
+
+export interface BrowserPasswordsAttachmentMeta {
+  browser: BrowserFamily;
+  profileDirName: string;
+  relativeArchivePath: string;
+  sourceFileName: string;
+  encrypted: boolean;
+}
+
+export type BrowserProfileVerificationStatus =
+  | 'portable_ready'
+  | 'same_machine_ready'
+  | 'relogin_required'
+  | 'missing_profile';
+
+export interface BrowserVerificationResult {
+  browser: BrowserFamily;
+  browserName: string;
+  profileDirName: string;
+  displayName: string;
+  accountEmail?: string;
+  credentialMode: BrowserCredentialMode;
+  status: BrowserProfileVerificationStatus;
+  bookmarksRestored: boolean;
+  extensionsRestored: boolean;
+  historyRestored: boolean;
+  cookiesPresent: boolean;
+  loginsPresent: boolean;
+  localStatePresent: boolean;
+  messageAr: string;
+  messageEn: string;
+  actionUrl?: string;
+}
+
+export interface RegistryContractValue {
+  name: string;
+  value: string;
+  valueType: string;
+}
+
+export type OsContract =
+  | { kind: 'com_register'; dllPath: string; arch: string }
+  | { kind: 'registry_dual_write'; subkeyPath: string; values: RegistryContractValue[] }
+  | {
+      kind: 'windows_service_register';
+      serviceName: string;
+      displayName: string;
+      binPath: string;
+      dataDir?: string;
+      startType?: string;
+    }
+  | { kind: 'runtime_prereq_check'; runtimeId: string; label: string; requiredFor: string[] };
+
+export interface ContractApplyItemResult {
+  contractKind: string;
+  target: string;
+  success: boolean;
+  skipped: boolean;
+  message: string;
+}
+
+export interface ContractApplyReport {
+  applied: number;
+  failed: number;
+  skipped: number;
+  items: ContractApplyItemResult[];
+  warnings: string[];
+}
+
+export interface SmokeTestCheckResult {
+  id: string;
+  label: string;
+  passed: boolean;
+  output: string;
+  exitCode?: number;
+  repairable: boolean;
+}
+
+export type SystemProtectionReason =
+  | 'system_component'
+  | 'protected_windows_path'
+  | 'critical_runtime'
+  | 'hardware_driver'
+  | 'antivirus_security'
+  | 'self_clone_box'
+  | 'system_bound_app'
+  | 'unsafe_root_path';
+
+export interface AppProtectionVerdict {
+  protected: boolean;
+  hideFromPurge: boolean;
+  blockManualPurge: boolean;
+  reasons: SystemProtectionReason[];
+  reasonAr?: string;
+  reasonEn?: string;
+  canLaunchOfficialUninstaller: boolean;
+}
+
+export interface SystemRestorePointResult {
+  success: boolean;
+  description: string;
+  statusCode: string;
+  messageAr: string;
+  messageEn: string;
+}
+
+export interface EnvBackupSnapshot {
+  id: string;
+  filePath: string;
+  regFilePath?: string;
+  createdAt: string;
+  reason: string;
+  userVarCount: number;
+  systemVarCount: number;
+  fileSizeBytes: number;
+}
+
+export type EnvDiffKind = 'added' | 'removed' | 'modified';
+
+export interface EnvDiffEntry {
+  scope: 'user' | 'system' | string;
+  name: string;
+  kind: EnvDiffKind;
+  currentValue?: string;
+  snapshotValue?: string;
+}
+
+export interface EnvRestoreResult {
+  success: boolean;
+  restoredUserVars: number;
+  restoredSystemVars: number;
+  warnings: string[];
+  messageAr: string;
+  messageEn: string;
+}
+
 export interface PortabilityAssessment {
   warnings: PortabilityWarning[];
   requiresAdmin: boolean;
@@ -24,6 +217,7 @@ export interface PortabilityAssessment {
   hasDrivers: boolean;
   isMsiBound?: boolean;
   portabilityTier?: PortabilityTier;
+  verdict?: PortabilityVerdict;
 }
 
 export interface CatalogScanMeta {
@@ -57,6 +251,8 @@ export interface InstalledApp {
   isRunning?: boolean;
   isCustom?: boolean;
   executablePath?: string;
+  protection?: AppProtectionVerdict;
+  browserFamily?: BrowserFamily;
 }
 
 export interface CustomLayerPath {
@@ -223,6 +419,9 @@ export interface PackConfig {
   footprintOverrides?: Record<string, AppFootprintOverride>;
   appLayerSelections?: Record<string, AppLayerSelection>;
   turboMode?: boolean;
+  createSystemRestorePoint?: boolean;
+  backupEnvBeforePack?: boolean;
+  browserPasswordCsvPaths?: Record<string, string>;
 }
 
 export interface PackResult {
@@ -293,6 +492,10 @@ export interface PackageManifest {
   envVars: EnvVarEntry[];
   dependencyOrder: string[];
   runtimeSnapshot?: RuntimeSnapshot;
+  osContracts?: OsContract[];
+  browserProfiles?: BrowserProfileInfo[];
+  sourceMachineFingerprint?: string;
+  vsconfigJson?: string;
 }
 
 export interface PackageInspection {
@@ -353,6 +556,10 @@ export interface PreflightReport {
   warnings: string[];
   canProceed: boolean;
   existingApps?: ExistingAppStatus[];
+  supportsSparseReclaim?: boolean;
+  sparseReclaimReason?: string;
+  streamingPeakRequiredBytes?: number;
+  streamingSavingsBytes?: number;
 }
 
 export interface RestoreConfig {
@@ -373,6 +580,10 @@ export interface RestoreConfig {
   runHealthChecks: boolean;
   appLayerSelections?: Record<string, AppLayerSelection>;
   turboMode?: boolean;
+  archiveCleanupMode?: ArchiveCleanupMode;
+  createSystemRestorePoint?: boolean;
+  backupEnvBeforeRestore?: boolean;
+  applyOsContracts?: boolean;
 }
 
 export interface HealthCheckItem {
@@ -409,6 +620,13 @@ export interface RestoreResult {
   durationMs: number;
   healthChecks: HealthCheckResult[];
   dllDiagnostics?: RestoredDllDiagnostic[];
+  archiveDeleted?: boolean;
+  reclaimedBytes?: number;
+  contractReport?: ContractApplyReport;
+  smokeTests?: SmokeTestCheckResult[];
+  browserVerifications?: BrowserVerificationResult[];
+  envBackupId?: string;
+  restorePointStatus?: SystemRestorePointResult;
 }
 
 export interface VerifyBlockResult {
@@ -624,6 +842,9 @@ export interface UacRestoreWizardResumeState {
   rebuildShortcuts: boolean;
   autoRunPreflight?: boolean;
   appLayerSelections?: Record<string, AppLayerSelection>;
+  archiveCleanupMode?: ArchiveCleanupMode;
+  createSystemRestorePoint?: boolean;
+  backupEnvBeforeRestore?: boolean;
 }
 
 export interface UacResumeState {

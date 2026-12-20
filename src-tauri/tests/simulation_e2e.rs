@@ -1,16 +1,30 @@
-use clonebox_lib::archive::format::{CODEC_BROTLI, CODEC_FLATE2};
+use clonebox_lib::archive::contracts::{
+    build_default_contracts_for_recipes, detect_latest_win10_sdk_version, expand_contract_tokens,
+    OsContract,
+};
+use clonebox_lib::archive::format::{
+    align_sparse_hole_inner, CODEC_BROTLI, CODEC_FLATE2, SPARSE_BLOCK_ALIGN,
+};
 use clonebox_lib::archive::restorer::restore_bundle_with_hook;
 use clonebox_lib::archive::sfx;
 use clonebox_lib::archive::{
     convert_package_to_installer_folder_with_job, export_sfx_exe_sync, inspect_package_sync,
     pack_bundle_sync, restore_bundle_sync, verify_package_integrity_sync,
 };
+use clonebox_lib::discovery::browsers::{
+    parse_chromium_profiles, parse_firefox_profiles, verify_restored_browser_profiles,
+    BrowserCredentialMode, BrowserFamily, BrowserProfileVerificationStatus,
+};
 use clonebox_lib::models::{
-    ActivityLogEntry, AppFootprint, ConflictPolicy, HeavyDirInfo, MemorySubItem, MoveLocalConfig,
-    MoveStrategy, PackConfig, PackOutputMode, PurgeConfig, RelocationSafety, RestoreConfig,
-    RestoreMode,
+    ActivityLogEntry, AppFootprint, ArchiveCleanupMode, ConflictPolicy, HeavyDirInfo,
+    MemorySubItem, MoveLocalConfig, MoveStrategy, PackConfig, PackOutputMode, PurgeConfig,
+    RelocationSafety, RestoreConfig, RestoreMode,
 };
 use clonebox_lib::mover::{move_local_app_sync, purge_app_sync_in_data_dir};
+use clonebox_lib::safety::{
+    deduplicate_and_sanitize_path, format_env_reg_export, is_safe_delete_root,
+    is_system_protected_app, merge_path_lists, SystemProtectionReason,
+};
 use clonebox_lib::vault::{
     append_activity_log_in_dir, export_activity_logs_to_file, list_vault_packages_in_dir,
     read_activity_logs_in_dir,
@@ -203,6 +217,9 @@ fn build_default_pack_config(
         footprint_overrides: HashMap::new(),
         app_layer_selections: HashMap::new(),
         turbo_mode: true,
+        create_system_restore_point: false,
+        backup_env_before_pack: false,
+        browser_password_csv_paths: HashMap::new(),
     }
 }
 
@@ -368,6 +385,10 @@ fn sim_1_layered_pack_inspect_verify_and_tamper_detection() {
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            archive_cleanup_mode: ArchiveCleanupMode::Keep,
+            create_system_restore_point: false,
+            backup_env_before_restore: false,
+            apply_os_contracts: false,
         };
         let restore_res =
             restore_bundle_sync(&restore_cfg, None, None).expect("restore verify succeeds");
@@ -527,6 +548,10 @@ fn sim_2_cross_path_selective_restore_and_config_remapping() {
         run_health_checks: false,
         app_layer_selections: HashMap::new(),
         turbo_mode: true,
+        archive_cleanup_mode: ArchiveCleanupMode::Keep,
+        create_system_restore_point: false,
+        backup_env_before_restore: false,
+        apply_os_contracts: false,
     };
 
     let res = restore_bundle_sync(&restore_cfg, None, None).expect("selective restore succeeds");
@@ -629,6 +654,10 @@ fn sim_3_smart_cache_merge_restores_missing_and_preserves_newer() {
         run_health_checks: false,
         app_layer_selections: HashMap::new(),
         turbo_mode: true,
+        archive_cleanup_mode: ArchiveCleanupMode::Keep,
+        create_system_restore_point: false,
+        backup_env_before_restore: false,
+        apply_os_contracts: false,
     };
     let full_res = restore_bundle_sync(&full_cfg, None, None).expect("initial cache restore");
     assert!(full_res.success);
@@ -746,6 +775,10 @@ fn sim_4_encrypted_archive_password_enforcement_and_roundtrip() {
         run_health_checks: false,
         app_layer_selections: HashMap::new(),
         turbo_mode: true,
+        archive_cleanup_mode: ArchiveCleanupMode::Keep,
+        create_system_restore_point: false,
+        backup_env_before_restore: false,
+        apply_os_contracts: false,
     };
     assert!(restore_bundle_sync(&wrong_restore_cfg, None, None).is_err());
     assert!(!target_dir.exists());
@@ -840,6 +873,10 @@ fn sim_5_transactional_rollback_restores_preexisting_files_on_failure() {
         run_health_checks: false,
         app_layer_selections: HashMap::new(),
         turbo_mode: true,
+        archive_cleanup_mode: ArchiveCleanupMode::Keep,
+        create_system_restore_point: false,
+        backup_env_before_restore: false,
+        apply_os_contracts: false,
     };
 
     let rb_res = restore_bundle_with_hook(
@@ -1326,6 +1363,10 @@ fn sim_8_v120_installer_folder_companion_stub_and_rescue() {
         run_health_checks: false,
         app_layer_selections: HashMap::new(),
         turbo_mode: true,
+        archive_cleanup_mode: ArchiveCleanupMode::Keep,
+        create_system_restore_point: false,
+        backup_env_before_restore: false,
+        apply_os_contracts: false,
     };
     let restore_res = restore_bundle_sync(&restore_cfg, None, None).expect("restore rescued folder");
     assert!(restore_res.success);
@@ -1333,4 +1374,387 @@ fn sim_8_v120_installer_folder_companion_stub_and_rescue() {
         fs::read_to_string(restore_target.join("version")).unwrap(),
         "3.24.0"
     );
+}
+
+/// Simulation 9 (v2.0.0):
+/// OS Contracts (SDK version picking + token expansion + manifest round-trip),
+/// Browser Profiles (Firefox Portable NSS vs Chromium App-Bound v20 verification),
+/// Sparse 64 KiB inner-alignment + ArchiveCleanupMode::DeleteAfterSuccess / StreamingReclaim safety,
+/// and Safety Net (Clean Purge Shield, PATH dedupe/merge, `.reg` v5.00 export).
+#[test]
+fn sim_9_v200_contracts_browsers_sparse_and_purge_shield() {
+    let sb = TempSandbox::new("sim9_v200");
+
+    // 1. OS Contracts: dynamic Win10 SDK version picking (ignoring incomplete dirs) + round-trip
+    let kits_root = sb.join("Windows Kits").join("10");
+    write_file_bytes(
+        &kits_root.join("Lib").join("10.0.19041.0").join("um").join("x64").join("kernel32.lib"),
+        b"old-sdk",
+    );
+    write_file_bytes(
+        &kits_root.join("Lib").join("10.0.22621.0").join("um").join("x64").join("kernel32.lib"),
+        b"latest-valid-sdk",
+    );
+    fs::create_dir_all(kits_root.join("Lib").join("10.0.26100.0")).unwrap(); // incomplete: no kernel32.lib
+    write_file_bytes(
+        &kits_root.join("Lib").join("preview-bad").join("um").join("x64").join("kernel32.lib"),
+        b"non-numeric",
+    );
+
+    assert_eq!(
+        detect_latest_win10_sdk_version(&kits_root),
+        Some(("10.0.22621.0".to_string(), "10.0.22621".to_string()))
+    );
+    assert_eq!(
+        expand_contract_tokens(
+            "ProductVersion={{LATEST_WIN10_SDK_VERSION}}",
+            Some(&kits_root)
+        ),
+        "ProductVersion=10.0.22621"
+    );
+
+    let contracts = build_default_contracts_for_recipes(
+        &["visual_studio".to_string(), "rust_cargo".to_string()],
+        &HashMap::new(),
+    );
+    assert!(contracts
+        .iter()
+        .any(|c| matches!(c, OsContract::ComRegister { arch, .. } if arch == "x64")));
+    assert!(contracts
+        .iter()
+        .any(|c| matches!(c, OsContract::ComRegister { arch, .. } if arch == "x86")));
+    assert!(contracts
+        .iter()
+        .any(|c| matches!(c, OsContract::RegistryDualWrite { subkey_path, .. } if subkey_path.contains("Windows Kits\\Installed Roots"))));
+    assert!(contracts
+        .iter()
+        .any(|c| matches!(c, OsContract::RuntimePrereqCheck { runtime_id, .. } if runtime_id == "vc_redist_x64")));
+
+    // Round-trip os_contracts through serde_json
+    let contracts_json = serde_json::to_string(&contracts).expect("serialize os_contracts");
+    let contracts_back: Vec<OsContract> =
+        serde_json::from_str(&contracts_json).expect("deserialize os_contracts");
+    assert_eq!(contracts_back.len(), contracts.len());
+
+    // 2. Browser Profiles: Firefox Portable NSS vs Chromium App-Bound v20
+    let ff_root = sb.join("mock_firefox");
+    let ff_prof = ff_root.join("Profiles").join("work.default");
+    write_file_bytes(
+        &ff_root.join("profiles.ini"),
+        b"[Profile0]\r\nName=Work\r\nIsRelative=1\r\nPath=Profiles/work.default\r\nDefault=1\r\n",
+    );
+    write_file_bytes(&ff_prof.join("key4.db"), b"nss-key-db");
+    write_file_bytes(&ff_prof.join("logins.json"), b"{}");
+    write_file_bytes(&ff_prof.join("cookies.sqlite"), b"sqlite");
+    write_file_bytes(&ff_prof.join("places.sqlite"), b"places");
+    write_file_bytes(&ff_prof.join("extensions.json"), b"{}");
+    write_file_bytes(
+        &ff_prof.join("signedInUser.json"),
+        br#"{"accountData":{"email":"alice@example.org"}}"#,
+    );
+
+    let ff_disc = parse_firefox_profiles(&ff_root);
+    assert_eq!(ff_disc.credential_mode, BrowserCredentialMode::FirefoxPortableNss);
+    assert_eq!(ff_disc.profiles.len(), 1);
+    assert_eq!(
+        ff_disc.profiles[0].account_email.as_deref(),
+        Some("alice@example.org")
+    );
+    let ff_verify_new_pc =
+        verify_restored_browser_profiles(&ff_disc.profiles, &[ff_root.clone()], false);
+    assert_eq!(ff_verify_new_pc.len(), 1);
+    assert_eq!(
+        ff_verify_new_pc[0].status,
+        BrowserProfileVerificationStatus::PortableReady
+    );
+
+    let chrome_root = sb.join("mock_chrome");
+    let chrome_prof = chrome_root.join("Default");
+    write_file_bytes(
+        &chrome_root.join("Local State"),
+        br#"{
+            "os_crypt": {
+                "encrypted_key": "RFBBUEk=",
+                "app_bound_encrypted_key": "QVBQQg=="
+            },
+            "profile": {
+                "info_cache": {
+                    "Default": { "name": "Personal", "user_name": "bob@gmail.com" }
+                }
+            }
+        }"#,
+    );
+    write_file_bytes(&chrome_prof.join("Bookmarks"), b"{}");
+    write_file_bytes(&chrome_prof.join("Login Data"), b"sqlite-login");
+    write_file_bytes(&chrome_prof.join("Network").join("Cookies"), b"sqlite-cookies");
+
+    let chrome_disc = parse_chromium_profiles(BrowserFamily::Chrome, &chrome_root);
+    assert_eq!(
+        chrome_disc.credential_mode,
+        BrowserCredentialMode::ChromiumAppBoundV20
+    );
+    assert_eq!(chrome_disc.profiles.len(), 1);
+
+    let chrome_same_pc =
+        verify_restored_browser_profiles(&chrome_disc.profiles, &[chrome_root.clone()], true);
+    assert_eq!(
+        chrome_same_pc[0].status,
+        BrowserProfileVerificationStatus::SameMachineReady
+    );
+    let chrome_new_pc =
+        verify_restored_browser_profiles(&chrome_disc.profiles, &[chrome_root.clone()], false);
+    assert_eq!(
+        chrome_new_pc[0].status,
+        BrowserProfileVerificationStatus::ReloginRequired
+    );
+
+    // 3. Sparse 64 KiB inner alignment + ArchiveCleanupMode::DeleteAfterSuccess + StreamingReclaim guard
+    assert_eq!(align_sparse_hole_inner(0, SPARSE_BLOCK_ALIGN - 1), None);
+    let (a_start, a_len) =
+        align_sparse_hole_inner(123, SPARSE_BLOCK_ALIGN * 2 + 500).expect("inner aligned hole");
+    assert!(a_start >= 123);
+    assert!(a_start + a_len <= 123 + SPARSE_BLOCK_ALIGN * 2 + 500);
+    assert_eq!(a_start % SPARSE_BLOCK_ALIGN, 0);
+    assert_eq!(a_len % SPARSE_BLOCK_ALIGN, 0);
+
+    let src_dir = sb.join("cleanup_src");
+    write_file_bytes(&src_dir.join("app.dat"), &vec![0x5A; 2048]);
+    let fp = AppFootprint {
+        app_id: "sim9_cleanup".to_string(),
+        app_name: "Sim9Cleanup".to_string(),
+        version: Some("2.0.0".to_string()),
+        icon_base64: None,
+        install_location: Some(src_dir.to_string_lossy().to_string()),
+        runtime_size_bytes: 0,
+        memory_items: Vec::new(),
+        cache_paths: Vec::new(),
+        registry_keys: Vec::new(),
+        shortcuts: Vec::new(),
+        env_vars: Vec::new(),
+        linked_app_ids: Vec::new(),
+        total_size_bytes: 0,
+        relocation_items: Vec::new(),
+        portability: None,
+    };
+    let pkg_path = sb.join("sim9_cleanup.clonebox");
+    let pack_cfg = build_default_pack_config("Sim9Cleanup", &pkg_path, "sim9_cleanup", 6, None);
+    pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack sim9 cleanup bundle");
+    let pkg_size_before = fs::metadata(&pkg_path).expect("pkg metadata").len();
+    assert!(pkg_size_before > 0);
+
+    let insp = inspect_package_sync(&pkg_path.to_string_lossy(), None).expect("inspect sim9");
+    let mut manifest = insp.manifest.expect("manifest present");
+    manifest.os_contracts = contracts.clone();
+    let manifest_json =
+        serde_json::to_string(&manifest).expect("serialize manifest with os_contracts");
+    let manifest_roundtrip: clonebox_lib::models::PackageManifest =
+        serde_json::from_str(&manifest_json).expect("deserialize manifest with os_contracts");
+    assert_eq!(manifest_roundtrip.os_contracts.len(), contracts.len());
+
+    let target_dir = sb.join("cleanup_target");
+    let mut install_ov = HashMap::new();
+    install_ov.insert(
+        "sim9_cleanup".to_string(),
+        target_dir.to_string_lossy().to_string(),
+    );
+    let del_cfg = RestoreConfig {
+        package_path: pkg_path.to_string_lossy().to_string(),
+        password: None,
+        mode: RestoreMode::Full,
+        selected_app_ids: Vec::new(),
+        include_runtime: true,
+        selected_memory_subkeys: HashMap::new(),
+        include_cache: false,
+        heavy_dir_overrides: HashMap::new(),
+        install_root_overrides: install_ov,
+        memory_dir_overrides: HashMap::new(),
+        link_relocated_paths: false,
+        conflict_policy: ConflictPolicy::OverwriteWithBackup,
+        update_env: false,
+        rebuild_shortcuts: false,
+        run_health_checks: false,
+        app_layer_selections: HashMap::new(),
+        turbo_mode: true,
+        archive_cleanup_mode: ArchiveCleanupMode::DeleteAfterSuccess,
+        create_system_restore_point: false,
+        backup_env_before_restore: false,
+        apply_os_contracts: false,
+    };
+    let del_res = restore_bundle_sync(&del_cfg, None, None).expect("restore DeleteAfterSuccess");
+    assert!(del_res.success);
+    assert!(del_res.archive_deleted);
+    assert!(del_res.reclaimed_bytes >= pkg_size_before);
+    assert!(!pkg_path.exists());
+    assert!(target_dir.join("app.dat").is_file());
+
+    // Confirm StreamingReclaim fails gracefully on non-existent archive
+    let missing_stream_cfg = RestoreConfig {
+        package_path: sb.join("does_not_exist.clonebox").to_string_lossy().to_string(),
+        archive_cleanup_mode: ArchiveCleanupMode::StreamingReclaim,
+        ..del_cfg
+    };
+    assert!(restore_bundle_sync(&missing_stream_cfg, None, None).is_err());
+
+    // 4. Safety Net: Clean Purge Shield, PATH dedupe/merge, and valid `.reg` v5.00 export
+    assert!(!is_safe_delete_root(Path::new(r"C:\Program Files")));
+    assert!(!is_safe_delete_root(Path::new(r"C:\Windows\System32")));
+    assert!(is_safe_delete_root(Path::new(r"D:\Apps\CustomTool")));
+
+    let protected_cases = [
+        (
+            "Microsoft Edge WebView2 Runtime",
+            "Microsoft Corporation",
+            "",
+            SystemProtectionReason::CriticalRuntime,
+        ),
+        (
+            "Microsoft Visual C++ 2015-2022 Redistributable (x64)",
+            "Microsoft Corporation",
+            "",
+            SystemProtectionReason::CriticalRuntime,
+        ),
+        (
+            "NVIDIA Graphics Driver",
+            "NVIDIA Corporation",
+            r"C:\Program Files\NVIDIA Corporation\Display",
+            SystemProtectionReason::HardwareDriver,
+        ),
+        (
+            "CloneBox",
+            "CloneBox Team",
+            r"C:\Program Files\CloneBox",
+            SystemProtectionReason::SelfCloneBox,
+        ),
+    ];
+    let data_dir = sb.join("safety_data_dir");
+    for (name, publisher, loc, expected_reason) in protected_cases {
+        let verdict = is_system_protected_app(name, publisher, loc, "", None, false, None);
+        assert!(verdict.protected && verdict.hide_from_purge && verdict.block_manual_purge);
+        assert!(verdict.reasons.contains(&expected_reason));
+
+        let purge_err = purge_app_sync_in_data_dir(
+            &PurgeConfig {
+                app_id: name.to_string(),
+                install_location: if loc.is_empty() {
+                    None
+                } else {
+                    Some(loc.to_string())
+                },
+                memory_paths: Vec::new(),
+                cache_paths: Vec::new(),
+                registry_keys: Vec::new(),
+                env_var_names: Vec::new(),
+                create_backup_snapshot: false,
+                backup_output_dir: None,
+                use_vault_backup: false,
+            },
+            &data_dir,
+        )
+        .expect_err("purge shield must block protected app");
+        assert!(purge_err.contains("[SYSTEM_PROTECTED_APP]"));
+    }
+
+    let unsafe_root_err = purge_app_sync_in_data_dir(
+        &PurgeConfig {
+            app_id: "normal_app".to_string(),
+            install_location: Some(r"C:\Program Files".to_string()),
+            memory_paths: Vec::new(),
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            env_var_names: Vec::new(),
+            create_backup_snapshot: false,
+            backup_output_dir: None,
+            use_vault_backup: false,
+        },
+        &data_dir,
+    )
+    .expect_err("purge shield must block unsafe root");
+    assert!(unsafe_root_err.contains("[SYSTEM_PROTECTED_APP]"));
+    assert!(unsafe_root_err.contains("[UNSAFE_DELETE_ROOT]"));
+
+    let deduped =
+        deduplicate_and_sanitize_path(r#" "C:\Tools" ; ; c:/tools\ ; D:\SDK\bin "#, 2048);
+    assert_eq!(deduped, r"C:\Tools;D:\SDK\bin");
+    let merged = merge_path_lists(r"C:\Windows\System32;C:\Tools", r"c:\tools\;E:\Cargo\bin");
+    assert_eq!(merged, r"C:\Windows\System32;C:\Tools;E:\Cargo\bin");
+
+    let mut user_env = std::collections::BTreeMap::new();
+    user_env.insert("CARGO_HOME".to_string(), r"D:\Rust\cargo".to_string());
+    let mut sys_env = std::collections::BTreeMap::new();
+    sys_env.insert("JAVA_HOME".to_string(), r"C:\Program Files\Java".to_string());
+    let reg_text = format_env_reg_export(&user_env, &sys_env);
+    assert!(reg_text.starts_with("Windows Registry Editor Version 5.00\r\n\r\n"));
+    assert!(reg_text.contains("[HKEY_CURRENT_USER\\Environment]\r\n"));
+    assert!(reg_text.contains(r#""CARGO_HOME"="D:\\Rust\\cargo""#));
+    assert!(reg_text.contains(
+        "[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment]\r\n"
+    ));
+
+    // 5. Single-file memory item (.gitconfig) packs & restores as a FILE, never a directory
+    let sf_src_home = sb.join("single_file_src_home");
+    fs::create_dir_all(&sf_src_home).unwrap();
+    let gitconfig_file = sf_src_home.join(".gitconfig");
+    fs::write(&gitconfig_file, b"[user]\n\tname = Ammar\n").unwrap();
+
+    let sf_fp = AppFootprint {
+        app_id: "git_cli_sf".to_string(),
+        app_name: "Git CLI".to_string(),
+        version: Some("2.45.0".to_string()),
+        icon_base64: None,
+        install_location: None,
+        runtime_size_bytes: 0,
+        memory_items: vec![MemorySubItem {
+            subkey: "gitconfig".to_string(),
+            label: "Global .gitconfig".to_string(),
+            path: gitconfig_file.to_string_lossy().to_string(),
+            size_bytes: 28,
+            selected_by_default: true,
+            confidence: None,
+            reason: None,
+        }],
+        cache_paths: Vec::new(),
+        registry_keys: Vec::new(),
+        shortcuts: Vec::new(),
+        env_vars: Vec::new(),
+        linked_app_ids: Vec::new(),
+        total_size_bytes: 28,
+        relocation_items: Vec::new(),
+        portability: None,
+    };
+    let sf_pkg = sb.join("single_file.clonebox");
+    let sf_pack_cfg = build_default_pack_config("SingleFile", &sf_pkg, "git_cli_sf", 3, None);
+    pack_bundle_sync(&sf_pack_cfg, &[sf_fp], None, None).expect("pack single-file memory item");
+
+    // Delete original file and restore into the same path
+    fs::remove_file(&gitconfig_file).unwrap();
+    let sf_restore_cfg = RestoreConfig {
+        package_path: sf_pkg.to_string_lossy().to_string(),
+        password: None,
+        mode: RestoreMode::MemoryOnly,
+        selected_app_ids: vec!["git_cli_sf".to_string()],
+        include_runtime: false,
+        selected_memory_subkeys: HashMap::new(),
+        include_cache: false,
+        heavy_dir_overrides: HashMap::new(),
+        install_root_overrides: HashMap::new(),
+        memory_dir_overrides: HashMap::new(),
+        link_relocated_paths: false,
+        conflict_policy: ConflictPolicy::OverwriteWithBackup,
+        update_env: false,
+        rebuild_shortcuts: false,
+        run_health_checks: false,
+        app_layer_selections: HashMap::new(),
+        turbo_mode: false,
+        archive_cleanup_mode: ArchiveCleanupMode::Keep,
+        create_system_restore_point: false,
+        backup_env_before_restore: false,
+        apply_os_contracts: false,
+    };
+    let sf_res = restore_bundle_sync(&sf_restore_cfg, None, None).expect("restore single-file");
+    assert!(sf_res.success);
+    assert!(
+        gitconfig_file.is_file() && !gitconfig_file.is_dir(),
+        ".gitconfig must be restored as a FILE, not a directory!"
+    );
+    assert!(fs::read_to_string(&gitconfig_file).unwrap().contains("name = Ammar"));
 }

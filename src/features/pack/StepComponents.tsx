@@ -26,6 +26,7 @@ import type {
 } from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
 import { CustomAppModal } from '@/features/explorer/CustomAppModal';
+import { getPortabilityVerdictMeta } from '@/core/i18n/portabilityMessages';
 import { getPortabilityTierMeta } from '@/features/explorer/utils';
 import { getPackCopy, normalizeIconSrc } from './utils';
 
@@ -269,11 +270,25 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
                         {info?.version && <Badge variant="neutral">v{info.version}</Badge>}
                         {(() => {
                           const tierMeta = getPortabilityTierMeta(info?.portability, language);
-                          return tierMeta ? (
-                            <Badge variant={tierMeta.variant} className="text-[10px]">
-                              {tierMeta.label}
-                            </Badge>
-                          ) : null;
+                          const verdictMeta = getPortabilityVerdictMeta(
+                            info?.portability?.verdict,
+                            language
+                          );
+                          return (
+                            <>
+                              {tierMeta && (
+                                <Badge variant={tierMeta.variant} className="text-[10px]">
+                                  {tierMeta.label}
+                                </Badge>
+                              )}
+                              {verdictMeta && (
+                                <Badge variant={verdictMeta.badgeVariant} className="text-[10px]">
+                                  {verdictMeta.recommendationLabel}
+                                  {verdictMeta.rangeLabel ? ` (${verdictMeta.rangeLabel})` : ''}
+                                </Badge>
+                              )}
+                            </>
+                          );
                         })()}
                       </div>
                       <p
@@ -650,8 +665,21 @@ export const StepComponents: React.FC<StepComponentsProps> = ({
                     <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
                       {(() => {
                         const tierMeta = getPortabilityTierMeta(stack.portability, language);
-                        return stack.detected && tierMeta ? (
-                          <Badge variant={tierMeta.variant}>{tierMeta.label}</Badge>
+                        const verdictMeta = getPortabilityVerdictMeta(
+                          stack.portability?.verdict,
+                          language
+                        );
+                        return stack.detected ? (
+                          <>
+                            {tierMeta && (
+                              <Badge variant={tierMeta.variant}>{tierMeta.label}</Badge>
+                            )}
+                            {verdictMeta && (
+                              <Badge variant={verdictMeta.badgeVariant} className="text-[10px]">
+                                {verdictMeta.recommendationLabel}
+                              </Badge>
+                            )}
+                          </>
                         ) : null;
                       })()}
                       <Badge variant={stack.detected ? 'success' : 'neutral'} className="shrink-0">

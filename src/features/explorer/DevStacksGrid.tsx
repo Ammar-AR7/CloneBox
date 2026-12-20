@@ -33,6 +33,7 @@ import { useUIStore } from '@/core/store/useUIStore';
 import {
   getPortabilityContainerClasses,
   getPortabilityCopyBundle,
+  getPortabilityVerdictMeta,
   localizePortabilityWarnings,
   resolvePortabilityTone,
 } from '@/core/i18n/portabilityMessages';
@@ -170,6 +171,7 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
         const Icon = getStackIcon(stack.iconKey || stack.recipeId);
         const totalHeavyBytes = stack.heavyDirs.reduce((acc, d) => acc + (d.sizeBytes || 0), 0);
         const tierMeta = getPortabilityTierMeta(stack.portability, language);
+        const verdictMeta = getPortabilityVerdictMeta(stack.portability?.verdict, language);
         const portFlags = getPortabilityFlags(stack.portability, language);
         const localizedWarnings = localizePortabilityWarnings(stack.portability?.warnings, language);
         const tone = resolvePortabilityTone(stack.portability, tierMeta?.tier);
@@ -219,6 +221,11 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
                       {stack.detected && tierMeta && (
                         <Badge variant={tierMeta.variant}>{tierMeta.label}</Badge>
                       )}
+                      {stack.detected && verdictMeta && (
+                        <Badge variant={verdictMeta.badgeVariant} className="text-[10px]">
+                          {verdictMeta.confidenceLabel} • {verdictMeta.recommendationLabel}
+                        </Badge>
+                      )}
                     </div>
                     <p className="text-xs text-[var(--color-muted,#475E7A)] mt-1 leading-relaxed">
                       {stack.description}
@@ -232,6 +239,55 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
                   </Badge>
                 )}
               </div>
+
+              {/* Honest Portability Verdict Details */}
+              {stack.detected && stack.portability?.verdict && verdictMeta && (
+                stack.portability.verdict.willWorkItems.length > 0 ||
+                stack.portability.verdict.limitationsItems.length > 0
+              ) && (
+                <div className="rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/45 p-3 space-y-2 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-extrabold text-[var(--color-title,#0E284D)]">
+                      {verdictMeta.verdictHeader}
+                    </span>
+                    <Badge variant={verdictMeta.badgeVariant} className="text-[10px]">
+                      {verdictMeta.rangeLabel || verdictMeta.confidenceLabel}
+                    </Badge>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {stack.portability.verdict.willWorkItems.length > 0 && (
+                      <div className="space-y-1">
+                        <p className="font-bold text-emerald-700 dark:text-emerald-300">
+                          {verdictMeta.willWorkTitle}
+                        </p>
+                        <ul className="space-y-0.5 text-[var(--color-muted,#475E7A)]">
+                          {stack.portability.verdict.willWorkItems.map((item, idx) => (
+                            <li key={`w-${idx}`} className="flex items-start gap-1.5">
+                              <span className="text-emerald-500 shrink-0">✓</span>
+                              <span>{item}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {stack.portability.verdict.limitationsItems.length > 0 && (
+                      <div className="space-y-1">
+                        <p className="font-bold text-amber-700 dark:text-amber-300">
+                          {verdictMeta.limitationsTitle}
+                        </p>
+                        <ul className="space-y-0.5 text-[var(--color-muted,#475E7A)]">
+                          {stack.portability.verdict.limitationsItems.map((item, idx) => (
+                            <li key={`l-${idx}`} className="flex items-start gap-1.5">
+                              <span className="text-amber-500 shrink-0">•</span>
+                              <span>{item}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Portability Guarantee Notice */}
               {stack.detected && localizedWarnings.length > 0 && (

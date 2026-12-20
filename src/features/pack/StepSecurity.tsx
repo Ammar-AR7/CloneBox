@@ -68,6 +68,10 @@ interface StepSecurityProps {
   turboMode?: boolean;
   onToggleTurboMode?: (enabled: boolean) => void;
   runningSelectedApps?: InstalledApp[];
+  createSystemRestorePoint?: boolean;
+  onToggleCreateSystemRestorePoint?: (enabled: boolean) => void;
+  backupEnvBeforePack?: boolean;
+  onToggleBackupEnvBeforePack?: (enabled: boolean) => void;
 }
 
 export const StepSecurity: React.FC<StepSecurityProps> = ({
@@ -92,6 +96,10 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   turboMode = true,
   onToggleTurboMode,
   runningSelectedApps = [],
+  createSystemRestorePoint = false,
+  onToggleCreateSystemRestorePoint,
+  backupEnvBeforePack = false,
+  onToggleBackupEnvBeforePack,
 }) => {
   const exportSfxExe = outputMode === 'exe_only' || outputMode === 'both';
   const hasCompanionStub = exportSfxExe || outputMode === 'installer_folder';
@@ -786,6 +794,74 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
           </div>
         )}
       </Card>
+
+      {/* Optional Safety Net Before Packing (Read-Only Default Off) */}
+      {(onToggleCreateSystemRestorePoint || onToggleBackupEnvBeforePack) && (
+        <Card data-testid="pack-safety-net-card" className="p-4 sm:p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-500" />
+            <div>
+              <h3 className="text-sm font-bold text-[var(--color-title,#0E284D)]">
+                {language === 'ar'
+                  ? 'خيارات أمان إضافية قبل التغليف (اختياري)'
+                  : 'Optional Pre-Pack Safety Options'}
+              </h3>
+              <p className="text-xs text-[var(--color-muted,#475E7A)]">
+                {language === 'ar'
+                  ? 'التغليف عملية قراءة فقط لا تعدّل نظامك — هذه الخيارات معطّلة افتراضياً ومتاحة للاطمئنان الإضافي.'
+                  : 'Packing is read-only and never modifies your PC — these optional safeguards are off by default.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {onToggleCreateSystemRestorePoint && (
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={createSystemRestorePoint}
+                  onChange={(e) => onToggleCreateSystemRestorePoint(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[var(--color-primary,#00A0FF)] shrink-0"
+                />
+                <div className="min-w-0 space-y-0.5">
+                  <span className="block text-xs font-bold text-[var(--color-title,#0E284D)]">
+                    {language === 'ar'
+                      ? 'إنشاء نقطة استعادة للنظام (اختياري)'
+                      : 'Create Windows Restore Point (optional)'}
+                  </span>
+                  <span className="block text-[11px] text-[var(--color-muted,#475E7A)]">
+                    {language === 'ar'
+                      ? 'يتطلب صلاحيات المسؤول (Admin) لحفظ نقطة رجوع قبل التغليف.'
+                      : 'Requires Administrator privileges to create a restore point before packing.'}
+                  </span>
+                </div>
+              </label>
+            )}
+            {onToggleBackupEnvBeforePack && (
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={backupEnvBeforePack}
+                  onChange={(e) => onToggleBackupEnvBeforePack(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[var(--color-primary,#00A0FF)] shrink-0"
+                />
+                <div className="min-w-0 space-y-0.5">
+                  <span className="block text-xs font-bold text-[var(--color-title,#0E284D)]">
+                    {language === 'ar'
+                      ? 'حفظ نسخة احتياطية من متغيرات البيئة (ENV Snapshot)'
+                      : 'Save Environment Variables backup (ENV Snapshot)'}
+                  </span>
+                  <span className="block text-[11px] text-[var(--color-muted,#475E7A)]">
+                    {language === 'ar'
+                      ? 'يحفظ لقطة JSON وملف .reg من متغيرات المستخدم والنظام الحالية.'
+                      : 'Stores a JSON snapshot and .reg export of current user & system ENV.'}
+                  </span>
+                </div>
+              </label>
+            )}
+          </div>
+        </Card>
+      )}
 
       {/* Running Process Guard */}
       <Card className="p-4 sm:p-5 space-y-3">

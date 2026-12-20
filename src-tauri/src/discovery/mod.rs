@@ -1,3 +1,4 @@
+pub mod browsers;
 pub mod cache;
 pub mod footprint;
 pub mod games_db;
@@ -122,6 +123,21 @@ fn custom_app_to_installed_app(
         custom.app_group.clone()
     };
 
+    let protection = Some(crate::safety::is_system_protected_app(
+        &custom.name,
+        &custom.publisher,
+        &custom.install_location,
+        &app_group,
+        None,
+        false,
+        None,
+    ));
+    let browser_family = browsers::detect_browser_family(
+        &custom.name,
+        Some(&custom.install_location),
+        custom.executable_path.as_deref(),
+    );
+
     InstalledApp {
         id: custom.id.clone(),
         name: custom.name.clone(),
@@ -141,6 +157,8 @@ fn custom_app_to_installed_app(
         is_running,
         is_custom: true,
         executable_path: custom.executable_path.clone(),
+        protection,
+        browser_family,
     }
 }
 

@@ -1137,6 +1137,235 @@ impl EmaSpeedEstimator {
     }
 }
 
+pub const SPARSE_BLOCK_ALIGN: u64 = 65_536;
+
+/// Computes a 64 KiB-aligned range strictly inside `[offset, offset + length)`.
+/// Aligns start UP and end DOWN so adjacent blocks or headers are never touched.
+pub fn align_sparse_hole_inner(offset: u64, length: u64) -> Option<(u64, u64)> {
+    let end = offset.checked_add(length)?;
+    let rem = offset % SPARSE_BLOCK_ALIGN;
+    let aligned_start = if rem == 0 {
+        offset
+    } else {
+        offset.checked_add(SPARSE_BLOCK_ALIGN - rem)?
+    };
+    let aligned_end = (end / SPARSE_BLOCK_ALIGN) * SPARSE_BLOCK_ALIGN;
+    if aligned_end > aligned_start {
+        Some((aligned_start, aligned_end - aligned_start))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn volume_root_for_path(path: &std::path::Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    if let Some(unc) = stripped.strip_prefix(r"UNC\") {
+        let mut parts = unc.split('\\');
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            return format!(r"\\{}\{}\", server, share);
+        }
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{}\\", &stripped[..2]);
+    }
+    stripped.to_string()
+}
+
+/// Checks whether the filesystem volume hosting `path` supports sparse files (NTFS/ReFS).
+pub fn check_volume_supports_sparse(path: &std::path::Path) -> (bool, Option<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x0000_0040;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetVolumeInformationW(
+                lpRootPathName: *const u16,
+                lpVolumeNameBuffer: *mut u16,
+                nVolumeNameSize: u32,
+                lpVolumeSerialNumber: *mut u32,
+                lpMaximumComponentLength: *mut u32,
+                lpFileSystemFlags: *mut u32,
+                lpFileSystemNameBuffer: *mut u16,
+                nFileSystemNameSize: u32,
+            ) -> i32;
+        }
+
+        let root = volume_root_for_path(path);
+        let root_w: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut fs_flags: u32 = 0;
+        let mut fs_name_buf = [0u16; 64];
+
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root_w.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut fs_flags,
+                fs_name_buf.as_mut_ptr(),
+                fs_name_buf.len() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            return (
+                false,
+                Some(format!(
+                    "Could not inspect filesystem for '{}': {}",
+                    root, err
+                )),
+            );
+        }
+        let fs_len = fs_name_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(fs_name_buf.len());
+        let fs_name = String::from_utf16_lossy(&fs_name_buf[..fs_len]);
+        if (fs_flags & FILE_SUPPORTS_SPARSE_FILES) != 0 {
+            (true, None)
+        } else {
+            (
+                false,
+                Some(format!(
+                    "Volume {} ({}) does not support sparse file reclamation (requires NTFS/ReFS)",
+                    root, fs_name
+                )),
+            )
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        (
+            false,
+            Some("Sparse reclaim is only supported on Windows NTFS/ReFS".to_string()),
+        )
+    }
+}
+
+/// Marks an open writable file as NTFS/ReFS sparse via `FSCTL_SET_SPARSE`.
+pub fn set_file_sparse(file: &std::fs::File) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                hDevice: *mut std::ffi::c_void,
+                dwIoControlCode: u32,
+                lpInBuffer: *const std::ffi::c_void,
+                nInBufferSize: u32,
+                lpOutBuffer: *mut std::ffi::c_void,
+                nOutBufferSize: u32,
+                lpBytesReturned: *mut u32,
+                lpOverlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+
+        let mut bytes_returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "FSCTL_SET_SPARSE failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = file;
+        Err("Sparse reclaim is only supported on Windows NTFS/ReFS".to_string())
+    }
+}
+
+/// Deallocates a 64 KiB-aligned sparse hole strictly inside `[offset, offset + length)`
+/// using `FSCTL_SET_ZERO_DATA`. Returns the number of reclaimed bytes.
+pub fn punch_sparse_hole(file: &std::fs::File, offset: u64, length: u64) -> Result<u64, String> {
+    let Some((aligned_start, aligned_len)) = align_sparse_hole_inner(offset, length) else {
+        return Ok(0);
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
+        #[repr(C)]
+        struct FileZeroDataInformation {
+            file_offset: i64,
+            beyond_final_zero: i64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                hDevice: *mut std::ffi::c_void,
+                dwIoControlCode: u32,
+                lpInBuffer: *const std::ffi::c_void,
+                nInBufferSize: u32,
+                lpOutBuffer: *mut std::ffi::c_void,
+                nOutBufferSize: u32,
+                lpBytesReturned: *mut u32,
+                lpOverlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+
+        let beyond_end = aligned_start
+            .checked_add(aligned_len)
+            .ok_or_else(|| "Sparse hole range overflow".to_string())?;
+        let info = FileZeroDataInformation {
+            file_offset: aligned_start as i64,
+            beyond_final_zero: beyond_end as i64,
+        };
+        let mut bytes_returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_ZERO_DATA,
+                &info as *const FileZeroDataInformation as *const std::ffi::c_void,
+                std::mem::size_of::<FileZeroDataInformation>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "FSCTL_SET_ZERO_DATA failed for [{}..{}): {}",
+                aligned_start,
+                beyond_end,
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(aligned_len)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = file;
+        Ok(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1382,5 +1611,32 @@ mod tests {
             read_block_verified(&mut cursor, &hdr, 0, &read_idx.blocks[0], Some(&*key))
                 .expect("decrypt with nonce_id");
         assert_eq!(read_plain, plain);
+    }
+
+    #[test]
+    fn sparse_hole_inner_alignment_never_crosses_block_boundaries() {
+        // Too small to contain a full 64 KiB aligned interior chunk
+        assert_eq!(align_sparse_hole_inner(0, 65_535), None);
+        assert_eq!(align_sparse_hole_inner(100, 100_000), None);
+        // Starts at 100, ends at 140_000 -> inner [65536, 131072) = len 65536
+        let (s, l) = align_sparse_hole_inner(100, 139_900).expect("aligned range");
+        assert_eq!(s, 65_536);
+        assert_eq!(l, 65_536);
+        assert!(s >= 100);
+        assert!(s + l <= 140_000);
+        assert_eq!(s % SPARSE_BLOCK_ALIGN, 0);
+        assert_eq!(l % SPARSE_BLOCK_ALIGN, 0);
+        // Exactly aligned 128 KiB block
+        assert_eq!(
+            align_sparse_hole_inner(65_536 * 3, 65_536 * 2),
+            Some((65_536 * 3, 65_536 * 2))
+        );
+        // Unaligned start & exact end
+        assert_eq!(
+            align_sparse_hole_inner(65_536 + 1, 65_536 * 2 - 1),
+            Some((65_536 * 2, 65_536))
+        );
+        // Overflow guard
+        assert_eq!(align_sparse_hole_inner(u64::MAX - 10, 100), None);
     }
 }

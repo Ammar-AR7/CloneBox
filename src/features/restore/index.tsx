@@ -25,6 +25,7 @@ import { getTranslations } from '@/core/i18n/translations';
 import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import type {
   AppLayerSelection,
+  ArchiveCleanupMode,
   ConflictPolicy,
   HealthCheckItem,
   HealthCheckResult,
@@ -111,6 +112,10 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('overwrite_with_backup');
   const [updateEnv, setUpdateEnv] = useState(true);
   const [rebuildShortcuts, setRebuildShortcuts] = useState(true);
+  const [archiveCleanupMode, setArchiveCleanupMode] = useState<ArchiveCleanupMode>('keep');
+  const [streamingConfirmed, setStreamingConfirmed] = useState(false);
+  const [createSystemRestorePoint, setCreateSystemRestorePoint] = useState(true);
+  const [backupEnvBeforeRestore, setBackupEnvBeforeRestore] = useState(true);
 
   // Step 3 Preflight state
   const [preflightReport, setPreflightReport] = useState<PreflightReport | null>(null);
@@ -126,6 +131,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [healthCheckResults, setHealthCheckResults] = useState<HealthCheckResult[]>([]);
   const [runningHealthChecks, setRunningHealthChecks] = useState(false);
+  const [autoRepairing, setAutoRepairing] = useState(false);
 
   const isRestoreJobActive =
     activeJob?.jobType === 'restore' || activeJob?.jobType === 'cache_merge';
@@ -261,6 +267,10 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       setLinkRelocatedPaths(resumeOverride?.linkRelocatedPaths ?? true);
       setUpdateEnv(resumeOverride?.updateEnv ?? true);
       setRebuildShortcuts(resumeOverride?.rebuildShortcuts ?? true);
+      setArchiveCleanupMode(resumeOverride?.archiveCleanupMode ?? 'keep');
+      setStreamingConfirmed(false);
+      setCreateSystemRestorePoint(resumeOverride?.createSystemRestorePoint ?? true);
+      setBackupEnvBeforeRestore(resumeOverride?.backupEnvBeforeRestore ?? true);
 
       const manifest = data.manifest;
       let resolvedMemMap: Record<string, string[]> = resumeOverride?.selectedMemorySubkeys ?? {};
@@ -419,6 +429,10 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
             updateEnv: resumeOverride.updateEnv,
             rebuildShortcuts: resumeOverride.rebuildShortcuts,
             runHealthChecks: true,
+            archiveCleanupMode: resumeOverride.archiveCleanupMode ?? 'keep',
+            createSystemRestorePoint: resumeOverride.createSystemRestorePoint ?? true,
+            backupEnvBeforeRestore: resumeOverride.backupEnvBeforeRestore ?? true,
+            applyOsContracts: true,
             ...(restoredMode === 'custom' && resumeOverride.appLayerSelections
               ? { appLayerSelections: resumeOverride.appLayerSelections }
               : {}),
@@ -657,13 +671,20 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       rebuildShortcuts,
       runHealthChecks: true,
       turboMode: true,
+      archiveCleanupMode,
+      createSystemRestorePoint,
+      backupEnvBeforeRestore,
+      applyOsContracts: true,
       ...(resolvedAppLayerSelections
         ? { appLayerSelections: resolvedAppLayerSelections }
         : {}),
     };
   }, [
     appLayerSelections,
+    archiveCleanupMode,
+    backupEnvBeforeRestore,
     conflictPolicy,
+    createSystemRestorePoint,
     heavyDirOverrides,
     includeCache,
     includeRuntime,
@@ -830,6 +851,9 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
             updateEnv,
             rebuildShortcuts,
             autoRunPreflight: currentStep === 3,
+            archiveCleanupMode,
+            createSystemRestorePoint,
+            backupEnvBeforeRestore,
             ...(mode === 'custom' && Object.keys(appLayerSelections).length > 0
               ? { appLayerSelections }
               : {}),
@@ -955,6 +979,39 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
     }
   };
 
+  const handleAutoRepairContracts = async () => {
+    setAutoRepairing(true);
+    try {
+      const recipeIds = Array.from(
+        new Set(
+          (inspection?.manifest?.apps ?? [])
+            .map((a) => a.recipeId)
+            .filter((r): r is string => Boolean(r && r.trim()))
+        )
+      );
+      const report = await cloneboxApi.autoRepairOsContracts({
+        recipeIds,
+        customContracts: inspection?.manifest?.osContracts ?? [],
+      });
+      addToast({
+        title: txt.step4.autoRepairDone,
+        description:
+          language === 'ar'
+            ? `تم تطبيق ${report.applied} • تخطي ${report.skipped} • فشل ${report.failed}`
+            : `Applied ${report.applied} • Skipped ${report.skipped} • Failed ${report.failed}`,
+        variant: report.failed > 0 ? 'warning' : 'success',
+      });
+    } catch (err) {
+      addToast({
+        title: t.common.error,
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setAutoRepairing(false);
+    }
+  };
+
   const handleToggleApp = (appId: string) => {
     setSelectedAppIds((prev) =>
       prev.includes(appId) ? prev.filter((id) => id !== appId) : [...prev, appId]
@@ -1072,6 +1129,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
       void runPreflight();
     } else if (currentStep === 3) {
       if (preflightReport && !preflightReport.canProceed) return;
+      if (archiveCleanupMode === 'streaming_reclaim' && !streamingConfirmed) return;
       setCurrentStep(4);
       void executeRestore();
     }
@@ -1264,6 +1322,8 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
             onGoToVault={() => onNavigateToVault?.()}
             standaloneSfxMode={standaloneSfxMode}
             onCloseInstaller={handleCloseInstaller}
+            onAutoRepairContracts={() => void handleAutoRepairContracts()}
+            autoRepairing={autoRepairing}
           />
         </div>
       )}
@@ -1567,6 +1627,15 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
               onElevateAdmin={() => void handleElevateAdmin()}
               onKillLockingProcesses={(pids) => void handleKillLockingProcesses(pids)}
               onSkipExistingApps={() => void handleSkipExistingApps()}
+              archiveCleanupMode={archiveCleanupMode}
+              onArchiveCleanupModeChange={setArchiveCleanupMode}
+              streamingConfirmed={streamingConfirmed}
+              onStreamingConfirmedChange={setStreamingConfirmed}
+              createSystemRestorePoint={createSystemRestorePoint}
+              onCreateSystemRestorePointChange={setCreateSystemRestorePoint}
+              backupEnvBeforeRestore={backupEnvBeforeRestore}
+              onBackupEnvBeforeRestoreChange={setBackupEnvBeforeRestore}
+              isRunningSfxExe={standaloneSfxMode || packagePath.toLowerCase().endsWith('.exe')}
             />
           )}
 
@@ -1591,6 +1660,8 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
               onGoToVault={() => onNavigateToVault?.()}
               standaloneSfxMode={standaloneSfxMode}
               onCloseInstaller={handleCloseInstaller}
+              onAutoRepairContracts={() => void handleAutoRepairContracts()}
+              autoRepairing={autoRepairing}
             />
           )}
 
@@ -1623,7 +1694,11 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
                 ) : (
                   <Button
                     variant="primary"
-                    disabled={preflightLoading || Boolean(preflightReport && !preflightReport.canProceed)}
+                    disabled={
+                      preflightLoading ||
+                      Boolean(preflightReport && !preflightReport.canProceed) ||
+                      (archiveCleanupMode === 'streaming_reclaim' && !streamingConfirmed)
+                    }
                     onClick={handleNextStep}
                   >
                     <Play className="w-4 h-4" />

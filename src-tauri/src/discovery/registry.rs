@@ -1582,6 +1582,24 @@ pub fn scan_uninstall_apps_incremental(cached_apps: &[InstalledApp]) -> Vec<Inst
                             &running_paths,
                             &running_names,
                         );
+                        reused.browser_family = crate::discovery::browsers::detect_browser_family(
+                            &reused.name,
+                            if reused.install_location.is_empty() {
+                                None
+                            } else {
+                                Some(reused.install_location.as_str())
+                            },
+                            reused.executable_path.as_deref(),
+                        );
+                        reused.protection = Some(crate::safety::is_system_protected_app(
+                            &reused.name,
+                            &reused.publisher,
+                            &reused.install_location,
+                            &reused.app_group,
+                            None,
+                            false,
+                            reused.uninstall_string.as_deref(),
+                        ));
                         apps.push(reused);
                         continue;
                     }
@@ -1626,6 +1644,25 @@ pub fn scan_uninstall_apps_incremental(cached_apps: &[InstalledApp]) -> Vec<Inst
                     &running_names,
                 );
 
+                let browser_family = crate::discovery::browsers::detect_browser_family(
+                    &name,
+                    if install_location.is_empty() {
+                        None
+                    } else {
+                        Some(install_location.as_str())
+                    },
+                    None,
+                );
+                let protection = Some(crate::safety::is_system_protected_app(
+                    &name,
+                    &publisher,
+                    &install_location,
+                    &app_group,
+                    None,
+                    sys_comp == 1,
+                    uninstall_string.as_deref(),
+                ));
+
                 new_icon_indices.push(apps.len());
                 apps.push(InstalledApp {
                     id,
@@ -1646,6 +1683,8 @@ pub fn scan_uninstall_apps_incremental(cached_apps: &[InstalledApp]) -> Vec<Inst
                     is_running,
                     is_custom: false,
                     executable_path: None,
+                    protection,
+                    browser_family,
                 });
             }
         }

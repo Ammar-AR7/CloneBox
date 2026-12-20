@@ -11,16 +11,20 @@ import {
   FileCheck2,
   FolderOpen,
   FolderPlus,
+  GitCompare,
   HardDrive,
+  History,
   Info,
   MonitorDown,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -30,7 +34,7 @@ import { useUIStore } from '@/core/store/useUIStore';
 import { APP_VERSION } from '@/core/i18n/translations';
 import { useJobStore } from '@/core/store/useJobStore';
 import { useTourStore } from '@/features/tour';
-import type { AppSettings } from '@/types/clonebox';
+import type { AppSettings, EnvDiffEntry } from '@/types/clonebox';
 
 const DEFAULT_FALLBACK_SETTINGS: AppSettings = {
   vaultDir: 'C:\\CloneBoxVault',
@@ -70,6 +74,124 @@ export const EngineIntegrationPanel: React.FC = () => {
   const [isDirty, setIsDirty] = useState(false);
   const [newGlob, setNewGlob] = useState('');
   const [newExtraVault, setNewExtraVault] = useState('');
+  const [diffSnapshotId, setDiffSnapshotId] = useState<string | null>(null);
+  const [diffEntries, setDiffEntries] = useState<EnvDiffEntry[] | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+
+  // ENV Backups Query
+  const {
+    data: envBackups = [],
+    isLoading: envBackupsLoading,
+    refetch: refetchEnvBackups,
+  } = useQuery({
+    queryKey: ['env-backups'],
+    queryFn: async () => {
+      if (typeof cloneboxApi.listEnvBackups !== 'function') return [];
+      try {
+        return (await cloneboxApi.listEnvBackups()) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    retry: false,
+  });
+
+  const createRestorePointMutation = useMutation({
+    mutationFn: () =>
+      cloneboxApi.createSystemRestorePoint({
+        description: `CloneBox Manual Safety Point (${new Date().toISOString().slice(0, 10)})`,
+      }),
+    onSuccess: (res) => {
+      addToast({
+        title: res.success
+          ? isRtl
+            ? 'تم إنشاء نقطة استعادة للنظام'
+            : 'System Restore Point Created'
+          : isRtl
+            ? 'ملاحظة حول نقطة الاستعادة'
+            : 'Restore Point Notice',
+        description: isRtl ? res.messageAr : res.messageEn,
+        variant: res.success ? 'success' : 'warning',
+      });
+    },
+    onError: (err) => {
+      addToast({
+        title: isRtl ? 'تعذر إنشاء نقطة الاستعادة' : 'Restore Point Failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    },
+  });
+
+  const backupEnvMutation = useMutation({
+    mutationFn: () => cloneboxApi.backupEnvVars({ reason: 'Manual Snapshot from Settings' }),
+    onSuccess: (snap) => {
+      void refetchEnvBackups();
+      addToast({
+        title: isRtl ? 'تم حفظ لقطة متغيرات البيئة' : 'ENV Snapshot Saved',
+        description: snap.id,
+        variant: 'success',
+      });
+    },
+    onError: (err) => {
+      addToast({
+        title: isRtl ? 'فشل حفظ لقطة ENV' : 'ENV Backup Failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    },
+  });
+
+  const restoreEnvMutation = useMutation({
+    mutationFn: (snapshotId: string) =>
+      cloneboxApi.restoreEnvBackup({
+        snapshotId,
+        restoreSystem: Boolean(uacStatus?.isAdmin),
+      }),
+    onSuccess: (res) => {
+      addToast({
+        title: res.success
+          ? isRtl
+            ? 'تمت استعادة متغيرات البيئة بنجاح'
+            : 'Environment Variables Restored'
+          : isRtl
+            ? 'تعذر إكمال استعادة متغيرات البيئة'
+            : 'ENV Restore Incomplete',
+        description: isRtl ? res.messageAr : res.messageEn,
+        variant: res.success ? 'success' : 'warning',
+      });
+    },
+    onError: (err) => {
+      addToast({
+        title: isRtl ? 'فشلت استعادة متغيرات البيئة' : 'ENV Restore Failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    },
+  });
+
+  const handleToggleDiff = async (snapshotId: string) => {
+    if (diffSnapshotId === snapshotId) {
+      setDiffSnapshotId(null);
+      setDiffEntries(null);
+      return;
+    }
+    setDiffSnapshotId(snapshotId);
+    setDiffLoading(true);
+    try {
+      const entries = await cloneboxApi.diffEnvBackup({ snapshotId });
+      setDiffEntries(entries ?? []);
+    } catch (err) {
+      setDiffEntries(null);
+      addToast({
+        title: isRtl ? 'تعذر حساب الفروقات' : 'Failed to Compute Diff',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setDiffLoading(false);
+    }
+  };
 
   // App Settings Query
   const {
@@ -697,6 +819,175 @@ export const EngineIntegrationPanel: React.FC = () => {
             </button>
           ))}
         </div>
+      </Card>
+
+      {/* System Safety Net: Restore Point & ENV Snapshots */}
+      <Card data-testid="settings-system-safety-card" className="p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-emerald-500/12 border border-emerald-500/25 flex items-center justify-center text-emerald-500 shrink-0">
+              <History className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold text-[var(--color-title,#0E284D)] truncate">
+                {isRtl
+                  ? 'الأمان واستعادة متغيرات البيئة (System Safety)'
+                  : 'System Safety Net & ENV Snapshots'}
+              </h3>
+              <p className="text-xs text-[var(--color-muted,#475E7A)]">
+                {isRtl
+                  ? 'أنشئ نقطة استعادة للنظام أو لقطة دائمة من متغيرات البيئة وقارن الفروقات أو استرجعها بنقرة واحدة.'
+                  : 'Capture a Windows Restore Point or permanent ENV snapshot, inspect diffs, and restore in one click.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button
+              variant="outline"
+              size="sm"
+              loading={createRestorePointMutation.isPending}
+              onClick={() => createRestorePointMutation.mutate()}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>
+                {isRtl ? 'نقطة استعادة للنظام' : 'Create Restore Point'}
+              </span>
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={backupEnvMutation.isPending}
+              onClick={() => backupEnvMutation.mutate()}
+            >
+              <Terminal className="w-3.5 h-3.5" />
+              <span>{isRtl ? 'لقطة ENV جديدة' : 'New ENV Snapshot'}</span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void refetchEnvBackups()}
+              loading={envBackupsLoading}
+              aria-label="Refresh ENV backups"
+            >
+              {!envBackupsLoading && <RefreshCw className="w-3.5 h-3.5" />}
+            </Button>
+          </div>
+        </div>
+
+        {envBackups.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--surface-border,#DDE7F3)] p-4 text-center text-xs text-[var(--color-muted,#475E7A)]">
+            {isRtl
+              ? 'لا توجد لقطات ENV محفوظة بعد — اضغط «لقطة ENV جديدة» لحفظ نسخة JSON و.reg.'
+              : 'No ENV snapshots saved yet — click "New ENV Snapshot" to save a JSON + .reg backup.'}
+          </div>
+        ) : (
+          <div className="space-y-2 max-h-80 overflow-y-auto pe-1">
+            {envBackups.map((snap) => {
+              const isExpanded = diffSnapshotId === snap.id;
+              return (
+                <div
+                  key={snap.id}
+                  className="rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/45 dark:bg-slate-900/40 p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-extrabold text-[var(--color-title,#0E284D)] truncate">
+                          {snap.reason || snap.id}
+                        </span>
+                        <Badge variant="neutral" className="font-mono text-[10px]">
+                          User: {snap.userVarCount} • Sys: {snap.systemVarCount}
+                        </Badge>
+                        {snap.regFilePath && (
+                          <Badge variant="success" className="font-mono text-[10px]">
+                            .reg
+                          </Badge>
+                        )}
+                      </div>
+                      <p dir="ltr" className="text-[10px] font-mono text-[var(--color-muted,#475E7A)]">
+                        {snap.createdAt} • {snap.id}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void handleToggleDiff(snap.id)}
+                        loading={isExpanded && diffLoading}
+                        className="h-7 text-[11px]"
+                      >
+                        <GitCompare className="w-3 h-3" />
+                        <span>{isRtl ? 'معاينة الفروقات' : 'Diff'}</span>
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={restoreEnvMutation.isPending}
+                        onClick={() => restoreEnvMutation.mutate(snap.id)}
+                        className="h-7 text-[11px]"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>{isRtl ? 'استعادة فورية' : 'Restore'}</span>
+                      </Button>
+                    </div>
+                  </div>
+
+                  {isExpanded && !diffLoading && diffEntries !== null && (
+                    <div className="pt-2 border-t border-[var(--surface-border,#DDE7F3)] space-y-1.5">
+                      {diffEntries.length === 0 ? (
+                        <p className="text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold">
+                          {isRtl
+                            ? 'لا توجد فروقات بين متغيرات البيئة الحالية وهذه اللقطة.'
+                            : 'Current environment variables match this snapshot identically.'}
+                        </p>
+                      ) : (
+                        <div className="space-y-1 max-h-40 overflow-y-auto pe-1">
+                          {diffEntries.map((entry, idx) => (
+                            <div
+                              key={`${entry.scope}-${entry.name}-${idx}`}
+                              className="rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] p-2 text-[10px] font-mono space-y-0.5"
+                              dir="ltr"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-bold">
+                                  [{entry.scope}] {entry.name}
+                                </span>
+                                <Badge
+                                  variant={
+                                    entry.kind === 'added'
+                                      ? 'success'
+                                      : entry.kind === 'removed'
+                                        ? 'danger'
+                                        : 'warning'
+                                  }
+                                  className="text-[9px] uppercase"
+                                >
+                                  {entry.kind}
+                                </Badge>
+                              </div>
+                              {entry.snapshotValue !== undefined && (
+                                <p className="text-emerald-700 dark:text-emerald-300 break-all">
+                                  snap: {entry.snapshotValue}
+                                </p>
+                              )}
+                              {entry.currentValue !== undefined && (
+                                <p className="text-[var(--color-muted,#475E7A)] break-all">
+                                  now: {entry.currentValue}
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </Card>
 
       {/* Guided Tour & Simple Guide Card */}

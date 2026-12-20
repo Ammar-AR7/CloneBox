@@ -1556,6 +1556,9 @@ mod tests {
             dependency_order: vec![],
             runtime_snapshot: None,
             vsconfig_json: None,
+            os_contracts: vec![],
+            browser_profiles: vec![],
+            source_machine_fingerprint: None,
         };
         let blocks = vec![
             PackageBlockInfo {

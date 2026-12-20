@@ -6,10 +6,13 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
+  Copy,
   Database,
+  FileKey2,
   Filter,
   FolderGit2,
   FolderOpen,
+  Globe,
   Info,
   Layers,
   Pencil,
@@ -25,6 +28,7 @@ import { useUIStore } from '@/core/store/useUIStore';
 import {
   getPortabilityContainerClasses,
   getPortabilityCopyBundle,
+  getPortabilityVerdictMeta,
   localizePortabilityWarnings,
   resolvePortabilityTone,
 } from '@/core/i18n/portabilityMessages';
@@ -32,6 +36,8 @@ import type {
   AppFootprint,
   AppFootprintOverride,
   AppLayerSelection,
+  BrowserDiscoveryResult,
+  BrowserFamily,
   CustomLayerPath,
 } from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
@@ -67,6 +73,21 @@ interface StepLayersProps {
   onRestoreExcludedPaths?: (appId: string) => void;
   onSaveAppPathOverride?: (appId: string) => Promise<void>;
   savingOverrideAppId?: string | null;
+  browserDiscoveries?: BrowserDiscoveryResult[];
+  browserPasswordCsvPaths?: Record<string, string>;
+  onBrowserPasswordCsvChange?: (profileKey: string, csvPath: string) => void;
+}
+
+function guessBrowserFamilyFromName(appName: string): BrowserFamily | null {
+  const lower = appName.toLowerCase();
+  if (lower.includes('webview2')) return null;
+  if (lower.includes('firefox') || lower.includes('mozilla firefox')) return 'firefox';
+  if (lower.includes('google chrome') || /\bchrome\b/.test(lower)) return 'chrome';
+  if (lower.includes('microsoft edge') || /\bedge\b/.test(lower)) return 'edge';
+  if (lower.includes('brave')) return 'brave';
+  if (lower.includes('opera')) return 'opera';
+  if (lower.includes('vivaldi')) return 'vivaldi';
+  return null;
 }
 
 export const StepLayers: React.FC<StepLayersProps> = ({
@@ -94,10 +115,42 @@ export const StepLayers: React.FC<StepLayersProps> = ({
   onRestoreExcludedPaths,
   onSaveAppPathOverride,
   savingOverrideAppId = null,
+  browserDiscoveries = [],
+  browserPasswordCsvPaths = {},
+  onBrowserPasswordCsvChange,
 }) => {
   const language = useUIStore((s) => s.language);
   const copy = getPackCopy(language);
   const [globInput, setGlobInput] = useState('');
+  const [copiedBrowserUrl, setCopiedBrowserUrl] = useState<string | null>(null);
+
+  const browseCsvFile = async (defaultPath: string | undefined, onPicked: (picked: string) => void) => {
+    try {
+      const picked = await open({
+        directory: false,
+        multiple: false,
+        defaultPath: defaultPath || undefined,
+        filters: [{ name: 'CSV Passwords', extensions: ['csv'] }],
+      });
+      if (typeof picked === 'string' && picked.trim()) {
+        onPicked(picked.trim());
+      }
+    } catch {
+      // Cancelled or non-Tauri preview
+    }
+  };
+
+  const handleCopyExportUrl = (url: string) => {
+    try {
+      void navigator.clipboard?.writeText(url);
+      setCopiedBrowserUrl(url);
+      window.setTimeout(() => {
+        setCopiedBrowserUrl((prev) => (prev === url ? null : prev));
+      }, 2000);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
 
   // Inline edit state for an existing memory item: key = `${appId}:${subkey}`
   const [editingKey, setEditingKey] = useState<string | null>(null);
@@ -591,11 +644,18 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                   {(() => {
                     const portFlags = getPortabilityFlags(fp.portability, language);
                     const tierMeta = getPortabilityTierMeta(fp.portability, language);
+                    const verdict = fp.portability?.verdict;
+                    const verdictMeta = getPortabilityVerdictMeta(verdict, language);
                     const localizedWarnings = localizePortabilityWarnings(
                       fp.portability?.warnings,
                       language
                     );
-                    if (portFlags.length === 0 && localizedWarnings.length === 0 && !tierMeta) {
+                    if (
+                      portFlags.length === 0 &&
+                      localizedWarnings.length === 0 &&
+                      !tierMeta &&
+                      !verdictMeta
+                    ) {
                       return null;
                     }
                     const tone = resolvePortabilityTone(fp.portability, tierMeta?.tier);
@@ -636,12 +696,54 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                               {tierMeta.label}
                             </Badge>
                           )}
+                          {verdictMeta && (
+                            <Badge variant={verdictMeta.badgeVariant} className="text-[10px]">
+                              {verdictMeta.confidenceLabel} • {verdictMeta.recommendationLabel}
+                            </Badge>
+                          )}
                           {displayFlags.map((flag) => (
                             <Badge key={flag.key} variant={flag.variant} className="text-[10px]">
                               {flag.label}
                             </Badge>
                           ))}
                         </div>
+
+                        {verdict && verdictMeta && (
+                          verdict.willWorkItems.length > 0 || verdict.limitationsItems.length > 0
+                        ) && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)]/70 dark:bg-slate-900/50 p-2.5 text-[11px]">
+                            {verdict.willWorkItems.length > 0 && (
+                              <div className="space-y-0.5">
+                                <p className="font-bold text-emerald-700 dark:text-emerald-300">
+                                  {verdictMeta.willWorkTitle}
+                                </p>
+                                <ul className="space-y-0.5 text-[var(--color-muted,#475E7A)]">
+                                  {verdict.willWorkItems.map((item, idx) => (
+                                    <li key={`lv-w-${idx}`} className="flex items-start gap-1">
+                                      <span className="text-emerald-500 shrink-0">✓</span>
+                                      <span>{item}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                            {verdict.limitationsItems.length > 0 && (
+                              <div className="space-y-0.5">
+                                <p className="font-bold text-amber-700 dark:text-amber-300">
+                                  {verdictMeta.limitationsTitle}
+                                </p>
+                                <ul className="space-y-0.5 text-[var(--color-muted,#475E7A)]">
+                                  {verdict.limitationsItems.map((item, idx) => (
+                                    <li key={`lv-l-${idx}`} className="flex items-start gap-1">
+                                      <span className="text-amber-500 shrink-0">•</span>
+                                      <span>{item}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        )}
 
                         {localizedWarnings.length > 0 && (
                           <div className={`space-y-1.5 text-[11px] leading-relaxed ${styles.bodyText}`}>
@@ -696,6 +798,159 @@ export const StepLayers: React.FC<StepLayersProps> = ({
                             </div>
                           </div>
                         )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Browser Profiles & Optional Encrypted Passwords.csv Attachment */}
+                  {(() => {
+                    const family = guessBrowserFamilyFromName(fp.appName);
+                    if (!family || browserDiscoveries.length === 0) return null;
+                    const discovery = browserDiscoveries.find((d) => d.browser === family);
+                    if (!discovery || discovery.profiles.length === 0) return null;
+                    const isAr = language === 'ar';
+                    return (
+                      <div
+                        data-testid={`browser-profiles-panel-${fp.appId}`}
+                        className="rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/45 p-3 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Globe className="w-4 h-4 text-[var(--color-primary,#00A0FF)] shrink-0" />
+                            <span className="text-xs font-extrabold text-[var(--color-title,#0E284D)]">
+                              {isAr
+                                ? `بروفايلات ${discovery.browserName} (${discovery.profiles.length})`
+                                : `${discovery.browserName} Profiles (${discovery.profiles.length})`}
+                            </span>
+                          </div>
+                          <Badge
+                            variant={
+                              discovery.credentialMode === 'firefox_portable_nss'
+                                ? 'success'
+                                : 'warning'
+                            }
+                            className="text-[10px]"
+                          >
+                            {discovery.credentialMode === 'firefox_portable_nss'
+                              ? isAr
+                                ? '🟢 Firefox NSS — محمول 100%'
+                                : '🟢 Firefox NSS — 100% Portable'
+                              : discovery.credentialMode === 'chromium_app_bound_v20'
+                                ? isAr
+                                  ? '🟡 Chromium App-Bound v20'
+                                  : '🟡 Chromium App-Bound v20'
+                                : isAr
+                                  ? '🟡 Chromium DPAPI v10'
+                                  : '🟡 Chromium DPAPI v10'}
+                          </Badge>
+                        </div>
+
+                        <div className="space-y-2">
+                          {discovery.profiles.map((prof) => {
+                            const csvKey = `${prof.browser}:${prof.profileDirName}`;
+                            const attachedCsv = browserPasswordCsvPaths[csvKey] ?? '';
+                            const isChromium = prof.credentialMode !== 'firefox_portable_nss';
+
+                            return (
+                              <div
+                                key={csvKey}
+                                className="rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] p-2.5 space-y-2 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="min-w-0">
+                                    <span className="font-bold text-[var(--color-title,#0E284D)]">
+                                      {prof.displayName}
+                                    </span>
+                                    {prof.accountEmail && (
+                                      <span
+                                        dir="ltr"
+                                        className="block text-[11px] font-mono text-[var(--color-muted,#475E7A)] truncate"
+                                      >
+                                        {prof.accountEmail}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                    <Badge variant="neutral">
+                                      {isAr ? 'الذاكرة' : 'Memory'}:{' '}
+                                      <BidiBytes bytes={prof.memorySizeBytes} lang={language} />
+                                    </Badge>
+                                    <Badge variant="neutral">
+                                      {isAr ? 'الكاش' : 'Cache'}:{' '}
+                                      <BidiBytes bytes={prof.cacheSizeBytes} lang={language} />
+                                    </Badge>
+                                  </div>
+                                </div>
+
+                                {isChromium && onBrowserPasswordCsvChange && (
+                                  <div className="space-y-1.5 pt-1.5 border-t border-[var(--surface-border,#DDE7F3)]">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                                      <span className="font-semibold text-[var(--color-muted,#475E7A)] flex items-center gap-1">
+                                        <FileKey2 className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                                        {isAr
+                                          ? 'إرفاق Passwords.csv المصدّر (اختياري — يُشفّر AES-256-GCM)'
+                                          : 'Attach exported Passwords.csv (optional — AES-256-GCM encrypted)'}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleCopyExportUrl(prof.exportPasswordsUrl)}
+                                        className="inline-flex items-center gap-1 font-mono text-[var(--color-primary,#00A0FF)] hover:underline"
+                                      >
+                                        <Copy className="w-3 h-3" />
+                                        <span dir="ltr">{prof.exportPasswordsUrl}</span>
+                                        {copiedBrowserUrl === prof.exportPasswordsUrl && (
+                                          <span className="text-emerald-600">
+                                            ({isAr ? 'تم النسخ' : 'Copied'})
+                                          </span>
+                                        )}
+                                      </button>
+                                    </div>
+                                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5">
+                                      <Input
+                                        dir="ltr"
+                                        value={attachedCsv}
+                                        onChange={(e) =>
+                                          onBrowserPasswordCsvChange(csvKey, e.target.value)
+                                        }
+                                        placeholder={
+                                          isAr
+                                            ? 'مسار ملف Passwords.csv (اختياري)...'
+                                            : 'Path to exported Passwords.csv (optional)...'
+                                        }
+                                        className="h-8 text-[11px] font-mono flex-1"
+                                      />
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        <Button
+                                          type="button"
+                                          variant="outline"
+                                          size="sm"
+                                          onClick={() =>
+                                            void browseCsvFile(attachedCsv, (picked) =>
+                                              onBrowserPasswordCsvChange(csvKey, picked)
+                                            )
+                                          }
+                                        >
+                                          <FolderOpen className="w-3.5 h-3.5" />
+                                          <span>{isAr ? 'استعراض CSV' : 'Attach CSV'}</span>
+                                        </Button>
+                                        {attachedCsv && (
+                                          <Button
+                                            type="button"
+                                            variant="ghost"
+                                            size="sm"
+                                            onClick={() => onBrowserPasswordCsvChange(csvKey, '')}
+                                          >
+                                            <X className="w-3.5 h-3.5" />
+                                          </Button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
                     );
                   })()}

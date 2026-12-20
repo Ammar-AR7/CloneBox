@@ -1,7 +1,8 @@
 use crate::models::{
     AppCategory, AppFootprint, AppFootprintOverride, ConfidenceLevel, CustomAppEntry,
     CustomAppProbeResult, DevStack, EnvVarEntry, HeavyDirInfo, InstalledApp, MemorySubItem,
-    PortabilityAssessment, PortabilityWarning, RegistryEntry, RelocationSafety, ShortcutEntry,
+    PortabilityAssessment, PortabilityRecommendation, PortabilityVerdict, PortabilityWarning,
+    RegistryEntry, RelocationSafety, ShortcutEntry, SuccessConfidence,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -3298,6 +3299,8 @@ pub fn probe_custom_app_source_with_roots(
         is_running: false,
         is_custom: true,
         executable_path: suggested_app.executable_path.clone(),
+        protection: None,
+        browser_family: None,
     };
 
     let preview_footprint = collect_app_footprint_with_context(
@@ -3360,7 +3363,7 @@ fn check_local_state_dpapi(dir: &Path) -> bool {
             }
         }
     }
-    for sens in ["Login Data", "Cookies", "key4.db"] {
+    for sens in ["Login Data", "Cookies"] {
         if dir.join(sens).is_file() || dir.join("Default").join(sens).is_file() {
             return true;
         }
@@ -3562,12 +3565,14 @@ pub fn assess_portability_with_recipe(
     let mut effective_has_services = has_services;
     let mut effective_has_com = has_com;
     let mut stack_tier_hint: Option<String> = None;
+    let mut stack_verdict_hint: Option<PortabilityVerdict> = None;
 
     if let Some(rid) = recipe_id_hint {
         let stack_port = super::recipes::assess_stack_portability(rid, install_location, &[], false);
         effective_has_services |= stack_port.has_services;
         effective_has_com |= stack_port.has_com;
         stack_tier_hint = Some(stack_port.portability_tier);
+        stack_verdict_hint = stack_port.verdict;
         for w in stack_port.warnings {
             if !warnings.iter().any(|existing| existing.code == w.code) {
                 warnings.push(w);
@@ -3603,6 +3608,17 @@ pub fn assess_portability_with_recipe(
         "portable".to_string()
     };
 
+    let verdict = stack_verdict_hint.unwrap_or_else(|| {
+        build_generic_app_verdict(
+            &portability_tier,
+            is_uwp,
+            has_drivers,
+            effective_has_services,
+            is_msi_bound,
+            has_dpapi,
+        )
+    });
+
     PortabilityAssessment {
         warnings,
         requires_admin,
@@ -3613,6 +3629,260 @@ pub fn assess_portability_with_recipe(
         has_drivers,
         is_msi_bound,
         portability_tier,
+        verdict: Some(verdict),
+    }
+}
+
+fn build_generic_app_verdict(
+    portability_tier: &str,
+    is_uwp: bool,
+    has_drivers: bool,
+    has_services: bool,
+    is_msi_bound: bool,
+    has_dpapi: bool,
+) -> PortabilityVerdict {
+    if is_uwp || has_drivers || has_services || is_msi_bound {
+        let mut limitations = Vec::new();
+        if is_uwp {
+            limitations.push("UWP/WindowsApps packaging restricts raw file copying".to_string());
+        }
+        if has_drivers {
+            limitations.push("Kernel drivers or anti-cheat modules require native installation".to_string());
+        }
+        if has_services {
+            limitations.push("Registers Windows Services bound to absolute paths and ACLs".to_string());
+        }
+        if is_msi_bound {
+            limitations.push("MSI/instance bindings may require official installer repair on a new PC".to_string());
+        }
+        PortabilityVerdict {
+            success_confidence: SuccessConfidence::Low,
+            success_range_label: "<50%".to_string(),
+            recommendation: PortabilityRecommendation::NotRecommendedRaw,
+            will_work_items: vec![
+                "User settings and configuration files transfer cleanly".to_string(),
+            ],
+            limitations_items: limitations,
+        }
+    } else if has_dpapi || portability_tier == "relocatable_remap" {
+        let mut limitations = Vec::new();
+        if has_dpapi {
+            limitations.push("Saved logins/tokens encrypted with Windows DPAPI require re-login on a new PC".to_string());
+        } else {
+            limitations.push("Uses machine-level paths or COM registrations that CloneBox remaps on restore".to_string());
+        }
+        PortabilityVerdict {
+            success_confidence: SuccessConfidence::Medium,
+            success_range_label: "75–90%".to_string(),
+            recommendation: PortabilityRecommendation::RecommendedWithNotes,
+            will_work_items: vec![
+                "Application binaries, settings, and user data transfer cleanly".to_string(),
+            ],
+            limitations_items: limitations,
+        }
+    } else {
+        PortabilityVerdict {
+            success_confidence: SuccessConfidence::High,
+            success_range_label: "95–100%".to_string(),
+            recommendation: PortabilityRecommendation::Recommended,
+            will_work_items: vec![
+                "Portable app files and user data transfer cleanly across PCs".to_string(),
+            ],
+            limitations_items: Vec::new(),
+        }
+    }
+}
+
+fn enrich_browser_footprint(
+    browser_family: super::browsers::BrowserFamily,
+    memory_items: &mut Vec<MemorySubItem>,
+    cache_paths: &mut Vec<HeavyDirInfo>,
+    portability: &mut PortabilityAssessment,
+) {
+    let Some(discovery) = super::browsers::discover_browser_profiles(browser_family) else {
+        return;
+    };
+    if discovery.profiles.is_empty() {
+        return;
+    }
+
+    let root_norm = discovery
+        .user_data_root
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+
+    // Remove broad generic root/profile memory items so we don't double-count against per-profile items.
+    memory_items.retain(|m| {
+        let p_norm = m
+            .path
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        p_norm != root_norm
+            && !discovery.profiles.iter().any(|prof| {
+                let prof_norm = prof
+                    .profile_path
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase();
+                p_norm == prof_norm || p_norm.starts_with(&format!("{}\\", prof_norm))
+            })
+    });
+
+    let mut seen_cache_lc: HashSet<String> = cache_paths
+        .iter()
+        .map(|c| {
+            c.path
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        })
+        .collect();
+
+    for prof in &discovery.profiles {
+        let slug = prof
+            .profile_dir_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let email_suffix = prof
+            .account_email
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|e| format!(" ({})", e))
+            .unwrap_or_default();
+        let label = format!("{} — {}{}", prof.browser_name, prof.display_name, email_suffix);
+        let reason = match prof.credential_mode {
+            super::browsers::BrowserCredentialMode::FirefoxPortableNss => {
+                "Firefox NSS portable profile (key4.db + logins.json + cookies.sqlite — 100% portable across PCs)".to_string()
+            }
+            super::browsers::BrowserCredentialMode::ChromiumAppBoundV20 => {
+                "Chromium profile (App-Bound Encryption v20 — bookmarks/history/extensions portable; new PC requires re-login or Passwords.csv)".to_string()
+            }
+            super::browsers::BrowserCredentialMode::ChromiumDpapiV10 => {
+                "Chromium profile (DPAPI v10 — bookmarks/history/extensions portable; new PC requires re-login or Passwords.csv)".to_string()
+            }
+        };
+
+        memory_items.push(MemorySubItem {
+            subkey: format!("browser_profile_{}", slug),
+            label,
+            path: prof.profile_path.clone(),
+            size_bytes: prof.memory_size_bytes,
+            selected_by_default: true,
+            confidence: Some(ConfidenceLevel::Confirmed),
+            reason: Some(reason),
+        });
+
+        for cp in &prof.cache_paths {
+            let cp_norm = cp
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if seen_cache_lc.insert(cp_norm) {
+                let leaf = Path::new(cp)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Cache");
+                cache_paths.push(HeavyDirInfo {
+                    id: format!("browser_cache_{}_{}", slug, leaf.to_ascii_lowercase().replace(' ', "_")),
+                    label: format!("{} ({}) — {}", prof.browser_name, prof.display_name, leaf),
+                    path: cp.clone(),
+                    size_bytes: dir_size_safe(Path::new(cp)),
+                    safety: RelocationSafety::Relocatable,
+                    env_var_name: None,
+                    description: Some("Regenerable browser cache directory (excluded from profile memory)".to_string()),
+                    confidence: Some(ConfidenceLevel::Confirmed),
+                    reason: Some("Browser cache separated by Browser Profile Engine".to_string()),
+                });
+            }
+        }
+    }
+
+    match discovery.credential_mode {
+        super::browsers::BrowserCredentialMode::FirefoxPortableNss => {
+            portability.has_dpapi = false;
+            portability.warnings.retain(|w| w.code != "dpapi_machine_bound");
+            if !portability.warnings.iter().any(|w| w.code == "firefox_portable_nss") {
+                portability.warnings.push(PortabilityWarning {
+                    code: "firefox_portable_nss".to_string(),
+                    severity: "info".to_string(),
+                    message: "Firefox uses NSS portable storage (key4.db + logins.json + cookies.sqlite), not Windows DPAPI. Saved logins, cookies, bookmarks, and extensions migrate 100% across PCs.".to_string(),
+                });
+            }
+            if !portability.is_uwp
+                && !portability.has_drivers
+                && !portability.has_services
+                && !portability.is_msi_bound
+            {
+                portability.portability_tier = "portable".to_string();
+            }
+            portability.verdict = Some(PortabilityVerdict {
+                success_confidence: SuccessConfidence::High,
+                success_range_label: "95–100%".to_string(),
+                recommendation: PortabilityRecommendation::Recommended,
+                will_work_items: vec![
+                    "Saved logins, cookies, sessions, bookmarks, history, and extensions transfer 100%".to_string(),
+                    "Firefox NSS (key4.db) is independent of Windows DPAPI across machines".to_string(),
+                ],
+                limitations_items: vec![
+                    "If a Primary Password is enabled in Firefox, enter it once after restore".to_string(),
+                ],
+            });
+        }
+        super::browsers::BrowserCredentialMode::ChromiumDpapiV10
+        | super::browsers::BrowserCredentialMode::ChromiumAppBoundV20 => {
+            portability.has_dpapi = true;
+            let is_v20 = discovery.credential_mode
+                == super::browsers::BrowserCredentialMode::ChromiumAppBoundV20;
+            let code = if is_v20 {
+                "chromium_app_bound_v20"
+            } else {
+                "chromium_dpapi_v10"
+            };
+            if !portability.warnings.iter().any(|w| w.code == code) {
+                let msg = if is_v20 {
+                    "Uses Chromium v127+ App-Bound Encryption (v20). CloneBox never bypasses it; bookmarks, history, extensions, and settings transfer 100%, and same-PC logins remain usable. For a new PC, export Passwords.csv (attached AES-256-GCM encrypted) or sign in again."
+                } else {
+                    "Uses Windows DPAPI (v10). Bookmarks, history, extensions, and settings transfer 100%, and same-PC logins remain usable. For a new PC, export Passwords.csv (attached AES-256-GCM encrypted) or sign in again."
+                };
+                portability.warnings.push(PortabilityWarning {
+                    code: code.to_string(),
+                    severity: "medium".to_string(),
+                    message: msg.to_string(),
+                });
+            }
+            if !portability.is_uwp
+                && !portability.has_drivers
+                && !portability.has_services
+                && !portability.is_msi_bound
+            {
+                portability.portability_tier = "relocatable_remap".to_string();
+            }
+            portability.verdict = Some(PortabilityVerdict {
+                success_confidence: SuccessConfidence::Medium,
+                success_range_label: "75–90%".to_string(),
+                recommendation: PortabilityRecommendation::RecommendedWithNotes,
+                will_work_items: vec![
+                    "Bookmarks, history, extensions, settings, and cache transfer 100%".to_string(),
+                    "Saved logins and sessions work 100% on the same Windows account and PC".to_string(),
+                ],
+                limitations_items: vec![
+                    if is_v20 {
+                        "New PC requires re-login due to Chromium App-Bound Encryption v20 (or attach exported Passwords.csv encrypted with AES-256-GCM)".to_string()
+                    } else {
+                        "New PC requires re-login due to Windows DPAPI v10 (or attach exported Passwords.csv encrypted with AES-256-GCM)".to_string()
+                    },
+                ],
+            });
+        }
     }
 }
 
@@ -3969,19 +4239,36 @@ pub fn collect_app_footprint_with_context(
         }
     }
 
-    let mem_bytes: u64 = memory_items.iter().map(|m| m.size_bytes).sum();
-    let cache_bytes: u64 = cache_paths.iter().map(|c| c.size_bytes).sum();
-    let total_size_bytes = runtime_size_bytes
-        .saturating_add(mem_bytes)
-        .saturating_add(cache_bytes);
-
-    let portability = Some(assess_portability_with_recipe(
+    let mut portability_val = assess_portability_with_recipe(
         install_location.as_deref(),
         primary_exe_path.as_deref(),
         &memory_items,
         &registry_keys,
         matched_recipe_id,
-    ));
+    );
+
+    let detected_browser_family = super::browsers::detect_browser_family(
+        &app_name,
+        install_location.as_deref(),
+        primary_exe_path.as_deref().and_then(|p| p.to_str()),
+    );
+    if let Some(bf) = detected_browser_family {
+        enrich_browser_footprint(bf, &mut memory_items, &mut cache_paths, &mut portability_val);
+        for c in &cache_paths {
+            if !relocation_items
+                .iter()
+                .any(|r| r.path.eq_ignore_ascii_case(&c.path))
+            {
+                relocation_items.push(c.clone());
+            }
+        }
+    }
+
+    let mem_bytes: u64 = memory_items.iter().map(|m| m.size_bytes).sum();
+    let cache_bytes: u64 = cache_paths.iter().map(|c| c.size_bytes).sum();
+    let total_size_bytes = runtime_size_bytes
+        .saturating_add(mem_bytes)
+        .saturating_add(cache_bytes);
 
     let mut fp = AppFootprint {
         app_id: app_id.to_string(),
@@ -3998,18 +4285,24 @@ pub fn collect_app_footprint_with_context(
         linked_app_ids,
         total_size_bytes,
         relocation_items,
-        portability,
+        portability: Some(portability_val),
     };
 
     apply_footprint_override(&mut fp, custom_app, override_cfg);
     // Re-evaluate portability after custom path overrides (e.g. user added/removed DPAPI profile path)
-    fp.portability = Some(assess_portability_with_recipe(
+    let mut updated_portability = assess_portability_with_recipe(
         fp.install_location.as_deref(),
         primary_exe_path.as_deref(),
         &fp.memory_items,
         &fp.registry_keys,
         matched_recipe_id,
-    ));
+    );
+    if let Some(bf) = detected_browser_family {
+        let mut dummy_mem = fp.memory_items.clone();
+        let mut dummy_cache = fp.cache_paths.clone();
+        enrich_browser_footprint(bf, &mut dummy_mem, &mut dummy_cache, &mut updated_portability);
+    }
+    fp.portability = Some(updated_portability);
     Some(fp)
 }
 
@@ -4098,6 +4391,8 @@ mod tests {
             is_running: false,
             is_custom: false,
             executable_path: None,
+            protection: None,
+            browser_family: None,
         };
 
         let fp = collect_app_footprint("demo-tool", &[app], &[]).expect("footprint");
@@ -4138,6 +4433,8 @@ mod tests {
             is_running: false,
             is_custom: false,
             executable_path: None,
+            protection: None,
+            browser_family: None,
         };
         let app_b = InstalledApp {
             id: "demo-app-b".to_string(),
@@ -4158,6 +4455,8 @@ mod tests {
             is_running: false,
             is_custom: false,
             executable_path: None,
+            protection: None,
+            browser_family: None,
         };
 
         let fp_a = collect_app_footprint("demo-app-a", &[app_a.clone(), app_b.clone()], &[])
@@ -4961,5 +5260,21 @@ mod tests {
             .any(|m| m.path.to_ascii_lowercase().contains("composer")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_local_state_dpapi_does_not_flag_firefox_key4_db() {
+        let root = make_temp_test_dir("ff_not_dpapi");
+        std::fs::write(root.join("key4.db"), b"nss-key-db").unwrap();
+        std::fs::write(root.join("logins.json"), b"{}").unwrap();
+        assert!(!check_local_state_dpapi(&root));
+
+        // Chromium Login Data still triggers DPAPI detection
+        let chrom = make_temp_test_dir("chrom_dpapi");
+        std::fs::write(chrom.join("Login Data"), b"sqlite").unwrap();
+        assert!(check_local_state_dpapi(&chrom));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&chrom);
     }
 }

@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use clonebox_lib::models::JobRegistry;
-use clonebox_lib::{archive, desktop, discovery, mover, process_guard, vault};
+use clonebox_lib::{archive, desktop, discovery, mover, process_guard, safety, vault};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
@@ -96,6 +96,77 @@ fn hide_to_tray(app: tauri::AppHandle) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+#[tauri::command]
+async fn create_system_restore_point(
+    description: String,
+) -> Result<safety::SystemRestorePointResult, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(safety::create_system_restore_point(&description)))
+        .await
+        .map_err(|e| format!("System restore point task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn backup_env_vars(reason: String) -> Result<safety::EnvBackupSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || safety::backup_env_vars(&reason))
+        .await
+        .map_err(|e| format!("ENV backup task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn list_env_backups() -> Result<Vec<safety::EnvBackupSnapshot>, String> {
+    tauri::async_runtime::spawn_blocking(safety::list_env_backups)
+        .await
+        .map_err(|e| format!("List ENV backups task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn diff_env_backup(snapshot_id_or_path: String) -> Result<Vec<safety::EnvDiffEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || safety::diff_env_backup(&snapshot_id_or_path))
+        .await
+        .map_err(|e| format!("Diff ENV backup task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn restore_env_backup(
+    snapshot_id_or_path: String,
+    restore_system: bool,
+) -> Result<safety::EnvRestoreResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        safety::restore_env_backup(&snapshot_id_or_path, restore_system)
+    })
+    .await
+    .map_err(|e| format!("Restore ENV backup task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn launch_official_uninstaller(uninstall_string: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || mover::launch_official_uninstaller(&uninstall_string))
+        .await
+        .map_err(|e| format!("Launch uninstaller task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn inspect_browser_profiles(
+    family: Option<String>,
+) -> Result<Vec<discovery::browsers::BrowserDiscoveryResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || match family {
+        Some(raw) if !raw.trim().is_empty() => {
+            let norm = raw.trim().to_ascii_lowercase();
+            let fam = discovery::browsers::BrowserFamily::all()
+                .iter()
+                .copied()
+                .find(|f| format!("{:?}", f).eq_ignore_ascii_case(&norm))
+                .ok_or_else(|| format!("Unknown browser family '{}'", raw))?;
+            Ok(discovery::browsers::discover_browser_profiles(fam)
+                .into_iter()
+                .collect())
+        }
+        _ => Ok(discovery::browsers::discover_all_browsers()),
+    })
+    .await
+    .map_err(|e| format!("Inspect browser profiles task panicked: {}", e))?
 }
 
 fn write_structured_crash_log(event_kind: &str, details: &str) {
@@ -216,10 +287,19 @@ fn main() {
             archive::preflight_restore,
             archive::restore_bundle,
             archive::health_check_stack,
+            archive::auto_repair_os_contracts,
+            archive::run_smoke_tests,
             archive::cancel_job,
             mover::move_local_app,
             mover::purge_app,
             mover::purge_apps_batch,
+            launch_official_uninstaller,
+            create_system_restore_point,
+            backup_env_vars,
+            list_env_backups,
+            diff_env_backup,
+            restore_env_backup,
+            inspect_browser_profiles,
             process_guard::check_locking_processes,
             process_guard::terminate_processes,
             vault::list_vault_packages,

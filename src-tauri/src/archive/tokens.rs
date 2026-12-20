@@ -649,14 +649,372 @@ where
 }
 
 pub fn tokenize_config_bytes(rel_path: &str, data: &[u8], ctx: &TokenContext) -> Vec<u8> {
+    if is_android_avd_ini(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| tokenize_android_avd_ini(text, ctx));
+    }
+    if is_pyvenv_cfg(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| tokenize_pyvenv_cfg(text, ctx));
+    }
+    if is_vscode_extensions_json(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| {
+            tokenize_vscode_extensions_json(text, ctx)
+        });
+    }
     transform_config_bytes(rel_path, data, |text| tokenize_string(text, ctx))
 }
 
 pub fn detokenize_config_bytes(rel_path: &str, data: &[u8], ctx: &TokenContext) -> Vec<u8> {
+    if is_android_avd_ini(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| {
+            detokenize_android_avd_ini(text, ctx)
+        });
+    }
+    if is_pyvenv_cfg(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| detokenize_pyvenv_cfg(text, ctx));
+    }
+    if is_vscode_extensions_json(rel_path) {
+        return transform_config_bytes(rel_path, data, |text| {
+            detokenize_vscode_extensions_json(text, ctx)
+        });
+    }
     let json_escaped = is_json_like_file(rel_path);
     transform_config_bytes(rel_path, data, |text| {
         detokenize_string(text, ctx, json_escaped)
     })
+}
+
+/// Returns `true` if `rel_path` refers to an Android Emulator AVD descriptor `.ini`
+/// file under `.android/avd/` (or `avd/`).
+pub fn is_android_avd_ini(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+    norm.ends_with(".ini")
+        && (norm.contains("/.android/avd/")
+            || norm.starts_with(".android/avd/")
+            || norm.contains("/avd/")
+            || norm.starts_with("avd/"))
+}
+
+/// Returns `true` if `rel_path` refers to a Python virtual environment `pyvenv.cfg` file.
+pub fn is_pyvenv_cfg(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("pyvenv.cfg"))
+}
+
+/// Returns `true` if `rel_path` refers to a VS Code or Cursor `extensions.json` manifest.
+pub fn is_vscode_extensions_json(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+    norm.ends_with("/extensions.json")
+        && (norm.contains("/.vscode/extensions/")
+            || norm.contains("/.vscode-insiders/extensions/")
+            || norm.contains("/.cursor/extensions/")
+            || norm.contains("/vscode/extensions/")
+            || norm.starts_with(".vscode/extensions/")
+            || norm.starts_with(".vscode-insiders/extensions/")
+            || norm.starts_with(".cursor/extensions/"))
+}
+
+fn split_line_and_ending(line: &str) -> (&str, &str) {
+    if let Some(stripped) = line.strip_suffix("\r\n") {
+        (stripped, "\r\n")
+    } else if let Some(stripped) = line.strip_suffix('\n') {
+        (stripped, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+fn rewrite_key_value_lines<F>(content: &str, target_keys_lc: &[&str], mut transform_value: F) -> String
+where
+    F: FnMut(&str) -> String,
+{
+    let mut out = String::with_capacity(content.len());
+    for raw_line in content.split_inclusive('\n') {
+        let (line, ending) = split_line_and_ending(raw_line);
+        let trimmed_start = line.trim_start();
+        if trimmed_start.is_empty()
+            || trimmed_start.starts_with('#')
+            || trimmed_start.starts_with(';')
+            || trimmed_start.starts_with('[')
+        {
+            out.push_str(raw_line);
+            continue;
+        }
+        if let Some(eq_idx) = line.find('=') {
+            let key_part = &line[..eq_idx];
+            let key_lc = key_part.trim().to_ascii_lowercase();
+            if target_keys_lc.contains(&key_lc.as_str()) {
+                let after_eq = &line[eq_idx + 1..];
+                let ws_len = after_eq.len() - after_eq.trim_start().len();
+                let leading_ws = &after_eq[..ws_len];
+                let value = &after_eq[ws_len..];
+                out.push_str(key_part);
+                out.push('=');
+                out.push_str(leading_ws);
+                out.push_str(&transform_value(value));
+                out.push_str(ending);
+                continue;
+            }
+        }
+        out.push_str(raw_line);
+    }
+    out
+}
+
+const ANDROID_AVD_INI_KEYS: &[&str] = &["path", "path.rel"];
+const PYVENV_CFG_KEYS: &[&str] = &["home", "executable", "command"];
+
+/// Tokenizes `path=` and `path.rel=` entries inside `.android/avd/*.ini` while preserving
+/// unrelated keys, comments, whitespace, and line endings.
+pub fn tokenize_android_avd_ini(content: &str, ctx: &TokenContext) -> String {
+    rewrite_key_value_lines(content, ANDROID_AVD_INI_KEYS, |val| tokenize_string(val, ctx))
+}
+
+/// Detokenizes `path=` and `path.rel=` entries inside `.android/avd/*.ini`.
+pub fn detokenize_android_avd_ini(content: &str, ctx: &TokenContext) -> String {
+    rewrite_key_value_lines(content, ANDROID_AVD_INI_KEYS, |val| {
+        detokenize_string(val, ctx, false)
+    })
+}
+
+/// Directly remaps `path=` and `path.rel=` entries inside `.android/avd/*.ini`.
+pub fn remap_android_avd_ini(content: &str, replacements: &[(String, String)]) -> String {
+    rewrite_key_value_lines(content, ANDROID_AVD_INI_KEYS, |val| {
+        remap_text_config(val, replacements)
+    })
+}
+
+/// Tokenizes `home =`, `executable =`, and `command =` entries inside `pyvenv.cfg` while
+/// preserving unrelated keys, comments, whitespace, and line endings.
+pub fn tokenize_pyvenv_cfg(content: &str, ctx: &TokenContext) -> String {
+    rewrite_key_value_lines(content, PYVENV_CFG_KEYS, |val| tokenize_string(val, ctx))
+}
+
+/// Detokenizes `home =`, `executable =`, and `command =` entries inside `pyvenv.cfg`.
+pub fn detokenize_pyvenv_cfg(content: &str, ctx: &TokenContext) -> String {
+    rewrite_key_value_lines(content, PYVENV_CFG_KEYS, |val| {
+        detokenize_string(val, ctx, false)
+    })
+}
+
+/// Directly remaps `home =`, `executable =`, and `command =` entries inside `pyvenv.cfg`.
+pub fn remap_pyvenv_cfg(content: &str, replacements: &[(String, String)]) -> String {
+    rewrite_key_value_lines(content, PYVENV_CFG_KEYS, |val| {
+        remap_text_config(val, replacements)
+    })
+}
+
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_vscode_uri_drive(path_fwd: &str) -> String {
+    let bytes = path_fwd.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        format!("{}{}", drive, &path_fwd[1..])
+    } else {
+        path_fwd.to_string()
+    }
+}
+
+fn format_vscode_file_uri(win_or_fwd_path: &str, encode_drive_colon: bool) -> String {
+    let normalized = normalize_vscode_uri_drive(&win_or_fwd_path.replace('\\', "/"));
+    let trimmed = normalized.trim_start_matches('/');
+    let mut encoded = String::with_capacity(trimmed.len() + 12);
+    encoded.push_str("file:///");
+
+    let bytes = trimmed.as_bytes();
+    let start_idx = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        encoded.push((bytes[0] as char).to_ascii_lowercase());
+        if encode_drive_colon {
+            encoded.push_str("%3A");
+        } else {
+            encoded.push(':');
+        }
+        2
+    } else {
+        0
+    };
+
+    for &b in &bytes[start_idx..] {
+        if b == b' ' {
+            encoded.push_str("%20");
+        } else {
+            encoded.push(b as char);
+        }
+    }
+    encoded
+}
+
+fn rewrite_vscode_location_path(raw: &str, op: &VscodeRewriteOp<'_>) -> String {
+    let has_leading_win_slash = {
+        let b = raw.as_bytes();
+        (b.len() >= 4 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && b[3] == b'/')
+            || (raw.starts_with("/{{"))
+    };
+    let inner = if has_leading_win_slash {
+        &raw[1..]
+    } else {
+        raw
+    };
+    match op {
+        VscodeRewriteOp::Tokenize(ctx) => {
+            let tok = tokenize_string(inner, ctx);
+            if has_leading_win_slash && !tok.starts_with('/') {
+                format!("/{}", tok.replace('\\', "/"))
+            } else {
+                tok
+            }
+        }
+        VscodeRewriteOp::Detokenize(ctx) => {
+            let detok = detokenize_string(inner, ctx, false);
+            if has_leading_win_slash {
+                format!("/{}", normalize_vscode_uri_drive(&detok.replace('\\', "/")))
+            } else {
+                detok
+            }
+        }
+        VscodeRewriteOp::Remap(reps) => {
+            let remapped = remap_text_config(inner, reps);
+            if has_leading_win_slash {
+                format!(
+                    "/{}",
+                    normalize_vscode_uri_drive(&remapped.replace('\\', "/"))
+                )
+            } else {
+                remapped
+            }
+        }
+    }
+}
+
+fn rewrite_vscode_location_external(raw: &str, op: &VscodeRewriteOp<'_>) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .starts_with("file:///")
+        .then(|| &raw[8..])
+    {
+        let encode_colon = rest.len() >= 4 && rest[1..4].eq_ignore_ascii_case("%3a");
+        let decoded = percent_decode_uri(rest);
+        match op {
+            VscodeRewriteOp::Tokenize(ctx) => {
+                let tok = tokenize_string(&decoded, ctx);
+                format_vscode_file_uri(&tok, false)
+            }
+            VscodeRewriteOp::Detokenize(ctx) => {
+                let detok = detokenize_string(&decoded, ctx, false);
+                format_vscode_file_uri(&detok, true)
+            }
+            VscodeRewriteOp::Remap(reps) => {
+                let remapped = remap_text_config(&decoded, reps);
+                format_vscode_file_uri(&remapped, encode_colon)
+            }
+        }
+    } else {
+        rewrite_vscode_location_path(raw, op)
+    }
+}
+
+enum VscodeRewriteOp<'a> {
+    Tokenize(&'a TokenContext),
+    Detokenize(&'a TokenContext),
+    Remap(&'a [(String, String)]),
+}
+
+fn rewrite_vscode_extensions_json(content: &str, op: VscodeRewriteOp<'_>) -> String {
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(content) else {
+        return content.to_string();
+    };
+    let Some(items) = root.as_array_mut() else {
+        return content.to_string();
+    };
+
+    let mut changed = false;
+    for item in items.iter_mut() {
+        let Some(location) = item.get_mut("location").and_then(|v| v.as_object_mut()) else {
+            continue;
+        };
+
+        if let Some(val) = location.get_mut("path") {
+            if let Some(s) = val.as_str() {
+                let updated = rewrite_vscode_location_path(s, &op);
+                if updated != s {
+                    *val = serde_json::Value::String(updated);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(val) = location.get_mut("fsPath") {
+            if let Some(s) = val.as_str() {
+                let updated = match &op {
+                    VscodeRewriteOp::Tokenize(ctx) => tokenize_string(s, ctx),
+                    VscodeRewriteOp::Detokenize(ctx) => detokenize_string(s, ctx, false),
+                    VscodeRewriteOp::Remap(reps) => remap_text_config(s, reps),
+                };
+                if updated != s {
+                    *val = serde_json::Value::String(updated);
+                    changed = true;
+                }
+            }
+        }
+        if let Some(val) = location.get_mut("external") {
+            if let Some(s) = val.as_str() {
+                let updated = rewrite_vscode_location_external(s, &op);
+                if updated != s {
+                    *val = serde_json::Value::String(updated);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return content.to_string();
+    }
+    serde_json::to_string_pretty(&root).unwrap_or_else(|_| content.to_string())
+}
+
+/// Tokenizes VS Code / Cursor `extensions.json` `location.path`, `location.fsPath`, and
+/// `location.external` (`file:///`) fields while preserving all unrelated JSON fields.
+pub fn tokenize_vscode_extensions_json(content: &str, ctx: &TokenContext) -> String {
+    rewrite_vscode_extensions_json(content, VscodeRewriteOp::Tokenize(ctx))
+}
+
+/// Detokenizes VS Code / Cursor `extensions.json` `location.path`, `location.fsPath`, and
+/// `location.external` (`file:///`) fields while preserving all unrelated JSON fields.
+pub fn detokenize_vscode_extensions_json(content: &str, ctx: &TokenContext) -> String {
+    rewrite_vscode_extensions_json(content, VscodeRewriteOp::Detokenize(ctx))
+}
+
+/// Directly remaps VS Code / Cursor `extensions.json` `location.path`, `location.fsPath`, and
+/// `location.external` (`file:///`) fields while preserving all unrelated JSON fields.
+pub fn remap_vscode_extensions_json(content: &str, replacements: &[(String, String)]) -> String {
+    rewrite_vscode_extensions_json(content, VscodeRewriteOp::Remap(replacements))
 }
 
 pub fn tokenize_registry_dump(dump: &mut RegistryKeyDump, ctx: &TokenContext) {
@@ -888,6 +1246,181 @@ mod tests {
         assert_eq!(
             detok_xml,
             "<Config><Save>D:\\PlayerTwo\\Docs\\Game</Save></Config>"
+        );
+    }
+
+    #[test]
+    fn android_avd_ini_tokenize_detokenize_and_remap_preserve_comments_and_other_keys() {
+        let src_ctx = sample_ctx("C:\\Users\\Alice", "C:\\Pub");
+        let dst_ctx = sample_ctx("D:\\Users\\Bob", "E:\\Pub");
+
+        let input = "\
+# Android AVD descriptor\r\n\
+avd.ini.encoding=UTF-8\r\n\
+path=C:\\Users\\Alice\\.android\\avd\\Pixel_7.avd\r\n\
+path.rel=avd/Pixel_7.avd\r\n\
+target=android-34\r\n\
+path.extra=C:\\Users\\Alice\\leave_untouched\r\n";
+
+        assert!(is_android_avd_ini(".android\\avd\\Pixel_7.ini"));
+        assert!(is_android_avd_ini("Users/Alice/.android/avd/Pixel_7.ini"));
+
+        let tok = tokenize_config_bytes(".android/avd/Pixel_7.ini", input.as_bytes(), &src_ctx);
+        let tok_str = String::from_utf8(tok.clone()).unwrap();
+        assert!(tok_str.contains("path={{USER_PROFILE}}\\.android\\avd\\Pixel_7.avd\r\n"));
+        assert!(tok_str.contains("path.rel=avd/Pixel_7.avd\r\n"));
+        assert!(tok_str.contains("# Android AVD descriptor\r\n"));
+        assert!(tok_str.contains("target=android-34\r\n"));
+        assert!(tok_str.contains("path.extra=C:\\Users\\Alice\\leave_untouched\r\n"));
+
+        let detok = detokenize_config_bytes(".android/avd/Pixel_7.ini", &tok, &dst_ctx);
+        let detok_str = String::from_utf8(detok).unwrap();
+        assert!(detok_str.contains("path=D:\\Users\\Bob\\.android\\avd\\Pixel_7.avd\r\n"));
+        assert!(detok_str.contains("path.rel=avd/Pixel_7.avd\r\n"));
+
+        // Direct remap with forward slash normalization on path.rel holding absolute path
+        let abs_rel = "path.rel=C:/Users/Alice/.android/avd/Pixel_7.avd\n";
+        let remapped = remap_android_avd_ini(
+            abs_rel,
+            &[(
+                "C:\\Users\\Alice\\.android\\avd".to_string(),
+                "E:\\Android\\avd".to_string(),
+            )],
+        );
+        assert_eq!(remapped, "path.rel=E:/Android/avd/Pixel_7.avd\n");
+    }
+
+    #[test]
+    fn pyvenv_cfg_tokenize_detokenize_and_remap_preserve_unrelated_keys() {
+        let mut src_env = HashMap::new();
+        src_env.insert("USERPROFILE".to_string(), "C:\\Users\\Alice".to_string());
+        let mut src_installs = HashMap::new();
+        src_installs.insert("python".to_string(), "C:\\Python311".to_string());
+        let src_ctx = TokenContext::with_roots(&src_env, &src_installs, &HashMap::new());
+
+        let mut dst_env = HashMap::new();
+        dst_env.insert("USERPROFILE".to_string(), "D:\\Profiles\\Bob".to_string());
+        let mut dst_installs = HashMap::new();
+        dst_installs.insert("python".to_string(), "E:\\Dev\\Python311".to_string());
+        let dst_ctx = TokenContext::with_roots(&dst_env, &dst_installs, &HashMap::new());
+
+        let input = "\
+# Created by venv\n\
+home = C:\\Python311\n\
+include-system-site-packages = false\n\
+version = 3.11.8\n\
+executable = C:/Python311/python.exe\n\
+command = C:\\Python311\\python.exe -m venv C:\\Users\\Alice\\projects\\demo\\.venv\n\
+note = C:\\Users\\Alice\\unchanged\n";
+
+        assert!(is_pyvenv_cfg("projects/demo/.venv/pyvenv.cfg"));
+
+        let tok = tokenize_config_bytes("demo/.venv/pyvenv.cfg", input.as_bytes(), &src_ctx);
+        let tok_str = String::from_utf8(tok.clone()).unwrap();
+        assert!(tok_str.contains("home = {{INSTALL_ROOT:python}}\n"));
+        assert!(tok_str.contains("executable = {{INSTALL_ROOT:python}}/python.exe\n"));
+        assert!(tok_str.contains(
+            "command = {{INSTALL_ROOT:python}}\\python.exe -m venv {{USER_PROFILE}}\\projects\\demo\\.venv\n"
+        ));
+        assert!(tok_str.contains("# Created by venv\n"));
+        assert!(tok_str.contains("include-system-site-packages = false\n"));
+        assert!(tok_str.contains("note = C:\\Users\\Alice\\unchanged\n"));
+
+        let detok = detokenize_config_bytes("demo/.venv/pyvenv.cfg", &tok, &dst_ctx);
+        let detok_str = String::from_utf8(detok).unwrap();
+        assert!(detok_str.contains("home = E:\\Dev\\Python311\n"));
+        assert!(detok_str.contains("executable = E:\\Dev\\Python311/python.exe\n"));
+        assert!(detok_str.contains(
+            "command = E:\\Dev\\Python311\\python.exe -m venv D:\\Profiles\\Bob\\projects\\demo\\.venv\n"
+        ));
+
+        let remapped = remap_pyvenv_cfg(
+            "home = C:\\Python311\n",
+            &[("C:\\Python311".to_string(), "F:\\Py311".to_string())],
+        );
+        assert_eq!(remapped, "home = F:\\Py311\n");
+    }
+
+    #[test]
+    fn vscode_extensions_json_rewrites_path_fspath_and_file_uri() {
+        let src_ctx = sample_ctx("C:\\Users\\Alice Smith", "C:\\Pub");
+        let dst_ctx = sample_ctx("D:\\Users\\Bob Jones", "E:\\Pub");
+
+        let input = r#"[
+  {
+    "identifier": { "id": "ms-python.python" },
+    "version": "2024.10.0",
+    "relativeLocation": "ms-python.python-2024.10.0",
+    "location": {
+      "$mid": 1,
+      "fsPath": "c:\\Users\\Alice Smith\\.vscode\\extensions\\ms-python.python-2024.10.0",
+      "external": "file:///c%3A/Users/Alice%20Smith/.vscode/extensions/ms-python.python-2024.10.0",
+      "path": "/c:/Users/Alice Smith/.vscode/extensions/ms-python.python-2024.10.0",
+      "scheme": "file"
+    },
+    "metadata": { "pinned": true }
+  }
+]"#;
+
+        assert!(is_vscode_extensions_json(".vscode/extensions/extensions.json"));
+        assert!(is_vscode_extensions_json(".cursor\\extensions\\extensions.json"));
+        assert!(!is_vscode_extensions_json("Mozilla/Firefox/Profiles/abc/extensions.json"));
+
+        let tok = tokenize_config_bytes(
+            ".vscode/extensions/extensions.json",
+            input.as_bytes(),
+            &src_ctx,
+        );
+        let tok_val: serde_json::Value = serde_json::from_slice(&tok).unwrap();
+        let loc = &tok_val[0]["location"];
+        assert_eq!(
+            loc["path"],
+            "/{{USER_PROFILE}}/.vscode/extensions/ms-python.python-2024.10.0"
+        );
+        assert_eq!(
+            loc["fsPath"],
+            "{{USER_PROFILE}}\\.vscode\\extensions\\ms-python.python-2024.10.0"
+        );
+        assert_eq!(
+            loc["external"],
+            "file:///{{USER_PROFILE}}/.vscode/extensions/ms-python.python-2024.10.0"
+        );
+        assert_eq!(tok_val[0]["metadata"]["pinned"], true);
+        assert_eq!(tok_val[0]["identifier"]["id"], "ms-python.python");
+
+        let detok = detokenize_config_bytes(".vscode/extensions/extensions.json", &tok, &dst_ctx);
+        let detok_val: serde_json::Value = serde_json::from_slice(&detok).unwrap();
+        let dloc = &detok_val[0]["location"];
+        assert_eq!(
+            dloc["path"],
+            "/d:/Users/Bob Jones/.vscode/extensions/ms-python.python-2024.10.0"
+        );
+        assert_eq!(
+            dloc["fsPath"],
+            "D:\\Users\\Bob Jones\\.vscode\\extensions\\ms-python.python-2024.10.0"
+        );
+        assert_eq!(
+            dloc["external"],
+            "file:///d%3A/Users/Bob%20Jones/.vscode/extensions/ms-python.python-2024.10.0"
+        );
+
+        // Direct remap preserves unencoded colon in file:///c:/ URIs
+        let plain_uri_input = r#"[{"location":{"external":"file:///c:/Users/Alice%20Smith/.cursor/extensions/foo","path":"/c:/Users/Alice Smith/.cursor/extensions/foo"}}]"#;
+        let remapped = remap_vscode_extensions_json(
+            plain_uri_input,
+            &[(
+                "C:\\Users\\Alice Smith".to_string(),
+                "E:\\Profiles\\Dev".to_string(),
+            )],
+        );
+        let rval: serde_json::Value = serde_json::from_str(&remapped).unwrap();
+        assert_eq!(
+            rval[0]["location"]["external"],
+            "file:///e:/Profiles/Dev/.cursor/extensions/foo"
+        );
+        assert_eq!(
+            rval[0]["location"]["path"],
+            "/e:/Profiles/Dev/.cursor/extensions/foo"
         );
     }
 }

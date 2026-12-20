@@ -763,6 +763,9 @@ pub fn edit_package_bundle_with_footprints(
                         dependency_order,
                         runtime_snapshot: src_manifest.runtime_snapshot.clone(),
                         vsconfig_json: src_manifest.vsconfig_json.clone(),
+                        os_contracts: src_manifest.os_contracts.clone(),
+                        browser_profiles: src_manifest.browser_profiles.clone(),
+                        source_machine_fingerprint: src_manifest.source_machine_fingerprint.clone(),
                     };
                     let manifest_bytes = serde_json::to_vec(&manifest)
                         .map_err(|e| format!("Failed to serialize manifest.json: {}", e))?;

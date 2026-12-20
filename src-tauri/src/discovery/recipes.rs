@@ -1,6 +1,7 @@
 use crate::models::{
     ConfidenceLevel, CustomDevStack, DevStack, EnvVarEntry, HeavyDirInfo, PortabilityAssessment,
-    PortabilityWarning, RelocationSafety, RuntimeSnapshot,
+    PortabilityRecommendation, PortabilityVerdict, PortabilityWarning, RelocationSafety,
+    RuntimeSnapshot, SuccessConfidence,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -958,6 +959,15 @@ pub fn builtin_recipes() -> Vec<DevStackRecipe> {
                     env_var_name: None,
                     safety: RelocationSafety::Relocatable,
                     description: "Visual Studio user preferences and window layouts".to_string(),
+                    is_cache: false,
+                },
+                HeavyDirRecipe {
+                    id: "vs_setup_com".to_string(),
+                    label: "Visual Studio Setup COM Runtime".to_string(),
+                    path_template: r"C:\ProgramData\Microsoft\VisualStudio\Setup".to_string(),
+                    env_var_name: None,
+                    safety: RelocationSafety::Pinned,
+                    description: "Visual Studio Setup COM DLLs required by vswhere.exe, MSBuild, and Rust MSVC linker discovery".to_string(),
                     is_cache: false,
                 },
             ],
@@ -2425,6 +2435,20 @@ pub fn assess_stack_portability(
                 has_drivers: false,
                 is_msi_bound,
                 portability_tier: "system_bound".to_string(),
+                verdict: Some(PortabilityVerdict {
+                    success_confidence: SuccessConfidence::Medium,
+                    success_range_label: "75–90%".to_string(),
+                    recommendation: PortabilityRecommendation::RecommendedWithNotes,
+                    will_work_items: vec![
+                        "Visual Studio Setup COM DLLs (x64/x86) are packaged and re-registered automatically".to_string(),
+                        "KitsRoot10 & Microsoft SDKs\\Windows\\v10.0 dual-registry (64/32-bit) contracts restore offline".to_string(),
+                        "User settings, layouts, and .vsconfig workload manifest are preserved".to_string(),
+                    ],
+                    limitations_items: vec![
+                        "MSI repair or adding new workloads on a fresh PC still requires Visual Studio Installer with .vsconfig".to_string(),
+                        "Requires Administrator privileges to register COM DLLs and HKLM SDK contracts".to_string(),
+                    ],
+                }),
             };
         }
         "docker" => {
@@ -2450,6 +2474,19 @@ pub fn assess_stack_portability(
                 has_drivers: false,
                 is_msi_bound,
                 portability_tier: "system_bound".to_string(),
+                verdict: Some(PortabilityVerdict {
+                    success_confidence: SuccessConfidence::Low,
+                    success_range_label: "30–50%".to_string(),
+                    recommendation: PortabilityRecommendation::NotRecommendedRaw,
+                    will_work_items: vec![
+                        "Docker CLI configuration files (~/.docker) transfer cleanly".to_string(),
+                    ],
+                    limitations_items: vec![
+                        "Containers, images, and volumes live inside WSL2 ext4.vhdx virtual disks".to_string(),
+                        "Recommended: use `wsl --export` / `wsl --import` for reliable cross-PC migration".to_string(),
+                        "Requires Hyper-V/WSL2 features and com.docker.service on the target PC".to_string(),
+                    ],
+                }),
             };
         }
         "databases" => {
@@ -2475,6 +2512,19 @@ pub fn assess_stack_portability(
                     has_drivers: false,
                     is_msi_bound,
                     portability_tier: "system_bound".to_string(),
+                    verdict: Some(PortabilityVerdict {
+                        success_confidence: SuccessConfidence::Low,
+                        success_range_label: "40–60%".to_string(),
+                        recommendation: PortabilityRecommendation::NotRecommendedRaw,
+                        will_work_items: vec![
+                            "pgAdmin client configurations and saved connection lists transfer cleanly".to_string(),
+                        ],
+                        limitations_items: vec![
+                            "Stop the database Windows service before packing to avoid corrupted data files".to_string(),
+                            "Recommended: export a logical SQL Dump (pg_dump / mysqldump) for critical databases".to_string(),
+                            "Windows Services and NTFS ACLs on data directories require manual verification on a new PC".to_string(),
+                        ],
+                    }),
                 };
             }
         }
@@ -2494,6 +2544,18 @@ pub fn assess_stack_portability(
                 has_drivers: false,
                 is_msi_bound,
                 portability_tier: "relocatable_remap".to_string(),
+                verdict: Some(PortabilityVerdict {
+                    success_confidence: SuccessConfidence::Medium,
+                    success_range_label: "80–90%".to_string(),
+                    recommendation: PortabilityRecommendation::RecommendedWithNotes,
+                    will_work_items: vec![
+                        "Python runtime, PATH entries, pip/uv caches, and pip freeze snapshot restore cleanly".to_string(),
+                        "pyvenv.cfg (home/executable/command) paths are rewritten automatically".to_string(),
+                    ],
+                    limitations_items: vec![
+                        "Binary Scripts\\*.exe launchers inside old venvs embed absolute shebang paths; recreate or run `pip install --force-reinstall` if moved".to_string(),
+                    ],
+                }),
             };
         }
         "rust_cargo" => {
@@ -2502,6 +2564,19 @@ pub fn assess_stack_portability(
                 severity: "info".to_string(),
                 message: "Rust & Cargo toolchains relocate cleanly via CARGO_HOME/RUSTUP_HOME remapping. Note: Windows MSVC targets (x86_64-pc-windows-msvc) still require Visual C++ Build Tools + Windows SDK (link.exe) on the target PC.".to_string(),
             });
+            let vs_present = has_vs_state_json_on_disk()
+                || Path::new(r"C:\ProgramData\Microsoft\VisualStudio\Setup\x64\Microsoft.VisualStudio.Setup.Configuration.Native.dll").is_file();
+            let limitations_items = if vs_present {
+                vec![
+                    "MSVC target linking depends on Visual Studio Build Tools & Windows SDK (detected locally)".to_string(),
+                    "Offline rustc compile+link smoke test runs automatically after restore".to_string(),
+                ]
+            } else {
+                vec![
+                    "Windows MSVC targets require Visual C++ Build Tools + Windows SDK (link.exe) on the target PC".to_string(),
+                    "Install VS Build Tools or package the Visual Studio stack alongside Rust for offline linking".to_string(),
+                ]
+            };
             return PortabilityAssessment {
                 warnings,
                 requires_admin,
@@ -2512,6 +2587,16 @@ pub fn assess_stack_portability(
                 has_drivers: false,
                 is_msi_bound,
                 portability_tier: "relocatable_remap".to_string(),
+                verdict: Some(PortabilityVerdict {
+                    success_confidence: SuccessConfidence::High,
+                    success_range_label: "90–98%".to_string(),
+                    recommendation: PortabilityRecommendation::RecommendedWithNotes,
+                    will_work_items: vec![
+                        "RUSTUP_HOME toolchains, CARGO_HOME crates/binaries, and PATH entries remap automatically".to_string(),
+                        "Windows Kits dual-registry and VS Setup COM contracts restore when VS is included".to_string(),
+                    ],
+                    limitations_items,
+                }),
             };
         }
         "git_cli" | "dev_dotfiles" => {
@@ -2523,6 +2608,31 @@ pub fn assess_stack_portability(
                 severity: "low".to_string(),
                 message: "Git credentials/SSH keys/keystore remain under %USERPROFILE% as pinned files for consistent repository signing and auth.".to_string(),
             });
+            let verdict = if recipe_id == "git_cli" {
+                PortabilityVerdict {
+                    success_confidence: SuccessConfidence::High,
+                    success_range_label: "95–100%".to_string(),
+                    recommendation: PortabilityRecommendation::Recommended,
+                    will_work_items: vec![
+                        "Git config (.gitconfig), SSH keys, and GitHub CLI config restore cleanly".to_string(),
+                    ],
+                    limitations_items: vec![
+                        "Git Credential Manager tokens stored in Windows Credential Manager require re-login on a new PC".to_string(),
+                    ],
+                }
+            } else {
+                PortabilityVerdict {
+                    success_confidence: SuccessConfidence::High,
+                    success_range_label: "95–100%".to_string(),
+                    recommendation: PortabilityRecommendation::Recommended,
+                    will_work_items: vec![
+                        "Shell profiles, Windows Terminal settings, .gitconfig, .npmrc, and Android keystore restore cleanly".to_string(),
+                    ],
+                    limitations_items: vec![
+                        "Protect exported archive with encryption since it includes signing keys and SSH configs".to_string(),
+                    ],
+                }
+            };
             return PortabilityAssessment {
                 warnings,
                 requires_admin,
@@ -2533,9 +2643,30 @@ pub fn assess_stack_portability(
                 has_drivers: false,
                 is_msi_bound,
                 portability_tier: "portable".to_string(),
+                verdict: Some(verdict),
             };
         }
         "vscode" | "cursor_ide" | "jetbrains" => {
+            let (will_work, limitations) = match recipe_id {
+                "jetbrains" => (
+                    vec![
+                        "IDE settings, plugins, keymaps, and project configs restore cleanly".to_string(),
+                        "JetBrains caches separate safely from configuration data".to_string(),
+                    ],
+                    vec![
+                        "JetBrains account licenses and cloud sync tokens require re-login on a new PC (DPAPI)".to_string(),
+                    ],
+                ),
+                _ => (
+                    vec![
+                        "Settings, keybindings, snippets, and installed extensions transfer 100%".to_string(),
+                        "extensions.json paths and file:/// URIs are rewritten automatically".to_string(),
+                    ],
+                    vec![
+                        "Cloud logins (GitHub, Copilot, Settings Sync) require re-login on a new PC due to Windows DPAPI".to_string(),
+                    ],
+                ),
+            };
             return PortabilityAssessment {
                 warnings,
                 requires_admin,
@@ -2546,6 +2677,13 @@ pub fn assess_stack_portability(
                 has_drivers: false,
                 is_msi_bound,
                 portability_tier: "portable".to_string(),
+                verdict: Some(PortabilityVerdict {
+                    success_confidence: SuccessConfidence::High,
+                    success_range_label: "90–98%".to_string(),
+                    recommendation: PortabilityRecommendation::RecommendedWithNotes,
+                    will_work_items: will_work,
+                    limitations_items: limitations,
+                }),
             };
         }
         _ => {}
@@ -2566,6 +2704,8 @@ pub fn assess_stack_portability(
         "portable"
     };
 
+    let verdict = build_default_stack_verdict(recipe_id, tier);
+
     PortabilityAssessment {
         warnings,
         requires_admin,
@@ -2576,6 +2716,147 @@ pub fn assess_stack_portability(
         has_drivers: false,
         is_msi_bound,
         portability_tier: tier.to_string(),
+        verdict: Some(verdict),
+    }
+}
+
+fn build_default_stack_verdict(recipe_id: &str, tier: &str) -> PortabilityVerdict {
+    match recipe_id {
+        "flutter" | "android_sdk" | "android_studio" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::High,
+            success_range_label: "85–95%".to_string(),
+            recommendation: PortabilityRecommendation::RecommendedWithNotes,
+            will_work_items: vec![
+                "SDK, Pub/Gradle caches, IDE settings, and PATH/ANDROID_HOME variables remap automatically".to_string(),
+                "Android emulator AVD descriptors (.android\\avd\\*.ini) are rewritten automatically".to_string(),
+            ],
+            limitations_items: vec![
+                "Emulator hardware acceleration (AEHD / Windows Hypervisor Platform) may need enabling on the target PC".to_string(),
+            ],
+        },
+        "databases" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::High,
+            success_range_label: "95–100%".to_string(),
+            recommendation: PortabilityRecommendation::Recommended,
+            will_work_items: vec![
+                "pgAdmin configuration, server definitions, and preferences restore cleanly".to_string(),
+            ],
+            limitations_items: vec![
+                "Saved database passwords protected by OS keyring may prompt on first connect".to_string(),
+            ],
+        },
+        "dotnet" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::High,
+            success_range_label: "90–98%".to_string(),
+            recommendation: PortabilityRecommendation::RecommendedWithNotes,
+            will_work_items: vec![
+                ".NET SDK, NuGet caches, global tools, and DOTNET_ROOT/PATH remap automatically".to_string(),
+            ],
+            limitations_items: vec![
+                "Windows Desktop/Visual Studio workload integrations may require .NET installer repair if missing".to_string(),
+            ],
+        },
+        "java_jdk" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::High,
+            success_range_label: "95–100%".to_string(),
+            recommendation: PortabilityRecommendation::Recommended,
+            will_work_items: vec![
+                "JDK runtime, JAVA_HOME, PATH, Maven (.m2), and Gradle caches restore cleanly".to_string(),
+            ],
+            limitations_items: vec![],
+        },
+        "golang" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::High,
+            success_range_label: "95–100%".to_string(),
+            recommendation: PortabilityRecommendation::Recommended,
+            will_work_items: vec![
+                "Go toolchain, GOPATH/GOMODCACHE, build cache, and PATH remap automatically".to_string(),
+            ],
+            limitations_items: vec![
+                "CGO builds require a matching C compiler (e.g. MinGW/MSYS2) on the target PC".to_string(),
+            ],
+        },
+        "node_nodered" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::High,
+            success_range_label: "92–98%".to_string(),
+            recommendation: PortabilityRecommendation::Recommended,
+            will_work_items: vec![
+                "Node.js runtime, npm/pnpm caches, global modules, and Node-RED flows restore cleanly".to_string(),
+            ],
+            limitations_items: vec![
+                "Native node-gyp addons compiled for a different CPU/Python version may need `npm rebuild`".to_string(),
+            ],
+        },
+        "php_web" | "php" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::High,
+            success_range_label: "88–96%".to_string(),
+            recommendation: PortabilityRecommendation::RecommendedWithNotes,
+            will_work_items: vec![
+                "PHP binaries, Composer home/cache, and PATH entries remap automatically".to_string(),
+            ],
+            limitations_items: vec![
+                "Verify absolute `extension_dir` paths inside custom php.ini files if changing drive letters".to_string(),
+                "Required VC++ Redistributable runtime must be present on the target PC".to_string(),
+            ],
+        },
+        "cpp_toolchain" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::High,
+            success_range_label: "85–95%".to_string(),
+            recommendation: PortabilityRecommendation::RecommendedWithNotes,
+            will_work_items: vec![
+                "MSYS2/MinGW, vcpkg root/cache, and CMake/LLVM toolchain files relocate via ENV/PATH remapping".to_string(),
+            ],
+            limitations_items: vec![
+                "MSVC-ABI builds still require Visual Studio Build Tools & Windows SDK on the target PC".to_string(),
+            ],
+        },
+        "ruby" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::Medium,
+            success_range_label: "80–92%".to_string(),
+            recommendation: PortabilityRecommendation::RecommendedWithNotes,
+            will_work_items: vec![
+                "Ruby runtime, GEM_HOME/Bundler caches, and PATH entries remap automatically".to_string(),
+            ],
+            limitations_items: vec![
+                "Gems with native C extensions may need rebuilding if MSYS2/DevKit paths change".to_string(),
+            ],
+        },
+        "gamedev" => PortabilityVerdict {
+            success_confidence: SuccessConfidence::Medium,
+            success_range_label: "80–92%".to_string(),
+            recommendation: PortabilityRecommendation::RecommendedWithNotes,
+            will_work_items: vec![
+                "Unity Hub/Godot configs, templates, and engine caches restore cleanly".to_string(),
+            ],
+            limitations_items: vec![
+                "Engine licenses, store logins, and large VC++/.NET prerequisites require verification on a new PC".to_string(),
+            ],
+        },
+        _ => {
+            if tier == "relocatable_remap" {
+                PortabilityVerdict {
+                    success_confidence: SuccessConfidence::High,
+                    success_range_label: "85–95%".to_string(),
+                    recommendation: PortabilityRecommendation::RecommendedWithNotes,
+                    will_work_items: vec![
+                        "Files, ENV variables, PATH entries, and tokenized configs remap automatically".to_string(),
+                    ],
+                    limitations_items: vec![
+                        "Review app-specific absolute paths or OS prerequisites after restore".to_string(),
+                    ],
+                }
+            } else {
+                PortabilityVerdict {
+                    success_confidence: SuccessConfidence::High,
+                    success_range_label: "95–100%".to_string(),
+                    recommendation: PortabilityRecommendation::Recommended,
+                    will_work_items: vec![
+                        "Portable files and settings transfer cleanly without machine-bound bindings".to_string(),
+                    ],
+                    limitations_items: vec![],
+                }
+            }
+        }
     }
 }
 
@@ -3135,5 +3416,63 @@ mod tests {
             .any(|v| v == "Microsoft.VisualStudio.Workload.MSBuildTools"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn visual_studio_includes_setup_com_and_all_21_recipes_have_verdicts() {
+        let recipes = builtin_recipes();
+        assert_eq!(recipes.len(), 21);
+
+        let vs = recipes
+            .iter()
+            .find(|r| r.id == "visual_studio")
+            .expect("visual_studio recipe");
+        let setup_com = vs
+            .heavy_dirs
+            .iter()
+            .find(|h| h.id == "vs_setup_com")
+            .expect("vs_setup_com heavy dir");
+        assert_eq!(setup_com.safety, RelocationSafety::Pinned);
+        assert_eq!(setup_com.path_template, r"C:\ProgramData\Microsoft\VisualStudio\Setup");
+        assert!(!setup_com.is_cache);
+
+        for recipe in &recipes {
+            let root = if recipe.id == "databases" {
+                Some(r"C:\Program Files\PostgreSQL\16")
+            } else {
+                None
+            };
+            let assessment = assess_stack_portability(&recipe.id, root, &[], false);
+            let verdict = assessment
+                .verdict
+                .unwrap_or_else(|| panic!("missing verdict for recipe {}", recipe.id));
+            assert!(
+                !verdict.success_range_label.is_empty(),
+                "empty range label for {}",
+                recipe.id
+            );
+            assert!(
+                !verdict.will_work_items.is_empty(),
+                "empty will_work_items for {}",
+                recipe.id
+            );
+        }
+
+        let db_cfg_only = assess_stack_portability("databases", None, &[], false);
+        assert_eq!(
+            db_cfg_only.verdict.unwrap().success_confidence,
+            SuccessConfidence::High
+        );
+        let db_server =
+            assess_stack_portability("databases", Some(r"C:\Program Files\PostgreSQL\16"), &[], false);
+        assert_eq!(
+            db_server.verdict.unwrap().recommendation,
+            PortabilityRecommendation::NotRecommendedRaw
+        );
+        let docker = assess_stack_portability("docker", None, &[], false);
+        assert_eq!(
+            docker.verdict.unwrap().recommendation,
+            PortabilityRecommendation::NotRecommendedRaw
+        );
     }
 }

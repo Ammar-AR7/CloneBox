@@ -8,9 +8,11 @@ import {
   CheckSquare,
   ChevronDown,
   Database,
+  ExternalLink,
   FolderOpen,
   FolderX,
   KeyRound,
+  Lock,
   PackageX,
   RefreshCw,
   Search,
@@ -167,21 +169,31 @@ export const CleanPurgeTab: React.FC = () => {
   const catalogMeta = catalogMetaQuery.data;
   const vaultDir = settingsQuery.data?.vaultDir || '';
 
+  const visibleApps = useMemo(
+    () => installedApps.filter((a) => !a.protection?.hideFromPurge),
+    [installedApps]
+  );
+
   const filteredApps = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    if (!q) return installedApps;
-    return installedApps.filter(
+    if (!q) return visibleApps;
+    return visibleApps.filter(
       (a) =>
         a.name.toLowerCase().includes(q) ||
         a.publisher.toLowerCase().includes(q) ||
         a.installLocation.toLowerCase().includes(q) ||
         a.id.toLowerCase().includes(q)
     );
-  }, [installedApps, searchTerm]);
+  }, [visibleApps, searchTerm]);
+
+  const selectableFilteredApps = useMemo(
+    () => filteredApps.filter((a) => !a.protection?.blockManualPurge),
+    [filteredApps]
+  );
 
   const batchSelectedApps = useMemo(
-    () => installedApps.filter((a) => batchSelectedIds.has(a.id)),
-    [installedApps, batchSelectedIds]
+    () => visibleApps.filter((a) => batchSelectedIds.has(a.id) && !a.protection?.blockManualPurge),
+    [visibleApps, batchSelectedIds]
   );
 
   // Inspect footprints whenever 2+ apps are selected for batch purge
@@ -240,14 +252,34 @@ export const CleanPurgeTab: React.FC = () => {
     setBatchSelectedIds((prev) => {
       const next = new Set(prev);
       const allSelected =
-        filteredApps.length > 0 && filteredApps.every((a) => next.has(a.id));
+        selectableFilteredApps.length > 0 &&
+        selectableFilteredApps.every((a) => next.has(a.id));
       if (allSelected) {
-        for (const a of filteredApps) next.delete(a.id);
+        for (const a of selectableFilteredApps) next.delete(a.id);
       } else {
-        for (const a of filteredApps) next.add(a.id);
+        for (const a of selectableFilteredApps) next.add(a.id);
       }
       return next;
     });
+  };
+
+  const handleLaunchOfficialUninstaller = async (app: InstalledApp) => {
+    const cmd = app.uninstallString?.trim();
+    if (!cmd) return;
+    try {
+      await cloneboxApi.launchOfficialUninstaller({ uninstallString: cmd });
+      addToast({
+        title: isRtl ? 'تم تشغيل مزيل ويندوز الرسمي' : 'Official Uninstaller Launched',
+        description: app.name,
+        variant: 'info',
+      });
+    } catch (err) {
+      addToast({
+        title: isRtl ? 'تعذر تشغيل المزيل الرسمي' : 'Failed to Launch Uninstaller',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    }
   };
 
   const handleBrowseBackupDir = async () => {
@@ -599,20 +631,20 @@ export const CleanPurgeTab: React.FC = () => {
             )}
             <Badge variant="neutral" className="text-[10px] tabular-nums">
               {isRtl
-                ? `عرض ${filteredApps.length} من ${installedApps.length}`
-                : `${filteredApps.length} / ${installedApps.length}`}
+                ? `عرض ${filteredApps.length} من ${visibleApps.length}`
+                : `${filteredApps.length} / ${visibleApps.length}`}
             </Badge>
             <Button
               variant="outline"
               size="sm"
               onClick={handleSelectAllFiltered}
-              disabled={filteredApps.length === 0}
+              disabled={selectableFilteredApps.length === 0}
             >
               <CheckSquare className="w-3.5 h-3.5" />
               <span>
                 {isRtl
-                  ? `تحديد الكل (${filteredApps.length})`
-                  : `Select All Filtered (${filteredApps.length})`}
+                  ? `تحديد الكل (${selectableFilteredApps.length})`
+                  : `Select All Filtered (${selectableFilteredApps.length})`}
               </span>
             </Button>
             {batchSelectedIds.size > 0 && (
@@ -671,55 +703,106 @@ export const CleanPurgeTab: React.FC = () => {
             {filteredApps.map((app) => {
               const active = selectedApp?.id === app.id;
               const isBatchChecked = batchSelectedIds.has(app.id);
+              const isProtectedLocked = Boolean(app.protection?.blockManualPurge);
+              const protectionReason = isRtl
+                ? app.protection?.reasonAr || app.protection?.reasonEn
+                : app.protection?.reasonEn || app.protection?.reasonAr;
+              const canLaunchOfficial = Boolean(
+                isProtectedLocked && app.uninstallString?.trim()
+              );
               return (
                 <div
                   key={app.id}
-                  className={`rounded-xl border p-2.5 transition-all flex items-center gap-2 min-w-0 ${
-                    active || isBatchChecked
-                      ? 'border-rose-500 bg-rose-500/10'
-                      : 'border-[var(--surface-border,#DDE7F3)] hover:border-[var(--color-primary,#00A0FF)]/50 bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40'
+                  data-testid={`purge-app-row-${app.id}`}
+                  className={`rounded-xl border p-2.5 transition-all flex flex-col gap-2 min-w-0 ${
+                    isProtectedLocked
+                      ? 'border-amber-500/40 bg-amber-500/[0.06]'
+                      : active || isBatchChecked
+                        ? 'border-rose-500 bg-rose-500/10'
+                        : 'border-[var(--surface-border,#DDE7F3)] hover:border-[var(--color-primary,#00A0FF)]/50 bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40'
                   }`}
                 >
-                  <input
-                    type="checkbox"
-                    checked={isBatchChecked}
-                    onChange={() => toggleBatchSelect(app.id)}
-                    aria-label={
-                      isRtl
-                        ? `تحديد ${app.name} للحذف الجماعي`
-                        : `Select ${app.name} for batch purge`
-                    }
-                    className="w-4 h-4 accent-rose-500 shrink-0 cursor-pointer"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handlePickApp(app)}
-                    className="text-start flex items-center justify-between gap-2 min-w-0 flex-1"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <p className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
-                          {app.name}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={isBatchChecked}
+                      disabled={isProtectedLocked}
+                      onChange={() => {
+                        if (!isProtectedLocked) toggleBatchSelect(app.id);
+                      }}
+                      aria-label={
+                        isRtl
+                          ? `تحديد ${app.name} للحذف الجماعي`
+                          : `Select ${app.name} for batch purge`
+                      }
+                      className="w-4 h-4 accent-rose-500 shrink-0 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    />
+                    <button
+                      type="button"
+                      disabled={isProtectedLocked}
+                      onClick={() => {
+                        if (!isProtectedLocked) void handlePickApp(app);
+                      }}
+                      title={isProtectedLocked ? protectionReason : undefined}
+                      className={`text-start flex items-center justify-between gap-2 min-w-0 flex-1 ${
+                        isProtectedLocked ? 'cursor-not-allowed opacity-90' : ''
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <p className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
+                            {app.name}
+                          </p>
+                          {isProtectedLocked && (
+                            <Badge variant="warning" className="text-[9px] px-1.5 py-0 shrink-0">
+                              <Lock className="w-2.5 h-2.5" />
+                              <span>
+                                {isRtl
+                                  ? 'محمي — متجذر في النظام'
+                                  : 'Protected — System Bound'}
+                              </span>
+                            </Badge>
+                          )}
+                          {app.isCustom && (
+                            <Badge variant="warning" className="text-[9px] px-1.5 py-0 shrink-0">
+                              {isRtl ? 'مضاف' : 'Custom'}
+                            </Badge>
+                          )}
+                          {app.isRunning && (
+                            <Badge variant="success" className="text-[9px] px-1.5 py-0 shrink-0">
+                              {isRtl ? 'شغال' : 'Running'}
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
+                          {isProtectedLocked && protectionReason
+                            ? protectionReason
+                            : app.publisher || app.installLocation || app.version}
                         </p>
-                        {app.isCustom && (
-                          <Badge variant="warning" className="text-[9px] px-1.5 py-0 shrink-0">
-                            {isRtl ? 'مضاف' : 'Custom'}
-                          </Badge>
-                        )}
-                        {app.isRunning && (
-                          <Badge variant="success" className="text-[9px] px-1.5 py-0 shrink-0">
-                            {isRtl ? 'شغال' : 'Running'}
-                          </Badge>
-                        )}
                       </div>
-                      <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate">
-                        {app.publisher || app.installLocation || app.version}
-                      </p>
+                      <Badge variant="neutral" className="text-[10px] shrink-0 tabular-nums">
+                        <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
+                      </Badge>
+                    </button>
+                  </div>
+
+                  {canLaunchOfficial && (
+                    <div className="flex justify-end pt-1 border-t border-amber-500/25">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        data-testid={`launch-uninstaller-${app.id}`}
+                        onClick={() => void handleLaunchOfficialUninstaller(app)}
+                        className="h-7 text-[11px]"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        <span>
+                          {isRtl ? 'تشغيل مزيل ويندوز الرسمي' : 'Launch Official Uninstaller'}
+                        </span>
+                      </Button>
                     </div>
-                    <Badge variant="neutral" className="text-[10px] shrink-0 tabular-nums">
-                      <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
-                    </Badge>
-                  </button>
+                  )}
                 </div>
               );
             })}

@@ -221,6 +221,8 @@ mod tests {
             is_running: false,
             is_custom: false,
             executable_path: None,
+            protection: None,
+            browser_family: None,
         };
         let cat = CatalogCacheData {
             format_version: CATALOG_CACHE_FORMAT_VERSION,

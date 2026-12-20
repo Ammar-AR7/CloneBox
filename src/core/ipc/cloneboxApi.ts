@@ -7,8 +7,10 @@ import type {
   AppSettings,
   BatchPurgeConfig,
   BatchPurgeResult,
+  BrowserDiscoveryResult,
   CatalogScanResult,
   CompressionEstimateReport,
+  ContractApplyReport,
   CustomAppEntry,
   CustomAppProbeResult,
   CustomDevStack,
@@ -16,6 +18,9 @@ import type {
   DriveInfo,
   EditPackageConfig,
   EditPackageResult,
+  EnvBackupSnapshot,
+  EnvDiffEntry,
+  EnvRestoreResult,
   FileAssociationStatus,
   HealthCheckItem,
   HealthCheckResult,
@@ -24,6 +29,7 @@ import type {
   LockingProcessInfo,
   MoveLocalConfig,
   MoveLocalResult,
+  OsContract,
   PackConfig,
   PackResult,
   PackageInspection,
@@ -33,6 +39,7 @@ import type {
   RestoreConfig,
   RestoreResult,
   SfxBootstrapInfo,
+  SystemRestorePointResult,
   UacResumeState,
   UacStatus,
   VaultPackageSummary,
@@ -257,6 +264,43 @@ export const cloneboxApi = {
 
   getSfxBootstrapInfo: (): Promise<SfxBootstrapInfo | null> =>
     safeInvoke<SfxBootstrapInfo | null>('get_sfx_bootstrap_info'),
+
+  // v2.0.0 Safety Net, OS Contracts & Browsers
+  createSystemRestorePoint: (params: { description: string }): Promise<SystemRestorePointResult> =>
+    safeInvoke<SystemRestorePointResult>('create_system_restore_point', params),
+
+  backupEnvVars: (params: { reason: string }): Promise<EnvBackupSnapshot> =>
+    safeInvoke<EnvBackupSnapshot>('backup_env_vars', params),
+
+  listEnvBackups: (): Promise<EnvBackupSnapshot[]> =>
+    safeInvoke<EnvBackupSnapshot[]>('list_env_backups'),
+
+  diffEnvBackup: (params: { snapshotId: string }): Promise<EnvDiffEntry[]> =>
+    safeInvoke<EnvDiffEntry[]>('diff_env_backup', params),
+
+  restoreEnvBackup: (params: {
+    snapshotId: string;
+    restoreSystem?: boolean;
+  }): Promise<EnvRestoreResult> =>
+    safeInvoke<EnvRestoreResult>('restore_env_backup', {
+      snapshotId: params.snapshotId,
+      restoreSystem: params.restoreSystem ?? false,
+    }),
+
+  autoRepairOsContracts: (params: {
+    recipeIds: string[];
+    customContracts?: OsContract[];
+  }): Promise<ContractApplyReport> =>
+    safeInvoke<ContractApplyReport>('auto_repair_os_contracts', {
+      recipeIds: params.recipeIds,
+      customContracts: params.customContracts ?? [],
+    }),
+
+  launchOfficialUninstaller: (params: { uninstallString: string }): Promise<boolean> =>
+    safeInvoke<boolean>('launch_official_uninstaller', params),
+
+  inspectBrowserProfiles: (): Promise<BrowserDiscoveryResult[]> =>
+    safeInvoke<BrowserDiscoveryResult[]>('inspect_browser_profiles'),
 
   // Tauri Event Listeners
   onJobProgress: (handler: (event: JobProgressEvent) => void): Promise<() => void> =>

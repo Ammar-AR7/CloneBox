@@ -1853,6 +1853,18 @@ fn parse_registry_spec(raw: &str) -> Option<(String, String)> {
     None
 }
 
+fn tokenize_root_for_path(path: &Path, ctx: &TokenContext) -> String {
+    if path.is_file() {
+        let parent = path
+            .parent()
+            .map(|par| par.to_string_lossy().to_string())
+            .unwrap_or_default();
+        tokenize_path(&parent, ctx)
+    } else {
+        tokenize_path(&path.to_string_lossy(), ctx)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pack_single_footprint_into_sink(
     fp: &AppFootprint,
@@ -2068,7 +2080,7 @@ pub(crate) fn pack_single_footprint_into_sink(
                 }
             }
         }
-        let tokenized_root = tokenize_path(&mem.path, ctx);
+        let tokenized_root = tokenize_root_for_path(mem_path, ctx);
         let root = RootSource {
             id: "0".to_string(),
             tokenized_root,
@@ -2112,13 +2124,21 @@ pub(crate) fn pack_single_footprint_into_sink(
             .iter()
             .enumerate()
             .filter(|(_, hd)| Path::new(&hd.path).exists())
-            .map(|(idx, hd)| RootSource {
-                id: idx.to_string(),
-                tokenized_root: format!("{{{{HEAVY_DIR:{}}}}}", hd.id),
-                dir_id: Some(hd.id.clone()),
-                app_id: Some(fp.app_id.clone()),
-                source_path: Path::new(&hd.path),
-                excluded_subpaths: Vec::new(),
+            .map(|(idx, hd)| {
+                let hd_path = Path::new(&hd.path);
+                let tokenized_root = if hd_path.is_file() {
+                    tokenize_root_for_path(hd_path, ctx)
+                } else {
+                    format!("{{{{HEAVY_DIR:{}}}}}", hd.id)
+                };
+                RootSource {
+                    id: idx.to_string(),
+                    tokenized_root,
+                    dir_id: Some(hd.id.clone()),
+                    app_id: Some(fp.app_id.clone()),
+                    source_path: hd_path,
+                    excluded_subpaths: Vec::new(),
+                }
             })
             .collect();
         if !roots.is_empty() {
@@ -2255,15 +2275,7 @@ pub(crate) fn pack_extra_items_into_sink(
             .filter(|(_, p)| Path::new(p.trim()).exists())
             .map(|(idx, p)| {
                 let path_obj = Path::new(p.trim());
-                let tokenized = if path_obj.is_file() {
-                    let parent = path_obj
-                        .parent()
-                        .map(|par| par.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    tokenize_path(&parent, ctx)
-                } else {
-                    tokenize_path(p.trim(), ctx)
-                };
+                let tokenized = tokenize_root_for_path(path_obj, ctx);
                 RootSource {
                     id: idx.to_string(),
                     tokenized_root: tokenized,
@@ -2579,6 +2591,16 @@ pub(crate) fn pack_bundle_with_limits(
     let ctx = TokenContext::from_current_env(&effective_footprints, &HashMap::new(), &HashMap::new());
     let progress = StreamingProgressCtx::new(app, job_id, start, estimated_collect_bytes);
 
+    if config.backup_env_before_pack {
+        let _ = crate::safety::backup_env_vars(&format!("Before pack: {}", config.package_name));
+    }
+    if config.create_system_restore_point {
+        let _ = crate::safety::create_system_restore_point(&format!(
+            "CloneBox before pack: {}",
+            config.package_name
+        ));
+    }
+
     if let Some(handle) = app {
         let stage_msg = if oversize_sfx_rerouted {
             "Package exceeds Windows 4 GB .exe limit — routing to Icon-Branded Installer Folder"
@@ -2776,6 +2798,34 @@ pub(crate) fn pack_bundle_with_limits(
                     )?;
                 }
 
+                // Attach optional user-supplied browser password CSV exports inside the archive
+                for (family_key, csv_path_str) in &config.browser_password_csv_paths {
+                    let trimmed_path = csv_path_str.trim();
+                    if trimmed_path.is_empty() {
+                        continue;
+                    }
+                    let csv_path = Path::new(trimmed_path);
+                    if !csv_path.is_file() {
+                        continue;
+                    }
+                    if let Ok(csv_bytes) = read_file_shared_live(csv_path) {
+                        let safe_key = family_key
+                            .trim()
+                            .to_ascii_lowercase()
+                            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
+                        if !safe_key.is_empty() {
+                            sink.write_block(
+                                format!("browser_passwords.{}", safe_key),
+                                safe_key.clone(),
+                                "browser_passwords".to_string(),
+                                Some(format!("{}.csv", safe_key)),
+                                csv_bytes,
+                                true,
+                            )?;
+                        }
+                    }
+                }
+
                 // Dependency order & manifest block (written last, always tiny)
         let dependency_order = resolve_dependency_order(&app_ids, &dep_graph);
         let runtime_snapshot = if config.include_runtime_snapshot {
@@ -2783,6 +2833,45 @@ pub(crate) fn pack_bundle_with_limits(
         } else {
             None
         };
+
+        let mut contract_recipe_ids: Vec<String> = Vec::new();
+        for s in &app_summaries {
+            if let Some(ref rid) = s.recipe_id {
+                if !rid.trim().is_empty() {
+                    contract_recipe_ids.push(rid.trim().to_string());
+                }
+            }
+            if !s.id.trim().is_empty() {
+                contract_recipe_ids.push(s.id.trim().to_string());
+            }
+        }
+        let os_contracts = crate::archive::contracts::build_default_contracts_for_recipes(
+            &contract_recipe_ids,
+            &HashMap::new(),
+        );
+        let matched_browser_families: HashSet<crate::discovery::browsers::BrowserFamily> =
+            effective_footprints
+                .iter()
+                .filter_map(|fp| {
+                    crate::discovery::browsers::detect_browser_family(
+                        &fp.app_name,
+                        fp.install_location.as_deref(),
+                        None,
+                    )
+                })
+                .collect();
+        let browser_profiles: Vec<crate::discovery::browsers::BrowserProfileInfo> =
+            if matched_browser_families.is_empty() {
+                Vec::new()
+            } else {
+                crate::discovery::browsers::discover_all_browsers()
+                    .into_iter()
+                    .filter(|res| matched_browser_families.contains(&res.browser))
+                    .flat_map(|res| res.profiles)
+                    .collect()
+            };
+        let source_machine_fingerprint =
+            crate::discovery::browsers::current_windows_machine_fingerprint();
 
         let manifest = PackageManifest {
             format_version: format::FORMAT_VERSION,
@@ -2799,6 +2888,9 @@ pub(crate) fn pack_bundle_with_limits(
             dependency_order,
             runtime_snapshot,
             vsconfig_json,
+            os_contracts,
+            browser_profiles,
+            source_machine_fingerprint,
         };
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|e| format!("Failed to serialize manifest.json: {}", e))?;
@@ -3624,6 +3716,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: false,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
 
         let res = pack_bundle_with_limits(

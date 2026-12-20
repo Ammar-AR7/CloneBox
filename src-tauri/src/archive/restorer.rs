@@ -16,10 +16,10 @@ use crate::discovery::registry::{
     write_env_var, RegistryKeyDump,
 };
 use crate::models::{
-    emit_job_progress, ConflictItem, ConflictPolicy, DriveCheck, EnvVarEntry, ExistingAppStatus,
-    HealthCheckItem, HealthCheckResult, JobProgressEvent, PackageBlockInfo, PackageManifest,
-    PreflightReport, RestoreConfig, RestoreMode, RestoreResult, RestoredDllDiagnostic,
-    RuntimeCheck, ShortcutEntry,
+    emit_job_progress, ArchiveCleanupMode, ConflictItem, ConflictPolicy, DriveCheck, EnvVarEntry,
+    ExistingAppStatus, HealthCheckItem, HealthCheckResult, JobProgressEvent, PackageBlockInfo,
+    PackageManifest, PreflightReport, RestoreConfig, RestoreMode, RestoreResult,
+    RestoredDllDiagnostic, RuntimeCheck, ShortcutEntry,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -993,7 +993,7 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
         ));
     }
 
-    let (mut reader, _file_size, _is_sfx) =
+    let (mut reader, file_size, is_sfx) =
         crate::archive::sfx::open_package_reader(Path::new(&config.package_path))?;
     let (header, _) = format::read_archive_metadata(&mut reader)?;
     let key = if header.is_encrypted() {
@@ -1141,6 +1141,41 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
 
     let can_proceed = arch_compatible && drive_checks.iter().all(|d| d.sufficient);
 
+    let pkg_path = Path::new(&config.package_path);
+    let (supports_sparse_reclaim, sparse_reclaim_reason) = if is_sfx {
+        (
+            false,
+            Some("Self-extracting (.exe) archives cannot use streaming sparse reclaim".to_string()),
+        )
+    } else if !fs::metadata(pkg_path)
+        .map(|m| !m.permissions().readonly())
+        .unwrap_or(false)
+    {
+        (false, Some("Archive file is read-only".to_string()))
+    } else {
+        format::check_volume_supports_sparse(pkg_path)
+    };
+    let streaming_savings_bytes: Option<u64> = if supports_sparse_reclaim {
+        let savings: u64 = selected_blocks
+            .iter()
+            .filter(|(_, b)| matches!(b.layer.as_str(), "runtime" | "memory" | "cache"))
+            .filter_map(|(_, b)| format::align_sparse_hole_inner(b.offset, b.compressed_size))
+            .map(|(_, len)| len)
+            .sum();
+        Some(savings.min(file_size))
+    } else {
+        None
+    };
+    let total_required_bytes: u64 = drive_checks.iter().map(|d| d.required_bytes).sum();
+    let streaming_peak_required_bytes: Option<u64> = streaming_savings_bytes.map(|sav| {
+        let max_blk = selected_blocks
+            .iter()
+            .map(|(_, b)| b.uncompressed_size)
+            .max()
+            .unwrap_or(0);
+        total_required_bytes.saturating_sub(sav).max(max_blk)
+    });
+
     Ok(PreflightReport {
         os_arch,
         target_arch,
@@ -1154,6 +1189,10 @@ pub fn preflight_restore_sync(config: &RestoreConfig) -> Result<PreflightReport,
         warnings,
         can_proceed,
         existing_apps,
+        supports_sparse_reclaim,
+        sparse_reclaim_reason,
+        streaming_peak_required_bytes,
+        streaming_savings_bytes,
     })
 }
 
@@ -1923,8 +1962,9 @@ pub fn restore_bundle_with_options(
         .as_ref()
         .ok_or_else(|| "Archive missing manifest.json".to_string())?;
 
-    let (mut reader, _file_size, _is_sfx) =
-        crate::archive::sfx::open_package_reader(Path::new(&config.package_path))?;
+    let pkg_path = Path::new(&config.package_path);
+    let (mut reader, archive_file_size, is_sfx) =
+        crate::archive::sfx::open_package_reader(pkg_path)?;
     let (header, index) = format::read_archive_metadata(&mut reader)?;
 
     let key = if header.is_encrypted() {
@@ -2005,6 +2045,47 @@ pub fn restore_bundle_with_options(
     let mut seen_env_snapshot: HashSet<(String, String)> = HashSet::new();
     let mut seen_reg_snapshot: HashSet<(String, String)> = HashSet::new();
     let mut file_hook_ran = false;
+    let mut reclaimed_bytes = 0u64;
+    let mut archive_deleted = false;
+
+    let restore_point_status = if config.create_system_restore_point {
+        Some(crate::safety::create_system_restore_point(&format!(
+            "CloneBox before restore: {}",
+            manifest.package_name
+        )))
+    } else {
+        None
+    };
+    let env_backup_id = if config.backup_env_before_restore {
+        crate::safety::backup_env_vars(&format!("Before restore: {}", manifest.package_name))
+            .ok()
+            .map(|snap| snap.id)
+    } else {
+        None
+    };
+
+    let sparse_file: Option<File> = if config.archive_cleanup_mode
+        == ArchiveCleanupMode::StreamingReclaim
+        && !is_sfx
+        && format::check_volume_supports_sparse(pkg_path).0
+        && fs::metadata(pkg_path)
+            .map(|m| !m.permissions().readonly())
+            .unwrap_or(false)
+    {
+        match fs::OpenOptions::new().read(true).write(true).open(pkg_path) {
+            Ok(f) => {
+                if format::set_file_sparse(&f).is_ok() {
+                    Some(f)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let streaming_reclaim_active = sparse_file.is_some();
 
     let (file_indices, meta_indices): (Vec<usize>, Vec<usize>) = selected_indices
         .iter()
@@ -2229,6 +2310,17 @@ pub fn restore_bundle_with_options(
                                 root_map.insert(rm.id.clone(), dest_root);
                             }
 
+                            let non_meta_has_dirs = entries
+                                .iter()
+                                .any(|e| e.entry_type == ENTRY_TYPE_DIR || e.entry_type == ENTRY_TYPE_SYMLINK);
+                            let single_file_root_only = !non_meta_has_dirs && {
+                                let mut rel_set = HashSet::new();
+                                for e in entries.iter().filter(|e| e.entry_type != ENTRY_TYPE_META) {
+                                    rel_set.insert(e.rel_path.replace('\\', "/"));
+                                }
+                                rel_set.len() == 1
+                            };
+
                             for entry in entries {
                                 if entry.entry_type == ENTRY_TYPE_META {
                                     continue;
@@ -2265,7 +2357,20 @@ pub fn restore_bundle_with_options(
                                 };
 
                                 let safe_rel = sanitize_rel_path(&sub_rel_str)?;
-                                let dest_path = root_dir.join(&safe_rel);
+                                let is_single_file_root = single_file_root_only
+                                    && (entry.entry_type == ENTRY_TYPE_FILE
+                                        || entry.entry_type == ENTRY_TYPE_FILE_CHUNK)
+                                    && safe_rel.components().count() == 1
+                                    && root_dir
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .zip(safe_rel.file_name().and_then(|n| n.to_str()))
+                                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+                                let dest_path = if is_single_file_root {
+                                    root_dir.clone()
+                                } else {
+                                    root_dir.join(&safe_rel)
+                                };
 
                                 if entry.entry_type == ENTRY_TYPE_DIR {
                                     rollback.ensure_dir_tracked(&dest_path)?;
@@ -2642,6 +2747,13 @@ pub fn restore_bundle_with_options(
                             }
 
                             processed_bytes = processed_bytes.saturating_add(blk.uncompressed_size);
+                            if let Some(ref sf) = sparse_file {
+                                if let Ok(freed) =
+                                    format::punch_sparse_hole(sf, blk.offset, blk.compressed_size)
+                                {
+                                    reclaimed_bytes = reclaimed_bytes.saturating_add(freed);
+                                }
+                            }
                             next_pos += 1;
                         }
                     }
@@ -2751,7 +2863,7 @@ pub fn restore_bundle_with_options(
                             serde_json::from_slice(&plain).map_err(|e| {
                                 format!("Failed to parse env block '{}': {}", blk.key, e)
                             })?;
-                        let existing_envs = read_env_vars();
+                        let mut existing_envs = read_env_vars();
                         for env in envs {
                             let env_id = (
                                 env.scope.to_ascii_lowercase(),
@@ -2773,12 +2885,37 @@ pub fn restore_bundle_with_options(
                             }
                             let resolved_val = detokenize_string(&env.value, &ctx, false);
                             if crate::discovery::registry::is_path_list_env_name(&env.name) {
-                                // Never overwrite PATH/PATHEXT/PSMODULEPATH wholesale — merge segments safely.
-                                if crate::discovery::registry::merge_path_env_segments(
-                                    &env.scope,
-                                    &env.name,
-                                    &resolved_val,
-                                )? {
+                                // Never overwrite PATH/PATHEXT/PSMODULEPATH wholesale — merge & dedupe safely.
+                                let cur_val = existing_envs
+                                    .iter()
+                                    .find(|cur| {
+                                        cur.scope.eq_ignore_ascii_case(&env.scope)
+                                            && cur.name.eq_ignore_ascii_case(&env.name)
+                                    })
+                                    .map(|cur| cur.value.clone())
+                                    .unwrap_or_default();
+                                let merged = crate::safety::merge_path_lists(&cur_val, &resolved_val);
+                                let sanitized = if env.name.eq_ignore_ascii_case("PATH") {
+                                    crate::safety::deduplicate_and_sanitize_path(&merged, 4096)
+                                } else {
+                                    merged
+                                };
+                                if sanitized != cur_val {
+                                    write_env_var(&env.scope, &env.name, &sanitized)?;
+                                    if let Some(entry) = existing_envs.iter_mut().find(|cur| {
+                                        cur.scope.eq_ignore_ascii_case(&env.scope)
+                                            && cur.name.eq_ignore_ascii_case(&env.name)
+                                    }) {
+                                        entry.value = sanitized;
+                                    } else {
+                                        existing_envs.push(EnvVarEntry {
+                                            scope: env.scope.clone(),
+                                            name: env.name.clone(),
+                                            value: sanitized,
+                                            is_path_list: true,
+                                            matched_tokens: Vec::new(),
+                                        });
+                                    }
                                     updated_env_count += 1;
                                     env_changed = true;
                                 }
@@ -2918,6 +3055,13 @@ pub fn restore_bundle_with_options(
             duration_ms: start.elapsed().as_millis() as u64,
             health_checks: Vec::new(),
             dll_diagnostics: Vec::new(),
+            archive_deleted: false,
+            reclaimed_bytes,
+            contract_report: None,
+            smoke_tests: Vec::new(),
+            browser_verifications: Vec::new(),
+            env_backup_id,
+            restore_point_status,
         });
     }
 
@@ -2926,9 +3070,89 @@ pub fn restore_bundle_with_options(
     }
     rollback.commit();
 
+    // Release archive handles before optional cleanup deletion
+    drop(sparse_file);
+    drop(reader);
+    if !is_sfx
+        && (config.archive_cleanup_mode == ArchiveCleanupMode::DeleteAfterSuccess
+            || (config.archive_cleanup_mode == ArchiveCleanupMode::StreamingReclaim
+                && streaming_reclaim_active))
+    {
+        if fs::remove_file(pkg_path).is_ok() {
+            archive_deleted = true;
+            reclaimed_bytes = reclaimed_bytes.max(archive_file_size);
+        }
+    }
+
+    let effective_recipe_ids: Vec<String> = {
+        let mut out = Vec::new();
+        for app_sum in &manifest.apps {
+            let selected = config.selected_app_ids.is_empty()
+                || config.selected_app_ids.iter().any(|id| id == &app_sum.id);
+            if !selected {
+                continue;
+            }
+            if let Some(ref rid) = app_sum.recipe_id {
+                if !rid.trim().is_empty() {
+                    out.push(rid.trim().to_string());
+                }
+            }
+            if !app_sum.id.trim().is_empty() {
+                out.push(app_sum.id.trim().to_string());
+            }
+        }
+        out
+    };
+
+    let contract_report = if config.apply_os_contracts {
+        let to_apply = if !manifest.os_contracts.is_empty() {
+            manifest.os_contracts.clone()
+        } else {
+            crate::archive::contracts::build_default_contracts_for_recipes(
+                &effective_recipe_ids,
+                &config.install_root_overrides,
+            )
+        };
+        if to_apply.is_empty() {
+            None
+        } else {
+            Some(crate::archive::contracts::apply_os_contracts(
+                &to_apply, None, false,
+            ))
+        }
+    } else {
+        None
+    };
+
     let health_checks = if config.run_health_checks {
         let suggested = default_checks_for_manifest(manifest);
         health_check_stack_sync(&suggested)
+    } else {
+        Vec::new()
+    };
+    let smoke_tests = if config.run_health_checks {
+        crate::archive::contracts::run_real_smoke_tests(&effective_recipe_ids)
+    } else {
+        Vec::new()
+    };
+    let browser_verifications = if !manifest.browser_profiles.is_empty() {
+        let same_machine = crate::discovery::browsers::is_same_machine_and_user(
+            manifest.source_machine_fingerprint.as_deref(),
+        );
+        let mut families_seen = HashSet::new();
+        let mut roots = Vec::new();
+        for p in &manifest.browser_profiles {
+            if families_seen.insert(p.browser) {
+                roots.extend(crate::discovery::browsers::get_browser_user_data_roots(
+                    p.browser,
+                ));
+            }
+        }
+        crate::discovery::browsers::verify_restored_browser_profiles(
+            &manifest.browser_profiles,
+            &roots,
+            same_machine,
+        )
     } else {
         Vec::new()
     };
@@ -2976,6 +3200,13 @@ pub fn restore_bundle_with_options(
         duration_ms: start.elapsed().as_millis() as u64,
         health_checks,
         dll_diagnostics,
+        archive_deleted,
+        reclaimed_bytes,
+        contract_report,
+        smoke_tests,
+        browser_verifications,
+        env_backup_id,
+        restore_point_status,
     })
 }
 

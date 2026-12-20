@@ -1,3 +1,4 @@
+pub mod contracts;
 pub mod editor;
 pub mod format;
 pub mod packer;
@@ -300,6 +301,38 @@ pub async fn health_check_stack(
 #[tauri::command]
 pub fn cancel_job(jobs: tauri::State<'_, JobRegistry>, job_id: String) -> Result<bool, String> {
     Ok(jobs.cancel(&job_id))
+}
+
+#[tauri::command]
+pub async fn auto_repair_os_contracts(
+    recipe_ids: Vec<String>,
+    custom_contracts: Option<Vec<contracts::OsContract>>,
+    kits_root: Option<String>,
+) -> Result<contracts::ContractApplyReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let custom = custom_contracts.unwrap_or_default();
+        let root_path = kits_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        Ok(contracts::auto_repair_os_contracts(
+            &recipe_ids,
+            &custom,
+            root_path.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| format!("Auto-repair OS contracts task panicked: {}", e))?
+}
+
+#[tauri::command]
+pub async fn run_smoke_tests(
+    recipe_ids: Vec<String>,
+) -> Result<Vec<contracts::SmokeTestCheckResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || Ok(contracts::run_real_smoke_tests(&recipe_ids)))
+        .await
+        .map_err(|e| format!("Smoke tests task panicked: {}", e))?
 }
 
 struct CpuCompressionBenchmark {
@@ -757,6 +790,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
 
         let pack_res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack succeeds");
@@ -810,6 +846,10 @@ mod tests {
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+            create_system_restore_point: false,
+            backup_env_before_restore: false,
+            apply_os_contracts: false,
         };
 
         // Mutate original settings.json so we prove restore actually overwrote & remapped it from archive
@@ -855,6 +895,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).unwrap();
 
@@ -886,6 +929,10 @@ mod tests {
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+            create_system_restore_point: false,
+            backup_env_before_restore: false,
+            apply_os_contracts: false,
         };
 
         let res = restore_bundle_sync(&restore_cfg, None, None).unwrap();
@@ -928,6 +975,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).unwrap();
 
@@ -958,6 +1008,10 @@ mod tests {
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+            create_system_restore_point: false,
+            backup_env_before_restore: false,
+            apply_os_contracts: false,
         };
 
         let hook = || Err("Simulated mid-restore failure".to_string());
@@ -1008,6 +1062,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[], None, None).unwrap();
 
@@ -1059,6 +1116,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[], None, None).unwrap();
 
@@ -1081,6 +1141,10 @@ mod tests {
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+            create_system_restore_point: false,
+            backup_env_before_restore: false,
+            apply_os_contracts: false,
         })
         .expect("preflight ok");
         assert!(preflight.arch_compatible);
@@ -1229,6 +1293,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
 
         let res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("exe-only pack succeeds");
@@ -1334,6 +1401,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack reloc bundle");
 
@@ -1371,6 +1441,10 @@ mod tests {
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+            create_system_restore_point: false,
+            backup_env_before_restore: false,
+            apply_os_contracts: false,
         };
 
         let res = restore_bundle_sync(&restore_cfg, None, None).expect("reloc restore ok");
@@ -1466,6 +1540,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack fdm bundle");
 
@@ -1494,6 +1571,10 @@ mod tests {
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+            create_system_restore_point: false,
+            backup_env_before_restore: false,
+            apply_os_contracts: false,
         };
         let res = restore_bundle_sync(&restore_no_cache, None, None).expect("restore without cache");
         assert!(res.success, "restore failed: {:?}", res.error);
@@ -1628,6 +1709,9 @@ mod tests {
             footprint_overrides: overrides,
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
 
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack game with overrides");
@@ -1707,6 +1791,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,
@@ -1748,6 +1836,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,
@@ -1796,6 +1888,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,
@@ -1834,6 +1930,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,
@@ -1960,6 +2060,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack sg/docs bundle");
 
@@ -2055,6 +2158,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,
@@ -2109,6 +2216,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,
@@ -2304,6 +2415,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: pack_layers,
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp1, fp2], None, None).expect("pack mixed bundle");
 
@@ -2391,6 +2505,10 @@ mod tests {
             run_health_checks: false,
             app_layer_selections: restore_layers.clone(),
             turbo_mode: true,
+            archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+            create_system_restore_point: false,
+            backup_env_before_restore: false,
+            apply_os_contracts: false,
         };
 
         // Preflight must NOT require Admin for Program Files when app_one runtime is disabled!
@@ -2524,6 +2642,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
 
         let res = packer::pack_bundle_with_options(
@@ -2595,6 +2716,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,
@@ -2635,6 +2760,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,
@@ -2699,6 +2828,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
 
         let err = packer::pack_bundle_with_options(
@@ -2785,6 +2917,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
 
         let pack_res = packer::pack_bundle_with_options(
@@ -2833,6 +2968,10 @@ mod tests {
             rebuild_shortcuts: false,
             run_health_checks: false,
             turbo_mode: true,
+            archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+            create_system_restore_point: false,
+            backup_env_before_restore: false,
+            apply_os_contracts: false,
         };
 
         // 1) Insufficient disk space must abort BEFORE creating target directory or restoring files
@@ -2930,6 +3069,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack >16 MiB file");
 
@@ -2965,6 +3107,10 @@ mod tests {
             run_health_checks: false,
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+            create_system_restore_point: false,
+            backup_env_before_restore: false,
+            apply_os_contracts: false,
         };
 
         let res = restore_bundle_sync(&restore_cfg, None, None).expect("restore chunked file");
@@ -3030,6 +3176,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack internal junction");
 
@@ -3059,6 +3208,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,
@@ -3168,6 +3321,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp_a, fp_b], None, None).expect("initial pack");
         let before_insp =
@@ -3272,6 +3428,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,
@@ -3405,6 +3565,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         pack_bundle_sync(&pack_cfg, &[fp_full.clone()], None, None).expect("initial pack");
 
@@ -3515,6 +3678,10 @@ mod tests {
                 run_health_checks: false,
                 app_layer_selections: HashMap::new(),
                 turbo_mode: true,
+                archive_cleanup_mode: crate::models::ArchiveCleanupMode::Keep,
+                create_system_restore_point: false,
+                backup_env_before_restore: false,
+                apply_os_contracts: false,
             },
             None,
             None,

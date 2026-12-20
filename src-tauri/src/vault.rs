@@ -770,6 +770,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
 
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
@@ -848,6 +851,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: true,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
 
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
@@ -944,6 +950,9 @@ mod tests {
             footprint_overrides: HashMap::new(),
             app_layer_selections: HashMap::new(),
             turbo_mode: false,
+            create_system_restore_point: false,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
         };
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
             .expect("pack inside subfolder");

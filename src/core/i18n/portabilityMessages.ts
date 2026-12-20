@@ -1,5 +1,11 @@
 import type { SupportedLanguage } from '@/core/store/useUIStore';
-import type { PortabilityAssessment, PortabilityWarning } from '@/types/clonebox';
+import type {
+  PortabilityAssessment,
+  PortabilityRecommendation,
+  PortabilityVerdict,
+  PortabilityWarning,
+  SuccessConfidence,
+} from '@/types/clonebox';
 
 export type PortabilityNoticeTone = 'danger' | 'warning' | 'info' | 'portable';
 
@@ -109,6 +115,31 @@ const PORTABILITY_WARNING_MAP: Record<string, WarningMessageEntry> = {
     ar: 'ينتقل بمرونة! يقوم CloneBox تلقائياً بتحديث مسارات التشغيل ومتغيرات البيئة عند النقل أو الاستعادة.',
     en: 'Moves flexibly! CloneBox automatically updates runtime paths and environment settings during transfer or restore.',
     tone: 'info',
+  },
+  firefox_portable_nss: {
+    ar: 'متصفح Firefox يستخدم مخزن مفاتيح محمول (NSS key4.db)، لذا تنتقل كلمات المرور والجلسات والمفضلة بنسبة 100% بين أي جهازين.',
+    en: 'Firefox uses a portable NSS key store (key4.db), so saved passwords, sessions, and bookmarks transfer 100% across any PCs.',
+    tone: 'info',
+  },
+  chromium_dpapi_v10: {
+    ar: 'هذا المتصفح يحمي كلمات المرور بمفتاح DPAPI (v10) المرتبط بنفس مستخدم ويندوز؛ على جهاز جديد قد تحتاج تسجيل الدخول أو إرفاق ملف Passwords.csv المصدّر.',
+    en: 'This Chromium browser encrypts passwords with Windows DPAPI (v10) tied to this PC user; on a new PC sign in again or attach an exported Passwords.csv file.',
+    tone: 'warning',
+  },
+  chromium_app_bound_v20: {
+    ar: 'يستخدم هذا المتصفح تشفير App-Bound v20 (Chromium 127+) المرتبط بالجهاز لحماية كلمات المرور. لن يحاول CloneBox تجاوز هذا التشفير أبداً — يمكنك إرفاق ملف Passwords.csv المصدّر يدوياً عند الرغبة.',
+    en: 'This browser uses Chromium v127+ App-Bound Encryption (v20). CloneBox strictly never bypasses it — optionally attach a manually exported Passwords.csv file.',
+    tone: 'warning',
+  },
+  vs_setup_com_included: {
+    ar: 'سيدرج CloneBox عقود تسجيل COM الخاصة بـ Visual Studio ومفاتيح Windows Kits تلقائياً لإعادة ربط المترجم وأداة vswhere دون إنترنت.',
+    en: 'CloneBox includes Visual Studio Setup COM registration and Windows Kits dual-registry contracts to re-link linkers and vswhere offline.',
+    tone: 'info',
+  },
+  db_service_stop_warning: {
+    ar: 'تأكد من إيقاف خدمة قاعدة البيانات مؤقتاً قبل التغليف أو النقل لتجنب تلف ملفات السجل المفتوحة (WAL/ibdata).',
+    en: 'Stop the database service briefly before packing or relocating to keep open journal files consistent.',
+    tone: 'warning',
   },
 };
 
@@ -225,6 +256,66 @@ export function resolvePortabilityTone(
   }
 
   return 'info';
+}
+
+export interface PortabilityVerdictMeta {
+  confidenceLabel: string;
+  recommendationLabel: string;
+  badgeVariant: 'success' | 'warning' | 'danger';
+  rangeLabel: string;
+  willWorkTitle: string;
+  limitationsTitle: string;
+  verdictHeader: string;
+}
+
+export function getSuccessConfidenceLabel(
+  confidence: SuccessConfidence,
+  lang: SupportedLanguage
+): string {
+  if (lang === 'ar') {
+    if (confidence === 'high') return 'ثقة عالية (95–100%)';
+    if (confidence === 'medium') return 'ثقة متوسطة (75–90%)';
+    return 'ثقة منخفضة (<50%)';
+  }
+  if (confidence === 'high') return 'High confidence (95–100%)';
+  if (confidence === 'medium') return 'Medium confidence (75–90%)';
+  return 'Low confidence (<50%)';
+}
+
+export function getRecommendationLabel(
+  recommendation: PortabilityRecommendation,
+  lang: SupportedLanguage
+): string {
+  if (lang === 'ar') {
+    if (recommendation === 'recommended') return 'موصى به';
+    if (recommendation === 'recommended_with_notes') return 'موصى به مع ملاحظات';
+    return 'غير موصى به خام';
+  }
+  if (recommendation === 'recommended') return 'Recommended';
+  if (recommendation === 'recommended_with_notes') return 'Recommended with notes';
+  return 'Not recommended raw';
+}
+
+export function getPortabilityVerdictMeta(
+  verdict: PortabilityVerdict | undefined,
+  lang: SupportedLanguage
+): PortabilityVerdictMeta | null {
+  if (!verdict) return null;
+  const badgeVariant: 'success' | 'warning' | 'danger' =
+    verdict.successConfidence === 'high'
+      ? 'success'
+      : verdict.successConfidence === 'medium'
+        ? 'warning'
+        : 'danger';
+  return {
+    confidenceLabel: getSuccessConfidenceLabel(verdict.successConfidence, lang),
+    recommendationLabel: getRecommendationLabel(verdict.recommendation, lang),
+    badgeVariant,
+    rangeLabel: verdict.successRangeLabel,
+    willWorkTitle: lang === 'ar' ? 'ما سيعمل تلقائياً' : 'Works automatically',
+    limitationsTitle: lang === 'ar' ? 'ما قد يحتاج خطوة إضافية' : 'May need an extra step',
+    verdictHeader: lang === 'ar' ? 'تقييم قابلية النقل الصريح' : 'Honest Portability Verdict',
+  };
 }
 
 export function getPortabilityContainerClasses(tone: PortabilityNoticeTone): {

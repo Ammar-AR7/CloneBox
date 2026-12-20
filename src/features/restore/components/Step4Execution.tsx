@@ -4,15 +4,20 @@ import {
   Archive,
   CheckCircle2,
   Clock,
+  Copy,
   Cpu,
   FileCheck2,
+  Globe,
   KeyRound,
   Link2,
   Loader2,
   Play,
   RotateCcw,
   ShieldAlert,
+  ShieldCheck,
   Terminal,
+  Trash2,
+  Wrench,
   XCircle,
 } from 'lucide-react';
 import { Badge, Button, Card, Input, ProgressBar, cn } from '@/shared/ui';
@@ -20,13 +25,15 @@ import type { SupportedLanguage } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { formatDigitalClock } from '@/features/pack/utils';
 import type {
+  BrowserFamily,
+  BrowserProfileVerificationStatus,
   HealthCheckItem,
   HealthCheckResult,
   JobProgressEvent,
   PackageManifest,
   RestoreResult,
 } from '@/types/clonebox';
-import { BidiDuration, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
+import { BidiBytes, BidiDuration, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
 import { restoreTexts } from '../restoreI18n';
 
 interface Step4ExecutionProps {
@@ -45,6 +52,8 @@ interface Step4ExecutionProps {
   onGoToVault: () => void;
   standaloneSfxMode?: boolean;
   onCloseInstaller?: () => void;
+  onAutoRepairContracts?: () => void;
+  autoRepairing?: boolean;
 }
 
 const DEFAULT_QUICK_CHECKS: HealthCheckItem[] = [
@@ -84,6 +93,8 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
   onGoToVault,
   standaloneSfxMode = false,
   onCloseInstaller,
+  onAutoRepairContracts,
+  autoRepairing = false,
 }) => {
   const txt = restoreTexts[language].step4;
   const restoreSession = useJobStore((s) => s.restoreSession ?? null);
@@ -91,7 +102,66 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
   const [customCmd, setCustomCmd] = useState('');
   const [checksList, setChecksList] = useState<HealthCheckResult[]>(healthCheckResults);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const fallbackStartRef = useRef<number | null>(null);
+
+  const handleCopyActionUrl = (url: string) => {
+    try {
+      void navigator.clipboard?.writeText(url);
+      setCopiedUrl(url);
+      window.setTimeout(() => {
+        setCopiedUrl((prev) => (prev === url ? null : prev));
+      }, 2000);
+    } catch {
+      // Ignore clipboard failures in restricted environments
+    }
+  };
+
+  const getBrowserAccent = (family: BrowserFamily) => {
+    switch (family) {
+      case 'firefox':
+        return 'bg-orange-500/15 text-orange-600 dark:text-orange-300 border-orange-500/30';
+      case 'edge':
+        return 'bg-sky-500/15 text-sky-600 dark:text-sky-300 border-sky-500/30';
+      case 'brave':
+        return 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border-amber-500/30';
+      case 'opera':
+        return 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30';
+      case 'vivaldi':
+        return 'bg-red-500/15 text-red-600 dark:text-red-300 border-red-500/30';
+      default:
+        return 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border-emerald-500/30';
+    }
+  };
+
+  const getBrowserStatusBadge = (status: BrowserProfileVerificationStatus) => {
+    if (status === 'portable_ready') {
+      return {
+        variant: 'success' as const,
+        label: `✅ ${txt.browserStatus.portable_ready}`,
+      };
+    }
+    if (status === 'same_machine_ready') {
+      return {
+        variant: 'success' as const,
+        label: `✅ ${txt.browserStatus.same_machine_ready}`,
+      };
+    }
+    if (status === 'relogin_required') {
+      return {
+        variant: 'warning' as const,
+        label: `🔑 ${txt.browserStatus.relogin_required}`,
+      };
+    }
+    return {
+      variant: 'danger' as const,
+      label: txt.browserStatus.missing_profile,
+    };
+  };
+
+  const hasRepairableSmokeFailure = Boolean(
+    result?.smokeTests?.some((s) => !s.passed && s.repairable)
+  );
 
   const storeStartedAtMs =
     restoreSession?.startedAtMs ??
@@ -396,6 +466,55 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
                 </div>
               )}
 
+              {/* Outcome Badges: Archive Cleanup, ENV Snapshot, Restore Point */}
+              {(result.archiveDeleted ||
+                (result.reclaimedBytes ?? 0) > 0 ||
+                result.envBackupId ||
+                result.restorePointStatus) && (
+                <div
+                  data-testid="restore-outcome-badges"
+                  className="flex flex-wrap items-center gap-2 pt-1"
+                >
+                  {(result.archiveDeleted || (result.reclaimedBytes ?? 0) > 0) && (
+                    <Badge variant="success" className="gap-1.5">
+                      <Trash2 className="w-3 h-3" />
+                      <span>
+                        {txt.archiveDeletedBadge}
+                        {(result.reclaimedBytes ?? 0) > 0 ? (
+                          <>
+                            {' • '}
+                            {txt.reclaimedSpaceLabel}:{' '}
+                            <BidiBytes bytes={result.reclaimedBytes!} lang={language} />
+                          </>
+                        ) : null}
+                      </span>
+                    </Badge>
+                  )}
+                  {result.envBackupId && (
+                    <Badge variant="primary" className="gap-1.5 font-mono text-[10px]">
+                      <Terminal className="w-3 h-3" />
+                      <span>
+                        {txt.envSnapshotLabel}: {result.envBackupId}
+                      </span>
+                    </Badge>
+                  )}
+                  {result.restorePointStatus && (
+                    <Badge
+                      variant={result.restorePointStatus.success ? 'success' : 'warning'}
+                      className="gap-1.5"
+                    >
+                      <ShieldCheck className="w-3 h-3" />
+                      <span>
+                        {txt.restorePointLabel}:{' '}
+                        {language === 'ar'
+                          ? result.restorePointStatus.messageAr
+                          : result.restorePointStatus.messageEn}
+                      </span>
+                    </Badge>
+                  )}
+                </div>
+              )}
+
               {/* Post-Restore PE DLL Dependency Diagnostics */}
               {(result.dllDiagnostics?.length ?? 0) > 0 && (
                 <div
@@ -452,6 +571,193 @@ export const Step4Execution: React.FC<Step4ExecutionProps> = ({
               )}
             </div>
           )}
+        </Card>
+      )}
+
+      {/* Real Smoke Tests Card */}
+      {!running && (result?.smokeTests?.length ?? 0) > 0 && (
+        <Card data-testid="step4-smoke-tests-card" className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <h3 className="text-sm font-extrabold text-[var(--color-title,#0E284D)] flex items-center gap-2">
+                <Wrench className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
+                {txt.smokeTestsTitle} ({result!.smokeTests!.length})
+              </h3>
+              <p className="text-xs text-[var(--color-muted,#475E7A)] mt-0.5">
+                {txt.smokeTestsSubtitle}
+              </p>
+            </div>
+            {hasRepairableSmokeFailure && onAutoRepairContracts && (
+              <Button
+                size="sm"
+                variant="primary"
+                data-testid="step4-auto-repair-btn"
+                loading={autoRepairing}
+                onClick={onAutoRepairContracts}
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                {autoRepairing ? txt.autoRepairingBtn : txt.autoRepairBtn}
+              </Button>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            {result!.smokeTests!.map((st) => (
+              <div
+                key={st.id}
+                className={cn(
+                  'p-3 rounded-xl border space-y-1.5',
+                  st.passed
+                    ? 'border-emerald-500/30 bg-emerald-500/[0.04]'
+                    : 'border-rose-500/35 bg-rose-500/[0.04]'
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {st.passed ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                    ) : (
+                      <XCircle className="w-4 h-4 text-rose-500 shrink-0" />
+                    )}
+                    <span className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+                      {st.label}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!st.passed && st.repairable && (
+                      <Badge variant="warning" className="text-[10px]">
+                        {txt.repairableBadge}
+                      </Badge>
+                    )}
+                    {st.exitCode !== undefined && (
+                      <Badge variant="neutral" className="font-mono text-[10px]">
+                        exit {st.exitCode}
+                      </Badge>
+                    )}
+                    <Badge variant={st.passed ? 'success' : 'danger'}>
+                      {st.passed ? txt.passed : txt.failed}
+                    </Badge>
+                  </div>
+                </div>
+                {st.output && (
+                  <pre
+                    dir="ltr"
+                    className="text-[11px] font-mono p-2.5 rounded-lg bg-slate-950/90 text-slate-100 overflow-x-auto max-h-28 whitespace-pre-wrap break-all selectable-text"
+                  >
+                    {st.output}
+                  </pre>
+                )}
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {/* Browser Account Verification Card */}
+      {!running && (result?.browserVerifications?.length ?? 0) > 0 && (
+        <Card data-testid="step4-browser-verification-card" className="space-y-3">
+          <div>
+            <h3 className="text-sm font-extrabold text-[var(--color-title,#0E284D)] flex items-center gap-2">
+              <Globe className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
+              {txt.browserVerificationTitle} ({result!.browserVerifications!.length})
+            </h3>
+            <p className="text-xs text-[var(--color-muted,#475E7A)] mt-0.5">
+              {txt.browserVerificationSubtitle}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {result!.browserVerifications!.map((bv) => {
+              const badge = getBrowserStatusBadge(bv.status);
+              const checks = [
+                { key: 'bookmarks', label: txt.browserItems.bookmarks, ok: bv.bookmarksRestored },
+                { key: 'extensions', label: txt.browserItems.extensions, ok: bv.extensionsRestored },
+                { key: 'history', label: txt.browserItems.history, ok: bv.historyRestored },
+                { key: 'cookies', label: txt.browserItems.cookies, ok: bv.cookiesPresent },
+                { key: 'logins', label: txt.browserItems.logins, ok: bv.loginsPresent },
+              ];
+              return (
+                <div
+                  key={`${bv.browser}-${bv.profileDirName}`}
+                  className="p-3.5 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/45 dark:bg-slate-900/40 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className={cn(
+                          'w-8 h-8 rounded-lg border flex items-center justify-center text-xs font-black shrink-0 uppercase',
+                          getBrowserAccent(bv.browser)
+                        )}
+                      >
+                        {bv.browserName.slice(0, 2)}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold text-[var(--color-title,#0E284D)] truncate">
+                          {bv.browserName} — {bv.displayName}
+                        </div>
+                        {bv.accountEmail && (
+                          <div
+                            dir="ltr"
+                            className="text-[11px] font-mono text-[var(--color-muted,#475E7A)] truncate"
+                          >
+                            {bv.accountEmail}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <Badge variant={badge.variant} className="text-[10px]">
+                      {badge.label}
+                    </Badge>
+                  </div>
+
+                  <p className="text-[11px] text-[var(--color-muted,#475E7A)] leading-relaxed">
+                    {language === 'ar' ? bv.messageAr : bv.messageEn}
+                  </p>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {checks.map((c) => (
+                      <span
+                        key={c.key}
+                        className={cn(
+                          'inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-semibold',
+                          c.ok
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                            : 'border-[var(--surface-border,#DDE7F3)] bg-transparent text-[var(--color-muted,#475E7A)] opacity-70'
+                        )}
+                      >
+                        {c.ok ? (
+                          <CheckCircle2 className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <XCircle className="w-3 h-3 shrink-0" />
+                        )}
+                        {c.label}
+                      </span>
+                    ))}
+                  </div>
+
+                  {bv.actionUrl && (
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--surface-border,#DDE7F3)]">
+                      <code
+                        dir="ltr"
+                        className="text-[10px] font-mono text-[var(--color-muted,#475E7A)] truncate selectable-text"
+                      >
+                        {bv.actionUrl}
+                      </code>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => handleCopyActionUrl(bv.actionUrl!)}
+                        className="shrink-0 h-7 px-2 text-[11px]"
+                      >
+                        <Copy className="w-3 h-3" />
+                        {copiedUrl === bv.actionUrl ? txt.browserCopied : txt.browserCopyAction}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </Card>
       )}
 

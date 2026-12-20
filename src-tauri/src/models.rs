@@ -73,6 +73,10 @@ pub struct InstalledApp {
     pub is_custom: bool,
     #[serde(default)]
     pub executable_path: Option<String>,
+    #[serde(default)]
+    pub protection: Option<crate::safety::AppProtectionVerdict>,
+    #[serde(default)]
+    pub browser_family: Option<crate::discovery::browsers::BrowserFamily>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +154,43 @@ pub struct PortabilityWarning {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuccessConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortabilityRecommendation {
+    Recommended,
+    RecommendedWithNotes,
+    NotRecommendedRaw,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortabilityVerdict {
+    pub success_confidence: SuccessConfidence,
+    pub success_range_label: String,
+    pub recommendation: PortabilityRecommendation,
+    #[serde(default)]
+    pub will_work_items: Vec<String>,
+    #[serde(default)]
+    pub limitations_items: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveCleanupMode {
+    #[default]
+    Keep,
+    DeleteAfterSuccess,
+    StreamingReclaim,
+}
+
 fn default_portability_tier() -> String {
     "portable".to_string()
 }
@@ -175,6 +216,8 @@ pub struct PortabilityAssessment {
     pub is_msi_bound: bool,
     #[serde(default = "default_portability_tier")]
     pub portability_tier: String,
+    #[serde(default)]
+    pub verdict: Option<PortabilityVerdict>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -371,6 +414,12 @@ pub struct PackConfig {
     pub app_layer_selections: HashMap<String, AppLayerSelection>,
     #[serde(default = "default_true_val")]
     pub turbo_mode: bool,
+    #[serde(default)]
+    pub create_system_restore_point: bool,
+    #[serde(default)]
+    pub backup_env_before_pack: bool,
+    #[serde(default)]
+    pub browser_password_csv_paths: HashMap<String, String>,
 }
 
 impl PackConfig {
@@ -485,6 +534,12 @@ pub struct PackageManifest {
     pub runtime_snapshot: Option<RuntimeSnapshot>,
     #[serde(default)]
     pub vsconfig_json: Option<String>,
+    #[serde(default)]
+    pub os_contracts: Vec<crate::archive::contracts::OsContract>,
+    #[serde(default)]
+    pub browser_profiles: Vec<crate::discovery::browsers::BrowserProfileInfo>,
+    #[serde(default)]
+    pub source_machine_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,6 +616,14 @@ pub struct PreflightReport {
     pub can_proceed: bool,
     #[serde(default)]
     pub existing_apps: Vec<ExistingAppStatus>,
+    #[serde(default)]
+    pub supports_sparse_reclaim: bool,
+    #[serde(default)]
+    pub sparse_reclaim_reason: Option<String>,
+    #[serde(default)]
+    pub streaming_peak_required_bytes: Option<u64>,
+    #[serde(default)]
+    pub streaming_savings_bytes: Option<u64>,
 }
 
 fn default_link_relocated_paths() -> bool {
@@ -591,6 +654,14 @@ pub struct RestoreConfig {
     pub app_layer_selections: HashMap<String, AppLayerSelection>,
     #[serde(default = "default_true_val")]
     pub turbo_mode: bool,
+    #[serde(default)]
+    pub archive_cleanup_mode: ArchiveCleanupMode,
+    #[serde(default)]
+    pub create_system_restore_point: bool,
+    #[serde(default)]
+    pub backup_env_before_restore: bool,
+    #[serde(default = "default_true_val")]
+    pub apply_os_contracts: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -639,6 +710,20 @@ pub struct RestoreResult {
     pub health_checks: Vec<HealthCheckResult>,
     #[serde(default)]
     pub dll_diagnostics: Vec<RestoredDllDiagnostic>,
+    #[serde(default)]
+    pub archive_deleted: bool,
+    #[serde(default)]
+    pub reclaimed_bytes: u64,
+    #[serde(default)]
+    pub contract_report: Option<crate::archive::contracts::ContractApplyReport>,
+    #[serde(default)]
+    pub smoke_tests: Vec<crate::archive::contracts::SmokeTestCheckResult>,
+    #[serde(default)]
+    pub browser_verifications: Vec<crate::discovery::browsers::BrowserVerificationResult>,
+    #[serde(default)]
+    pub env_backup_id: Option<String>,
+    #[serde(default)]
+    pub restore_point_status: Option<crate::safety::SystemRestorePointResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

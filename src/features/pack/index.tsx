@@ -120,6 +120,11 @@ export const PackPage: React.FC = () => {
   const [outputPath, setOutputPath] = useState<string>('clonebox-bundle.clonebox');
   const [compressionLevel, setCompressionLevel] = useState<number>(9);
   const [turboMode, setTurboMode] = useState<boolean>(true);
+  const [createSystemRestorePoint, setCreateSystemRestorePoint] = useState<boolean>(false);
+  const [backupEnvBeforePack, setBackupEnvBeforePack] = useState<boolean>(false);
+  const [browserPasswordCsvPaths, setBrowserPasswordCsvPaths] = useState<Record<string, string>>(
+    {}
+  );
   const [encryptWithPassword, setEncryptWithPassword] = useState<boolean>(false);
   const [password, setPassword] = useState<string>('');
   const [confirmPassword, setConfirmPassword] = useState<string>('');
@@ -265,6 +270,32 @@ export const PackPage: React.FC = () => {
       ),
     [installedApps, effectiveAppIds]
   );
+
+  const hasSelectedBrowser = useMemo(() => {
+    const browserNames = ['chrome', 'edge', 'brave', 'opera', 'vivaldi', 'firefox'];
+    return installedApps.some((app) => {
+      if (!effectiveAppIds.includes(app.id)) return false;
+      if (app.browserFamily) return true;
+      const lower = app.name.toLowerCase();
+      if (lower.includes('webview2')) return false;
+      return browserNames.some((b) => lower.includes(b));
+    });
+  }, [installedApps, effectiveAppIds]);
+
+  const browserProfilesQuery = useQuery({
+    queryKey: ['pack', 'browser-profiles'],
+    queryFn: async () => {
+      if (typeof cloneboxApi.inspectBrowserProfiles !== 'function') return [];
+      try {
+        return (await cloneboxApi.inspectBrowserProfiles()) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: hasSelectedBrowser && currentStep === 2,
+    staleTime: 1000 * 60 * 3,
+    retry: false,
+  });
 
   const footprintQuery = useQuery({
     queryKey: ['pack', 'footprint', effectiveAppIds],
@@ -701,6 +732,15 @@ export const PackPage: React.FC = () => {
         ? { appLayerSelections: resolvedAppLayerSelections }
         : {}),
       turboMode,
+      createSystemRestorePoint,
+      backupEnvBeforePack,
+      ...(Object.values(browserPasswordCsvPaths).some((v) => v.trim())
+        ? {
+            browserPasswordCsvPaths: Object.fromEntries(
+              Object.entries(browserPasswordCsvPaths).filter(([, v]) => Boolean(v?.trim()))
+            ),
+          }
+        : {}),
     };
 
     setLocalProgress(null);
@@ -928,6 +968,11 @@ export const PackPage: React.FC = () => {
           onRestoreExcludedPaths={handleRestoreExcludedPaths}
           onSaveAppPathOverride={handleSaveAppPathOverride}
           savingOverrideAppId={savingOverrideAppId}
+          browserDiscoveries={browserProfilesQuery.data ?? []}
+          browserPasswordCsvPaths={browserPasswordCsvPaths}
+          onBrowserPasswordCsvChange={(profileKey, csvPath) =>
+            setBrowserPasswordCsvPaths((prev) => ({ ...prev, [profileKey]: csvPath }))
+          }
         />
       )}
 
@@ -954,6 +999,10 @@ export const PackPage: React.FC = () => {
           turboMode={turboMode}
           onToggleTurboMode={setTurboMode}
           runningSelectedApps={runningSelectedApps}
+          createSystemRestorePoint={createSystemRestorePoint}
+          onToggleCreateSystemRestorePoint={setCreateSystemRestorePoint}
+          backupEnvBeforePack={backupEnvBeforePack}
+          onToggleBackupEnvBeforePack={setBackupEnvBeforePack}
         />
       )}
 

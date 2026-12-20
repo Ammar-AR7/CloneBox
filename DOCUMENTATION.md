@@ -1,11 +1,11 @@
-# 📘 CloneBox v1.2.0 (Beta) Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
+# 📘 CloneBox Technical & User Documentation (التوثيق الشامل لمشروع CloneBox — v1.3.0 → v2.0.0, pkg v1.2.0)
 
 <div align="center">
   <img src="docs/images/clonebox-hero-banner.jpg" alt="CloneBox Hero Banner" width="100%" />
 </div>
 
 > **توثيق مزدوج المستوى (Dual-Layer Documentation):**  
-> يشرح هذا الدليل **كل ميزة في CloneBox بلغة عربية/إنجليزية مبسطة** تناسب أي مستخدم، متبوعةً بـ **المواصفات التقنية الكاملة** (البنية المعمارية، أوامر IPC الـ 47، صيغة الملفات الثنائية `.clonebox`، مجلد المثبّت الآمن فوق حد الـ 4 جيجابايت، ومقدّر الضغط المعايَر بالمعالج) للمبرمجين ووكلاء الذكاء الاصطناعي.
+> يشرح هذا الدليل **كل ميزة في CloneBox بلغة عربية/إنجليزية مبسطة** تناسب أي مستخدم، متبوعةً بـ **المواصفات التقنية الكاملة** (البنية المعمارية، أوامر IPC الـ 56، صيغة الملفات الثنائية `.clonebox`، عقود النظام `OS Contracts`، محرك المتصفحات، الفك والحذف `NTFS Sparse`، ودرع الحذف النظيف وشبكة أمان `ENV`) للمبرمجين ووكلاء الذكاء الاصطناعي.
 
 - [🖼️ شعار النظام ومخطط المميزات (Features Showcase)](docs/images/clonebox-features-showcase.jpg)
 - [🖼️ الغلاف التعريفي (Hero Banner)](docs/images/clonebox-hero-banner.jpg)
@@ -21,49 +21,54 @@ e:\Projects\Desktop\CloneBox
 ├── src-tauri/                         # نواة Rust وخدمات Windows الأصلية
 │   ├── Cargo.toml                     # clonebox_lib + clonebox + clonebox-sfx-stub
 │   └── src/
-│       ├── main.rs                    # التهيئة، Single Instance (127.0.0.1:47839 + انتظار UAC Resume)، System Tray، 47 أمر IPC
-│       ├── models.rs                  # النماذج المشتركة (InstalledApp, DevStack, PackOutputMode::InstallerFolder, PackConfig...)
+│       ├── main.rs                    # التهيئة، Single Instance (127.0.0.1:47839 + انتظار UAC Resume)، System Tray، 56 أمر IPC
+│       ├── lib.rs                     # تصدير الوحدات الأساسية (بما فيها pub mod safety)
+│       ├── models.rs                  # النماذج المشتركة (PortabilityVerdict, ArchiveCleanupMode, PackageManifest v2...)
+│       ├── safety.rs                  # درع الحذف النظيف، Restore Point، لقطات ENV الدائمة (.json + .reg v5.00)، ومنقّي PATH
 │       ├── desktop.rs                 # Win32: ITaskbarList3, UAC, File Association, WinRT Toast, Single-Instance
 │       ├── process_guard.rs           # Toolhelp32 + Windows Restart Manager + إغلاق العمليات المقفولة
-│       ├── mover.rs                   # نقل الأقراص عبر NTFS Directory Junction أو Registry/ENV Remap + Clean Purge + Batch Purge
+│       ├── mover.rs                   # نقل الأقراص + إنفاذ Clean Purge Shield + launch_official_uninstaller + نسخ ENV التلقائي
 │       ├── vault.rs                   # فهرسة الخزنة (بما في ذلك مجلدات المثبّت الفرعية وحزم oversizeSfx)، السجل JSON/CSV، الإعدادات
 │       ├── bin/clonebox_sfx_stub.rs   # مشغل التثبيت الذاتي المستقل (CBXSFX01) + وضع .clonebox المرافق (companion)
 │       ├── discovery/                 # محرك الاكتشاف الذكي
 │       │   ├── cache.rs               # كاش الفهرس والبصمات على القرص + توقيع التحديثات (catalog_cache.json)
 │       │   ├── games_db.rs            # قاعدة بيانات محلية لحفظ الألعاب الشائعة ومساراتها
-│       │   ├── registry.rs            # مسح Uninstall (HKLM/WOW6432Node/HKCU) + RegQueryInfoKeyW Diff + رصد التشغيل الحي
+│       │   ├── registry.rs            # مسح Uninstall (HKLM/WOW6432Node/HKCU) + ربط protection وbrowser_family
+│       │   ├── browsers.rs            # اكتشاف والتحقق من بروفايلات Chrome/Edge/Brave/Opera/Vivaldi/Firefox (NSS vs v10/v20)
 │       │   ├── icons.rs               # استخراج الأيقونات بدقة تصل إلى 96×96 RGBA PNG
-│       │   ├── recipes.rs             # 21 وصفة + build_vsconfig_json_for_visual_studio + wsl_export_hint + فحص بدون إيجابيات كاذبة
-│       │   └── footprint.rs           # البصمة العميقة + فصل android_emulator_driver عن anti-cheat + إزالة ضجيج dev_dotfiles
+│       │   ├── recipes.rs             # 21 وصفة + VS Setup COM + PortabilityVerdict الصادق + .vsconfig + wsl_export_hint
+│       │   └── footprint.rs           # البصمة العميقة + إثراء بروفايلات المتصفحات + إصلاح key4.db (ليس DPAPI)
 │       └── archive/                   # محرك صيغة .clonebox
-│           ├── format.rs              # CLONEBX1 + CODEC_RAW + AES-256-GCM (PBKDF2) + SHA-256 + 10s EMA
-│           ├── tokens.rs              # ترميز UTF-8 / UTF-16 LE وإعادة كتابة الإعدادات والريجستري
-│           ├── packer.rs              # بث FILE_CHUNK/SYMLINK + visual_studio.vsconfig + إعادة توجيه >3.8 GB لمجلد المثبّت
-│           ├── mod.rs                 # أوامر التغليف ومقدّر الضغط + convert_package_to_installer_folder
+│           ├── format.rs              # CLONEBX1 + NTFS Sparse (FSCTL_SET_SPARSE/ZERO_DATA @ 64 KiB) + AES-256-GCM + SHA-256
+│           ├── contracts.rs           # استعادة عقود النظام (COM x64/x86، Dual Registry، KitsRoot10)، Auto-Repair، وSmoke Tests
+│           ├── tokens.rs              # ترميز UTF-8/UTF-16 LE + إعادة كتابة .android/avd/*.ini وpyvenv.cfg وextensions.json
+│           ├── packer.rs              # بث FILE_CHUNK/SYMLINK + osContracts + browserProfiles + مرفق Passwords.csv المشفر
+│           ├── mod.rs                 # أوامر التغليف ومقدّر الضغط + auto_repair_os_contracts + run_smoke_tests
 │           ├── editor.rs              # التعديل التدريجي على الحزم (edit_package_bundle) دون إعادة تغليف كاملة
-│           ├── restorer.rs            # 4 أوضاع فك + Preflight + Rollback + RestoredDllDiagnostic (PE IAT check)
+│           ├── restorer.rs            # 4 أوضاع فك + ArchiveCleanupMode (Delete/Sparse) + تطبيق العقود والتحقق من المتصفحات
 │           ├── verifier.rs            # التحقق من سلامة كل كتلة (SHA-256 & AES-GCM Tag)
 │           └── sfx.rs                 # بناء .exe + سقف 3_800_000_000 بايت + package.ico / desktop.ini + find_companion_clonebox
 │
 └── src/                               # واجهة المستخدم (React 19 + Vite 8 + TanStack + Tailwind CSS)
+    ├── __tests__/v200.features.test.tsx # اختبارات Vitest لميزات v2.0.0 (6 اختبارات)
     ├── vite-env.d.ts                  # تعريف __APP_VERSION__ المحقون من package.json عبر Vite
     ├── components/layout/AppShell.tsx # الشريط العلوي والقائمة الجانبية الثابتة + التمرير المستقل + CloneBox v{APP_VERSION}
     ├── core/
     │   ├── i18n/translations.ts       # التعريب الكامل (العربية RTL / الإنجليزية LTR) + APP_VERSION الديناميكي
-    │   ├── i18n/portabilityMessages.ts # ترجمة تنبيهات القابلية للنقل بلغة يومية + رسالة الطمأنة + تفاصيل المطورين
-    │   ├── ipc/cloneboxApi.ts         # عميل Type-Safe لكافة أوامر Tauri والمستمعات (بما في ذلك convertPackageToInstallerFolder)
+    │   ├── i18n/portabilityMessages.ts # ترجمة تنبيهات القابلية للنقل + شارات PortabilityVerdict والرموز الجديدة
+    │   ├── ipc/cloneboxApi.ts         # عميل Type-Safe لكافة أوامر Tauri الـ 56 والمستمعات
     │   ├── router/router.tsx          # المسارات الستة (/، /pack، /restore، /vault، /mover، /settings)
     │   └── store/                     # useUIStore (الألوان، التباين WCAG، الخطوط) + useJobStore
     ├── shared/ui/
     │   ├── PlainTechHint.tsx          # مكون "ببساطة + تفاصيل تقنية قابلة للطي" الموحد في كل الشاشات
     │   └── ...                        # Button, Card, Badge, Modal, Switch, Input, ProgressBar, ToastContainer
     └── features/
-        ├── explorer/                  # المستكشف، الفلاتر الذكية، الأيقونات عالية الدقة، وبيئات التطوير المخصصة
-        ├── pack/                      # معالج التغليف من 4 خطوات
-        ├── restore/                   # معالج الاستعادة وتوجيه المسارات + Preflight + Rollback
+        ├── explorer/                  # المستكشف، الفلاتر الذكية، الأيقونات عالية الدقة، وشارات PortabilityVerdict
+        ├── pack/                      # معالج التغليف (PortabilityVerdict + بروفايلات المتصفح + Passwords.csv + أمان)
+        ├── restore/                   # Runtime-First Step 2 + Step 3 (ArchiveCleanupMode/Safety) + Step 4 (Smoke/Browser)
         ├── vault/                     # خزنة الحزم وفحص السلامة وتصدير .exe
-        ├── mover/                     # ناقل الأقراص، الحذف النظيف، وسجل العمليات
-        ├── settings/                  # استوديو الهوية البصرية، الإعدادات، الدليل، وربط .clonebox
+        ├── mover/                     # ناقل الأقراص + Clean Purge Shield (إخفاء/قفل + المزيل الرسمي)
+        ├── settings/                  # الهوية البصرية + لوحة System Safety Net (Restore Point + ENV Snapshots/Diff)
         └── tour/                      # الجولة الإرشادية التفاعلية (Spotlight + Welcome Prompt + Simple Guide Modal)
 ```
 
@@ -170,22 +175,45 @@ e:\Projects\Desktop\CloneBox
 - **التصنيف التلقائي (`classify_app_group`):**  
   يصنف كل برنامج مكتشف إلى: `games` | `system` | `dev` | `media_browsers` | `apps`.
 
-### ج. مواصفات صيغة الحزمة الثنائية (`.clonebox` & `.exe` SFX)
+### ج. مواصفات صيغة الحزمة الثنائية (`.clonebox` & `.exe` SFX) وإضافات `v2.0.0`
 - **الترويسة (`Header - 32 bytes`):** السلسلة السحرية `"CLONEBX1"`، رقم إصدار الصيغة، الأعلام (`FLAGS` للتشفير والضغط)، موقع وطول فهرس الكتل `index.json`.
 - **ترويسة التشفير الاختيارية:** الملح (`16B PBKDF2 salt`) والـ Base Nonce (`12B`)؛ اشتقاق المفتاح يتم بـ **100,000 دورة `PBKDF2-HMAC-SHA256`** والتشفير بخوارزمية **`AES-256-GCM`** داخل كتل `CBXE` مع مسح المفاتيح من الذاكرة (`zeroize`).
 - **الفهرس العشوائي (`index.json`):** يحفظ إزاحة البايت (`offset`) والطول المضغوط والأصلي والـ `SHA-256` لكل طبقة (`runtime`, `memory.<subkey>`, `cache`, `registry`, `env`, `shortcuts`, `icon`, `manifest.json`)، مما يتيح فك طبقة الكاش أو الذاكرة فقط دون قراءة كامل الأرشيف.
+- **حقول `PackageManifest` الجديدة (`#[serde(default)]` للتوافق الرجعي):**
+  - `osContracts: Vec<OsContract>` — قائمة عقود النظام (`ComRegister`, `RegistryDualWrite`, `WindowsServiceRegister`, `RuntimePrereqCheck`) المصاحبة للحزمة.
+  - `browserProfiles: Vec<BrowserProfileInfo>` — بيانات بروفايلات المتصفحات الملتقطة (الاسم، الإيميل، حجم الذاكرة/الكاش، نمط التشفير).
+  - `sourceMachineFingerprint: Option<String>` — بصمة الجهاز المصدر (`MachineGuid` + اسم المستخدم من `HKLM\SOFTWARE\Microsoft\Cryptography`) للتمييز الصادق بين نفس الجهاز وجهاز جديد دون لمس مفاتيح DPAPI.
+  - `vsconfigJson: Option<String>` — إعدادات Visual Studio Workloads التلقائية.
+  - `verdict: Option<PortabilityVerdict>` على `PortabilityAssessment` (`successConfidence`, `successRangeLabel`, `recommendation`, `willWorkItems`, `limitationsItems`).
+- **إعادة كتابة ملفات التهيئة الحساسة (`archive/tokens.rs`):** توكنة وفك توكنة وإعادة كتابة آمنة لكلٍ من `.android\avd\*.ini` (`path=`, `path.rel=`)، و`pyvenv.cfg` (`home`, `executable`, `command`)، وVS Code / Cursor `extensions.json` (`location.path`, `location.fsPath`, `location.external` مع ترميز `file:///`) مع استبعاد Firefox `extensions.json`.
+- **آلية الفك والحذف التدريجي (`ArchiveCleanupMode` & `NTFS/ReFS Sparse` — `archive/format.rs`):**
+  - `keep`: الاحتفاظ بالأرشيف (افتراضي).
+  - `delete_after_success`: حذف ملف `.clonebox` فقط بعد نجاح الفك والتحقق الكامل دون `Rollback` (يُتخطى للـ `.exe` SFX النشط).
+  - `streaming_reclaim`: يتحقق `check_volume_supports_sparse` من علم `FILE_SUPPORTS_SPARSE_FILES` (`0x00000040`) عبر `GetVolumeInformationW`. عند الدعم، يفعّل `set_file_sparse` (`FSCTL_SET_SPARSE = 0x000900C4`). وبعد فك وتحقق `SHA-256` كل كتلة، تستدعي `punch_sparse_hole` الدالة `align_sparse_hole_inner(offset, length)` لمحاذاة النطاق **داخلياً فقط** عند حدود **`SPARSE_BLOCK_ALIGN = 65_536` بايت (`64 KiB`)** (محاذاة البداية للأعلى والنهاية للأسفل حتى لا يُمس أي بايت من الكتل أو الترويسات المجاورة!) عبر `FSCTL_SET_ZERO_DATA` (`0x000980C8`)، ثم يُغلق المقبض ويُحذف الملف الفارغ في النهاية.
+- **معمارية عقود النظام واختبارات الدخان (`archive/contracts.rs`):**
+  - `detect_latest_win10_sdk_version`: تفحص `kits_root\Lib\<ver>` رقمياً وتتجاهل المجلدات غير المكتملة التي تفتقر إلى `um\x64\kernel32.lib`، وتستبدل الرمز `{{LATEST_WIN10_SDK_VERSION}}` ديناميكياً.
+  - `register_com_dll`: تستدعي `System32\regsvr32.exe /s` لـ `x64` و`SysWOW64\regsvr32.exe /s` لـ `x86` فقط (لا تستخدم `regsvr32` عارية).
+  - `apply_registry_dual_write`: تكتب كل قيمة تحت `HKLM` في كلتا الواجهتين **`KEY_WOW64_64KEY`** و**`KEY_WOW64_32KEY`**.
+  - `run_real_smoke_tests`: تنفّذ اختبارات حقيقية (تجميع وربط `rustc` لـ `fn main(){}` في `%TEMP%` مع تنظيف RAII، `vswhere.exe`، فحص سجل Windows Kits المزدوج، `python`/`pip`، `node`/`npm`، `flutter`+`ANDROID_HOME`/`JAVA_HOME`، `dotnet`، `java`، `go`) مع زر `auto_repair_os_contracts` لإعادة تطبيق العقود دون إعادة استخراج الأرشيف.
+- **معمارية أمان المتصفحات (`discovery/browsers.rs`):**
+  - **Firefox (`firefox_portable_nss`):** يقرأ `profiles.ini` (`IsRelative=1/0`, `Install*`) و`signedInUser.json` ويفصل كاش `%LOCALAPPDATA%`؛ يعتمد NSS (`key4.db`, `logins.json`, `cookies.sqlite`) وهو محمول 100% بين الأجهزة (`PortableReady`) — تم إصلاح الخطأ القديم الذي كان يصنّف `key4.db` كـ DPAPI.
+  - **Chromium (`chromium_dpapi_v10` / `chromium_app_bound_v20`):** يقرأ `Local State` (`profile.info_cache` ووجود `os_crypt.app_bound_encrypted_key` مقابل `encrypted_key`) **بشكل قراءة فقط صارم دون استدعاء `CryptUnprotectData` أو أي تجاوز لتشفير App-Bound v20**. يتيح إرفاق `Passwords.csv` الاختياري مشفراً بـ `AES-256-GCM`، ويتحقق بعد الاستعادة عبر `verify_restored_browser_profiles` (`SameMachineReady` على نفس الجهاز أو `ReloginRequired` على جهاز جديد).
+- **معمارية درع الحذف النظيف وشبكة أمان `ENV` (`src-tauri/src/safety.rs`):**
+  - **`is_safe_delete_root(path)`:** يرفض الجذور (`C:\`, `D:\`)، `Windows*`، `Program Files`، `Program Files (x86)`، `ProgramData`، `Users`، `Users\<user>`، `AppData` (`Local`/`Roaming`/`LocalLow`)، `Documents`/`Desktop`/`Downloads`/`Public`، `WindowsApps`، `..`، والمحارف البديلة (`*`/`?`).
+  - **`is_system_protected_app(...)`:** إخفاء ومنع حذف (`hideFromPurge: true, blockManualPurge: true`) لـ `SystemComponent`، مسارات ويندوز المحمية، `CriticalRuntime`، `HardwareDriver`، `AntivirusSecurity`، و`SelfCloneBox`؛ وقفل مرئي (`hideFromPurge: false, blockManualPurge: true`) لـ `system_bound` مع إتاحة `launch_official_uninstaller` فقط. مُنفّذ في `mover.rs` داخل `purge_app` و`purge_apps_batch` (إلغاء كل الدفعة قبل أي قفل أو حذف عند وجود عنصر محمي!).
+  - **`ENV Snapshot` الدائم (`.json` + `.reg` v5.00):** يُحفظ في `%LOCALAPPDATA%\CloneBox\env_backups\` (بحد أقصى 20 لقطة، الأحدث أولاً) بصيغة JSON للمقارنة (`compute_env_diff`/`diff_env_backup`) والاستعادة البرمجية (`restore_env_backup` مع بث `WM_SETTINGCHANGE`)، وبملف `.reg` (`Windows Registry Editor Version 5.00`, CRLF) للاستعادة الفورية بالنقر المزدوج في الطوارئ.
 - **المثبّت الذاتي ومجلد المثبّت بأيقونة الحزمة (`Self-Extracting .exe` — `CBXSFX01` & `Installer Folder` — `v1.2.0`):**
   - يجمع `.exe` ذاتي التشغيل بين `clonebox-sfx-stub.exe` وبيانات `CLONEBX1` عبر `open_package_reader` و`PayloadSliceReader` ضمن سقف أمان **`MAX_EMBEDDED_SFX_BYTES = 3_800_000_000`** بايت (~`3.54 GiB`) لتفادي حد Windows PE (4 GB).
   - عند تجاوز هذا الحد (أو اختيار وضع `installer_folder`)، يُنتج المحرك مجلداً `<PackageName>/` مزوداً بأيقونة الحزمة (`package.ico` + `desktop.ini` بسمات Win32 `HIDDEN | SYSTEM` والمجلد `READONLY` عبر `apply_folder_icon_and_desktop_ini`) ويحتوي على `<PackageName>-Setup.exe` الخفيف + `<PackageName>.clonebox` (مع `visual_studio.vsconfig` عند تغليف Visual Studio).
   - يبحث `clonebox_sfx_stub.rs` و`main.rs` عن الملف المرافق (`find_companion_clonebox`) ليطلق CloneBox المثبّت على معالج الاستعادة أو يشغّل واجهة `CloneBox Setup` المستقلة مباشرةً، كما تتعرف `vault.rs` على مجلدات المثبّت الفرعية (`isInstallerFolder: true`) والحزم المتضخمة (`oversizeSfx: true`) وتتيح تحويلها بالبث المباشر دون إعادة ضغط عبر `convert_package_to_installer_folder`.
 
-### د. مرجع أوامر Tauri IPC والأحداث (47 Command + 3 Events)
+### د. مرجع أوامر Tauri IPC والأحداث (56 Command + 3 Events)
 
 المسجّلة في `src-tauri/src/main.rs` والمغلّفة في `src/core/ipc/cloneboxApi.ts`:
 
 - **الاكتشاف والبيئات والألعاب المخصصة (13):** `scan_installed_apps`, `scan_installed_apps_with_options`, `scan_dev_stacks`, `inspect_app_footprint`, `inspect_app_footprint_with_options`, `invalidate_discovery_cache`, `add_custom_dev_stack`, `remove_custom_dev_stack`, `probe_custom_app_source`, `add_custom_app`, `remove_custom_app`, `save_app_path_override`, `measure_path_size`.
-- **الأرشفة والاستعادة والتحقق ومقدّر الضغط ومجلد المثبّت (11):** `pack_bundle`, `estimate_compression_profile` (يحسب `CompressionEstimateReport` و`CompressionTierEstimate` عبر اختبار معالج محلي مخزّن مؤقتاً بـ `OnceLock`), `inspect_package`, `verify_package_integrity`, `export_sfx_exe`, `convert_package_to_installer_folder`, `edit_package_bundle`, `preflight_restore`, `restore_bundle`, `health_check_stack`, `cancel_job`.
-- **النقل والحذف وحارس العمليات (5):** `move_local_app`, `purge_app`, `purge_apps_batch`, `check_locking_processes`, `terminate_processes`.
+- **الأرشفة والاستعادة والتحقق ومقدّر الضغط والعقود واختبارات الدخان (13):** `pack_bundle`, `estimate_compression_profile`, `inspect_package`, `verify_package_integrity`, `export_sfx_exe`, `convert_package_to_installer_folder`, `edit_package_bundle`, `preflight_restore`, `restore_bundle`, `health_check_stack`, `auto_repair_os_contracts`, `run_smoke_tests`, `cancel_job`.
+- **النقل والحذف وحارس العمليات والأمان و`ENV` والمتصفحات (12):** `move_local_app`, `purge_app`, `purge_apps_batch`, `launch_official_uninstaller`, `create_system_restore_point`, `backup_env_vars`, `list_env_backups`, `diff_env_backup`, `restore_env_backup`, `inspect_browser_profiles`, `check_locking_processes`, `terminate_processes`.
 - **الخزنة والسجلات والإعدادات (6):** `list_vault_packages`, `delete_vault_package`, `get_activity_logs`, `export_activity_logs`, `get_app_settings`, `save_app_settings`.
 - **تكامل Windows وإدارة النافذة وSFX (12):** `get_system_drives`, `get_uac_status`, `restart_as_admin`, `get_uac_resume_state`, `get_file_association_status`, `set_file_association`, `send_desktop_notification`, `open_in_explorer`, `get_pending_open_package`, `get_sfx_bootstrap_info`, `show_main_window`, `hide_to_tray`.
 - **أحداث البث المباشر (Events):**
@@ -202,13 +230,13 @@ e:\Projects\Desktop\CloneBox
 # 1. فحص TypeScript
 npx tsc --noEmit
 
-# 2. اختبارات الواجهة وتدفقات المستخدم (Vitest + jsdom — 46 اختباراً عبر 9 ملفات في v1.2.0)
+# 2. اختبارات الواجهة وتدفقات المستخدم (Vitest + jsdom — 52 اختباراً عبر 10 ملفات)
 npm run test
 
 # 3. بناء الواجهة (Vite)
 npm run build
 
-# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (97 unit + 8 E2E = 105 اختبارات في v1.2.0)
+# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (125 unit + 9 E2E = 134 اختباراً)
 cd src-tauri
 cargo test --offline
 
