@@ -23,6 +23,7 @@ import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
 import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
+import { sendDesktopNotificationIfEnabled } from '@/core/utils/desktopNotify';
 import type {
   AppLayerSelection,
   ArchiveCleanupMode,
@@ -748,17 +749,29 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
         error: null,
       });
       if (res.success) {
+        const desc = `${res.restoredFilesCount} ${txt.step4.filesRestored}`;
         store.addToast({
           title: txt.step4.completedSuccess,
-          description: `${res.restoredFilesCount} ${txt.step4.filesRestored}`,
+          description: desc,
           variant: 'success',
           route: '/restore',
         });
+        sendDesktopNotificationIfEnabled({
+          title: txt.step4.completedSuccess,
+          body: desc,
+          route: '/restore',
+        });
       } else {
+        const desc = res.rollbackMessage || res.error;
         store.addToast({
           title: txt.step4.completedFailed,
-          description: res.rollbackMessage || res.error,
+          description: desc,
           variant: res.rolledBack ? 'warning' : 'danger',
+          route: '/restore',
+        });
+        sendDesktopNotificationIfEnabled({
+          title: txt.step4.completedFailed,
+          body: desc,
           route: '/restore',
         });
       }
@@ -776,6 +789,11 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
         title: t.common.error,
         description: msg,
         variant: 'danger',
+        route: '/restore',
+      });
+      sendDesktopNotificationIfEnabled({
+        title: t.common.error,
+        body: msg,
         route: '/restore',
       });
     } finally {

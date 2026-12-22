@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { Badge, Button, Card } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
+import { sendDesktopNotificationIfEnabled } from '@/core/utils/desktopNotify';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { getTranslations } from '@/core/i18n/translations';
@@ -858,6 +859,11 @@ export const PackPage: React.FC = () => {
           variant: 'success',
           route: '/pack',
         });
+        sendDesktopNotificationIfEnabled({
+          title: copy.step4.completedTitle,
+          body: res.packagePath || config.packageName,
+          route: '/pack',
+        });
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -873,6 +879,11 @@ export const PackPage: React.FC = () => {
           title: copy.step4.failedTitle,
           description: msg,
           variant: 'danger',
+          route: '/pack',
+        });
+        sendDesktopNotificationIfEnabled({
+          title: copy.step4.failedTitle,
+          body: msg,
           route: '/pack',
         });
       });

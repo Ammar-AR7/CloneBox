@@ -166,3 +166,25 @@ img {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.7);
 }
+
+/* Lightweight GPU-only entrance animation for lists & cards */
+@keyframes cbFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.cb-fade-up {
+  animation: cbFadeUp 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cb-fade-up {
+    animation: none;
+  }
+}

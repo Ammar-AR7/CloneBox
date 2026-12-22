@@ -369,6 +369,31 @@ pub fn scan_installed_apps_sync() -> Vec<InstalledApp> {
 /// Synchronously probe all built-in Dev Stack recipes (Flutter, Node/Node-RED, Android SDK,
 /// Python, Rust/Cargo, VS Code, Dev Dotfiles).
 pub fn scan_dev_stacks_sync() -> Vec<DevStack> {
+    // Return in-memory or on-disk cached stacks immediately so switching to Dev Stacks never blocks on a full disk walk.
+    // Explicit refresh calls `invalidate_all_discovery_caches` before scanning.
+    {
+        let guard = match stacks_cache().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(cached) = guard.as_ref() {
+            if !cached.is_empty() {
+                return cached.clone();
+            }
+        }
+    }
+    let cache_dir = cache::get_cache_dir();
+    if let Some(cat) = cache::load_catalog_cache_from_dir(&cache_dir) {
+        if !cat.stacks.is_empty() {
+            let mut guard = match stacks_cache().lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *guard = Some(cat.stacks.clone());
+            return cat.stacks;
+        }
+    }
+
     let stacks = recipes::scan_dev_stacks_with_recipes();
     {
         let mut guard = match stacks_cache().lock() {
@@ -377,7 +402,6 @@ pub fn scan_dev_stacks_sync() -> Vec<DevStack> {
         };
         *guard = Some(stacks.clone());
     }
-    let cache_dir = cache::get_cache_dir();
     if let Some(mut cat) = cache::load_catalog_cache_from_dir(&cache_dir) {
         cat.stacks = stacks.clone();
         let _ = cache::save_catalog_cache_to_dir(&cache_dir, &cat);

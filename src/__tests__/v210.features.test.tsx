@@ -446,7 +446,7 @@ describe('v2.1.0 Calm UI: Compact DevStacksGrid, Details Modal, Partial Filter &
     expect(view.container.innerHTML).not.toContain('max-h-[640px]');
     expect(view.container.innerHTML).not.toContain('h-[calc(100vh-350px)]');
     expect(view.container.querySelector('[data-testid="installed-apps-rows"]')?.innerHTML).toContain(
-      'py-1.5'
+      'py-2.5'
     );
     expect(view.container.textContent).toContain('Visual Studio Code');
     expect(view.container.textContent).toContain('VLC Media Player');

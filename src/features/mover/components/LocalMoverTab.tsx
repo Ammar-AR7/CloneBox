@@ -42,6 +42,12 @@ import type {
   MoveStrategy,
 } from '@/types/clonebox';
 import { DevStackIcon } from '@/features/explorer/devStackIcons';
+import {
+  CATALOG_STALE_TIME_MS,
+  DEV_STACKS_QUERY_KEY,
+  INSTALLED_APPS_QUERY_KEY,
+  fetchInstalledAppsCatalog,
+} from '@/features/explorer/utils';
 import { AppIconBadge } from './AppIconBadge';
 import { BidiBytes, BidiDuration, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
 import {
@@ -161,9 +167,11 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
     error: appsError,
     refetch: refetchApps,
   } = useQuery({
-    queryKey: ['installed-apps'],
-    queryFn: () => cloneboxApi.scanInstalledApps(),
+    queryKey: INSTALLED_APPS_QUERY_KEY,
+    queryFn: () => fetchInstalledAppsCatalog(queryClient, false),
     enabled: sourceMode === 'apps',
+    staleTime: CATALOG_STALE_TIME_MS,
+    placeholderData: (prev) => prev,
     retry: 1,
   });
 
@@ -173,9 +181,11 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
     error: stacksError,
     refetch: refetchStacks,
   } = useQuery({
-    queryKey: ['dev-stacks'],
+    queryKey: DEV_STACKS_QUERY_KEY,
     queryFn: () => cloneboxApi.scanDevStacks(),
     enabled: sourceMode === 'stacks',
+    staleTime: CATALOG_STALE_TIME_MS,
+    placeholderData: (prev) => prev,
     retry: 1,
   });
 
@@ -625,9 +635,17 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() =>
-                  sourceMode === 'apps' ? void refetchApps() : void refetchStacks()
-                }
+                onClick={() => {
+                  void Promise.resolve(cloneboxApi.invalidateDiscoveryCache?.())
+                    .catch(() => {})
+                    .finally(() => {
+                      if (sourceMode === 'apps') {
+                        void refetchApps();
+                      } else {
+                        void refetchStacks();
+                      }
+                    });
+                }}
                 loading={appsLoading || stacksLoading}
                 className="h-10"
               >
