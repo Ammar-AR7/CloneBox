@@ -53,6 +53,8 @@ export function getRouteForJobType(jobType: string): '/pack' | '/restore' | '/mo
   return '/pack';
 }
 
+let activeUacResumeProvider: (() => Partial<UacResumeState>) | null = null;
+
 interface JobState {
   activeJob: JobProgressEvent | null;
   recentJobs: JobProgressEvent[];
@@ -80,6 +82,10 @@ interface JobState {
   setRestoreSession: (session: RestoreJobSession | null) => void;
   setCancellingJobId: (jobId: string | null) => void;
   setPendingUacResume: (resume: UacResumeState | null) => void;
+  registerUacResumeProvider: (
+    provider: () => Partial<UacResumeState>
+  ) => () => void;
+  captureUacResumeState: () => Partial<UacResumeState>;
   requestAdminElevation: (args?: string[], resumeState?: UacResumeState) => void;
   clearElevationRequest: () => void;
   setAvailableUpdate: (update: UpdateCheckResult | null) => void;
@@ -194,6 +200,25 @@ export const useJobStore = create<JobState>((set) => ({
   setCancellingJobId: (cancellingJobId) => set({ cancellingJobId }),
 
   setPendingUacResume: (pendingUacResume) => set({ pendingUacResume }),
+
+  registerUacResumeProvider: (provider) => {
+    activeUacResumeProvider = provider;
+    return () => {
+      if (activeUacResumeProvider === provider) {
+        activeUacResumeProvider = null;
+      }
+    };
+  },
+
+  captureUacResumeState: () => {
+    const provider = activeUacResumeProvider;
+    if (!provider) return {};
+    try {
+      return provider() ?? {};
+    } catch {
+      return {};
+    }
+  },
 
   requestAdminElevation: (args = [], resumeState) =>
     set((state) => {

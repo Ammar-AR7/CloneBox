@@ -99,13 +99,28 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   );
 
   const handleElevate = async () => {
-    const resumeState = pathname && pathname.startsWith('/') ? { route: pathname } : undefined;
+    const extraState = useJobStore.getState().captureUacResumeState?.() ?? {};
+    const scrollEl = document.getElementById('clonebox-main-scroll');
+    const scrollTop = scrollEl && scrollEl.scrollTop > 0 ? Math.round(scrollEl.scrollTop) : 0;
+    const baseRoute = pathname && pathname.startsWith('/') ? pathname : undefined;
+    const hasPayload = Boolean(baseRoute || Object.keys(extraState).length > 0);
+    const resumeState = hasPayload
+      ? {
+          ...(baseRoute ? { route: baseRoute } : {}),
+          ...(scrollTop > 0 ? { scrollTop } : {}),
+          ...extraState,
+        }
+      : undefined;
+    const args =
+      !hasActiveExecution && extraState.restoreWizard?.packagePath
+        ? [extraState.restoreWizard.packagePath]
+        : [];
     if (hasActiveExecution) {
-      requestAdminElevation([], resumeState);
+      requestAdminElevation(args, resumeState);
       return;
     }
     try {
-      await cloneboxApi.restartAsAdmin({ args: [], resumeState });
+      await cloneboxApi.restartAsAdmin({ args, resumeState });
     } catch (err) {
       addToast({
         title: t.common.error,

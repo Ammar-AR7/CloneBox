@@ -231,7 +231,7 @@ describe('v1.2.0 Features: Dynamic Version, Localized Portability, Installer Fol
   });
 
   it('renders dynamic APP_VERSION across AppShell and EngineIntegrationPanel (no stale v1.0.4)', async () => {
-    expect(APP_VERSION).toBe('2.1.0');
+    expect(APP_VERSION).toBe('2.1.1');
 
     const shell = mountEl(
       <AppShell>

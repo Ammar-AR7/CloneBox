@@ -2,26 +2,13 @@ import React, { useState } from 'react';
 import {
   AlertTriangle,
   Boxes,
-  Braces,
-  Code2,
-  Container,
-  Cpu,
-  Database,
-  FileCode2,
-  Gamepad2,
-  GitBranch,
-  Globe,
   HardDrive,
   Info,
-  Layers,
   PackagePlus,
   Plus,
   RefreshCw,
   ShieldCheck,
-  Smartphone,
-  Terminal,
   Trash2,
-  Wrench,
 } from 'lucide-react';
 import { Badge, Button, Card, EmptyState } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
@@ -34,6 +21,7 @@ import {
 import type { DevStack } from '@/types/clonebox';
 import type { InspectTarget } from './FootprintInspectorModal';
 import { DevStackDetailsModal } from './DevStackDetailsModal';
+import { DevStackIcon, hasDevStackBrandIcon } from './devStackIcons';
 import { BidiBytes } from '@/shared/utils/format';
 import { getExplorerCopy } from './utils';
 
@@ -49,23 +37,6 @@ interface DevStacksGridProps {
   onMoveStack: (stack: DevStack) => void;
   onOpenAddCustom: () => void;
   onRemoveCustomStack: (id: string) => void;
-}
-
-function getStackIcon(iconKey: string): React.ComponentType<{ className?: string }> {
-  const key = iconKey.toLowerCase();
-  if (key.includes('flutter') || key.includes('android')) return Smartphone;
-  if (key.includes('node') || key.includes('vscode') || key.includes('cursor')) return Code2;
-  if (key.includes('dotnet') || key.includes('visual_studio')) return Layers;
-  if (key.includes('java') || key.includes('jetbrains')) return Braces;
-  if (key.includes('docker')) return Container;
-  if (key.includes('git')) return GitBranch;
-  if (key.includes('php')) return Globe;
-  if (key.includes('cpp')) return Wrench;
-  if (key.includes('database') || key.includes('postgres') || key.includes('mysql') || key.includes('mongo')) return Database;
-  if (key.includes('gamedev') || key.includes('unity') || key.includes('godot') || key.includes('unreal')) return Gamepad2;
-  if (key.includes('python') || key.includes('rust') || key.includes('golang') || key.includes('ruby')) return Cpu;
-  if (key.includes('dotfile') || key.includes('config')) return FileCode2;
-  return Terminal;
 }
 
 export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
@@ -167,7 +138,8 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
       {/* Compact, Calm, Uncluttered Card Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
         {stacks.map((stack) => {
-          const Icon = getStackIcon(stack.iconKey || stack.recipeId);
+          const iconKey = stack.iconKey || stack.recipeId;
+          const isBrandIcon = hasDevStackBrandIcon(iconKey);
           const totalHeavyBytes = stack.heavyDirs.reduce((acc, d) => acc + (d.sizeBytes || 0), 0);
           const statusPill = getStackSingleStatusPill(stack, language);
           const localizedDesc = getLocalizedStackDescription(
@@ -192,15 +164,21 @@ export const DevStacksGrid: React.FC<DevStacksGridProps> = ({
                 <div className="flex items-start justify-between gap-2.5">
                   <div className="flex items-center gap-3 min-w-0">
                     <div
-                      className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                        stack.detected
-                          ? 'bg-[#00A0FF]/12 border-[#00A0FF]/30 text-[var(--color-primary,#00A0FF)]'
-                          : isPartial
-                            ? 'bg-amber-500/12 border-amber-500/30 text-amber-600 dark:text-amber-300'
-                            : 'bg-slate-100 dark:bg-slate-800/70 border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)]'
+                      className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 p-1.5 ${
+                        isBrandIcon
+                          ? stack.detected
+                            ? 'bg-[var(--surface-card,#FFFFFF)] border-[#00A0FF]/35 shadow-xs'
+                            : isPartial
+                              ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-500/35'
+                              : 'bg-slate-50 dark:bg-slate-800/60 border-[var(--surface-border,#DDE7F3)] opacity-75'
+                          : stack.detected
+                            ? 'bg-[#00A0FF]/12 border-[#00A0FF]/30 text-[var(--color-primary,#00A0FF)]'
+                            : isPartial
+                              ? 'bg-amber-500/12 border-amber-500/30 text-amber-600 dark:text-amber-300'
+                              : 'bg-slate-100 dark:bg-slate-800/70 border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)]'
                       }`}
                     >
-                      <Icon className="w-5 h-5" />
+                      <DevStackIcon iconKey={iconKey} className="w-6 h-6" />
                     </div>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">

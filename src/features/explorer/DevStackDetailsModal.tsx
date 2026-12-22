@@ -29,6 +29,7 @@ import {
 import type { DevStack } from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
 import { getSafetyMeta } from './utils';
+import { DevStackIcon } from './devStackIcons';
 
 interface DevStackDetailsModalProps {
   stack: DevStack | null;
@@ -144,6 +145,9 @@ export const DevStackDetailsModal: React.FC<DevStackDetailsModalProps> = ({
       <div className="space-y-4 text-xs" data-testid="dev-stack-details-modal">
         {/* Status Summary Strip */}
         <div className="flex flex-wrap items-center gap-2">
+          <div className="w-8 h-8 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center p-1 shrink-0">
+            <DevStackIcon iconKey={stack.iconKey || stack.recipeId} className="w-6 h-6" />
+          </div>
           <Badge variant={statusPill.variant}>{statusPill.label}</Badge>
           {stack.version && <Badge variant="primary">v{stack.version}</Badge>}
           {totalBytes > 0 && (

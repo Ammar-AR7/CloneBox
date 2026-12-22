@@ -159,6 +159,13 @@ function DesktopRuntimeBridge({ isSfxInstaller }: { isSfxInstaller: boolean }) {
             if (!isSfxInstaller && typeof resume.route === 'string' && resume.route.startsWith('/')) {
               void router.navigate({ to: resume.route });
             }
+            if (typeof resume.scrollTop === 'number' && resume.scrollTop > 0) {
+              const targetScroll = resume.scrollTop;
+              window.setTimeout(() => {
+                const el = document.getElementById('clonebox-main-scroll');
+                if (el) el.scrollTop = targetScroll;
+              }, 350);
+            }
           }
           if (!isSfxInstaller && !resume?.restoreWizard) {
             return cloneboxApi.getPendingOpenPackage().then((pkgPath) => {

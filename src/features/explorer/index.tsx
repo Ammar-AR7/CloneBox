@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import {
@@ -65,6 +65,8 @@ export const ExplorerPage: React.FC = () => {
   const addToast = useJobStore((s) => s.addToast);
   const isDesktopRuntime = isTauriRuntime();
 
+  const pendingUacResume = useJobStore((s) => s.pendingUacResume);
+  const setPendingUacResume = useJobStore((s) => s.setPendingUacResume);
   const [activeTab, setActiveTab] = useState<ExplorerTab>('apps');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
@@ -75,6 +77,38 @@ export const ExplorerPage: React.FC = () => {
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
   const [customModalOpen, setCustomModalOpen] = useState(false);
   const [customAppModalOpen, setCustomAppModalOpen] = useState(false);
+
+  // Restore Explorer state after UAC elevation restart
+  useEffect(() => {
+    const resume = pendingUacResume?.explorerState;
+    if (!resume) return;
+    setPendingUacResume(null);
+    setActiveTab(resume.activeTab);
+    setSearchQuery(resume.searchQuery ?? '');
+    setCategoryFilter(resume.categoryFilter ?? 'all');
+    setSmartFilter((resume.smartFilter as SmartFilterKey) ?? 'all');
+    setStackFilter(resume.stackFilter ?? 'detected');
+    setSortOption(resume.sortOption ?? 'size_desc');
+    setSelectedIds(new Set(resume.selectedIds ?? []));
+  }, [pendingUacResume, setPendingUacResume]);
+
+  // Register live Explorer state so top-bar Admin elevation preserves tabs, filters & selection
+  useEffect(() => {
+    const register = useJobStore.getState().registerUacResumeProvider;
+    if (typeof register !== 'function') return;
+    return register(() => ({
+      route: '/',
+      explorerState: {
+        activeTab,
+        searchQuery,
+        categoryFilter,
+        smartFilter,
+        stackFilter,
+        sortOption,
+        selectedIds: Array.from(selectedIds),
+      },
+    }));
+  }, [activeTab, searchQuery, categoryFilter, smartFilter, stackFilter, sortOption, selectedIds]);
 
   const addCustomAppMutation = useMutation({
     mutationFn: (app: CustomAppEntry) => cloneboxApi.addCustomApp({ app }),

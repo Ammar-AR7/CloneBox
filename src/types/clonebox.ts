@@ -911,10 +911,47 @@ export interface UacRestoreWizardResumeState {
   backupEnvBeforeRestore?: boolean;
 }
 
+export interface UacPackWizardResumeState {
+  currentStep: 1 | 2 | 3 | 4;
+  selectedAppIds: string[];
+  includeLinkedComponents: boolean;
+  extraPaths: string[];
+  extraRegistryKeys: string[];
+  extraEnvVars: string[];
+  includeRuntime: boolean;
+  includeCache: boolean;
+  includeRuntimeSnapshot: boolean;
+  selectedMemorySubkeys: Record<string, string[]>;
+  appLayerSelections: Record<string, AppLayerSelection>;
+  exclusionGlobs: string[];
+  footprintOverrides: Record<string, AppFootprintOverride>;
+  packageName: string;
+  outputPath: string;
+  compressionLevel: number;
+  turboMode: boolean;
+  createSystemRestorePoint: boolean;
+  backupEnvBeforePack: boolean;
+  browserPasswordCsvPaths: Record<string, string>;
+  outputMode: PackOutputMode;
+}
+
+export interface UacExplorerResumeState {
+  activeTab: 'apps' | 'stacks';
+  searchQuery: string;
+  categoryFilter: 'all' | AppCategory;
+  smartFilter: string;
+  stackFilter: 'all' | 'detected' | 'partial' | 'not_detected';
+  sortOption: 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc';
+  selectedIds: string[];
+}
+
 export interface UacResumeState {
   route?: string;
+  scrollTop?: number;
   moverTab?: 'mover' | 'purge' | 'logs';
   restoreWizard?: UacRestoreWizardResumeState;
+  packWizard?: UacPackWizardResumeState;
+  explorerState?: UacExplorerResumeState;
 }
 
 export interface UacStatus {

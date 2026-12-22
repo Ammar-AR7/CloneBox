@@ -31,6 +31,15 @@ export const MoverPage: React.FC = () => {
     setPendingUacResume(null);
   }, [pendingUacResume?.moverTab, setPendingUacResume]);
 
+  useEffect(() => {
+    const register = useJobStore.getState().registerUacResumeProvider;
+    if (typeof register !== 'function') return;
+    return register(() => ({
+      route: '/mover',
+      moverTab: activeTab,
+    }));
+  }, [activeTab]);
+
   const { data: drives = [] } = useQuery({
     queryKey: ['system-drives'],
     queryFn: () => cloneboxApi.getSystemDrives(),

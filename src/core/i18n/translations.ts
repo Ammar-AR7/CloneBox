@@ -5,7 +5,7 @@ import type { SupportedLanguage } from '@/core/store/useUIStore';
  * with a clean fallback for Vitest / non-Vite test environments.
  */
 export const APP_VERSION: string =
-  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.1.0';
+  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.1.1';
 
 export const translations = {
   ar: {

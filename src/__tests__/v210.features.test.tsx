@@ -80,6 +80,8 @@ import { DevStacksGrid } from '@/features/explorer/DevStacksGrid';
 import { InstalledAppsTable } from '@/features/explorer/InstalledAppsTable';
 import { Step4Execution } from '@/features/restore/components/Step4Execution';
 import { Step3Preflight } from '@/features/restore/components/Step3Preflight';
+import { Step2HeavyPaths } from '@/features/restore/components/Step2HeavyPaths';
+import { SUPPORTED_DEVSTACK_ICON_KEYS, hasDevStackBrandIcon } from '@/features/explorer/devStackIcons';
 import { EngineIntegrationPanel } from '@/features/settings/components/EngineIntegrationPanel';
 import { AppShell } from '@/components/layout/AppShell';
 import type { DevStack, InstalledApp, PreflightReport } from '@/types/clonebox';
@@ -587,5 +589,287 @@ describe('v2.1.0 Calm UI: Compact DevStacksGrid, Details Modal, Partial Filter &
       expect(consoleEl?.textContent).toContain('Successfully installed');
       expect(onRerunPreflight).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('Step2HeavyPaths hides unrelated heavy dirs and ENV vars in custom restore mode', () => {
+    const view = mountEl(
+      <Step2HeavyPaths
+        language="ar"
+        inspection={{
+          path: 'C:\\Vault\\dev.clonebox',
+          fileSizeBytes: 5_000_000_000,
+          encrypted: false,
+          requiresPassword: false,
+          manifest: {
+            formatVersion: 1,
+            packageName: 'DevBundle',
+            createdAt: '2026-12-22T00:00:00Z',
+            machineName: 'PC',
+            osArch: 'x86_64',
+            appIds: ['flutter', 'android_studio', 'android_sdk'],
+            apps: [
+              {
+                id: 'flutter',
+                name: 'Flutter SDK',
+                recipeId: 'flutter',
+                linkedAppIds: [],
+                originalInstallLocation: 'C:\\src\\flutter',
+                memoryPaths: [],
+              },
+              {
+                id: 'android_studio',
+                name: 'Android Studio',
+                recipeId: 'android_studio',
+                linkedAppIds: [],
+                originalInstallLocation: 'C:\\Program Files\\Android\\Android Studio',
+                memoryPaths: [],
+              },
+              {
+                id: 'android_sdk',
+                name: 'Android SDK & Gradle',
+                recipeId: 'android_sdk',
+                linkedAppIds: [],
+                originalInstallLocation: 'C:\\Users\\AMMAR\\AppData\\Local\\Android\\Sdk',
+                memoryPaths: [
+                  {
+                    subkey: 'android_avd',
+                    label: 'Android AVDs & Config',
+                    path: 'C:\\Users\\AMMAR\\.android',
+                    sizeBytes: 62_000_000,
+                    selectedByDefault: true,
+                  },
+                ],
+              },
+            ],
+            heavyDirs: [
+              {
+                id: 'flutter_install',
+                label: 'Flutter Complete Ecosystem (Install Root)',
+                path: 'C:\\src\\flutter',
+                sizeBytes: 3_190_000_000,
+                safety: 'relocatable',
+              },
+              {
+                id: 'flutter_pub_cache',
+                label: 'Pub Cache',
+                path: 'C:\\Users\\AMMAR\\AppData\\Local\\Pub\\Cache',
+                sizeBytes: 1_550_000_000,
+                safety: 'relocatable_with_remap',
+                envVarName: 'PUB_CACHE',
+              },
+              {
+                id: 'android_studio_config',
+                label: 'Android Studio Settings & Plugins',
+                path: 'C:\\Users\\AMMAR\\AppData\\Roaming\\Google\\AndroidStudio2025.1.3',
+                sizeBytes: 206_000_000,
+                safety: 'relocatable',
+              },
+              {
+                id: 'android_studio_cache',
+                label: 'Android Studio System Cache',
+                path: 'C:\\Users\\AMMAR\\AppData\\Local\\Google\\AndroidStudio2025.1.3',
+                sizeBytes: 517_000_000,
+                safety: 'relocatable',
+              },
+              {
+                id: 'android_avd',
+                label: 'Android AVDs & Config',
+                path: 'C:\\Users\\AMMAR\\.android',
+                sizeBytes: 62_000_000,
+                safety: 'relocatable_with_remap',
+                envVarName: 'ANDROID_USER_HOME',
+              },
+            ],
+            envVars: [
+              {
+                scope: 'user',
+                name: 'PUB_CACHE',
+                value: 'C:\\Users\\AMMAR\\AppData\\Local\\Pub\\Cache',
+                isPathList: false,
+                matchedTokens: [],
+              },
+              {
+                scope: 'user',
+                name: 'ANDROID_USER_HOME',
+                value: 'C:\\Users\\AMMAR\\.android',
+                isPathList: false,
+                matchedTokens: [],
+              },
+            ],
+            dependencyOrder: ['flutter', 'android_studio', 'android_sdk'],
+          },
+          blocks: [
+            {
+              key: 'flutter.runtime',
+              appId: 'flutter',
+              layer: 'runtime',
+              offset: 0,
+              compressedSize: 100,
+              uncompressedSize: 3_190_000_000,
+              blake3: 'b1',
+              encrypted: false,
+            },
+            {
+              key: 'flutter.cache',
+              appId: 'flutter',
+              layer: 'cache',
+              offset: 100,
+              compressedSize: 100,
+              uncompressedSize: 1_550_000_000,
+              blake3: 'b2',
+              encrypted: false,
+            },
+            {
+              key: 'android_sdk.memory.android_avd',
+              appId: 'android_sdk',
+              layer: 'memory',
+              subkey: 'android_avd',
+              offset: 200,
+              compressedSize: 100,
+              uncompressedSize: 62_000_000,
+              blake3: 'b3',
+              encrypted: false,
+            },
+          ],
+        }}
+        drives={[]}
+        selectedAppIds={['android_sdk']}
+        mode="custom"
+        includeRuntime={false}
+        includeCache={false}
+        selectedMemorySubkeys={{ android_sdk: ['android_avd'] }}
+        appLayerSelections={{
+          android_sdk: {
+            includeRuntime: false,
+            includeCache: false,
+            includeRegistry: false,
+            includeShortcuts: false,
+            selectedMemorySubkeys: ['android_avd'],
+          },
+        }}
+        heavyDirOverrides={{}}
+        installRootOverrides={{}}
+        memoryDirOverrides={{}}
+        updateEnv={true}
+        rebuildShortcuts={true}
+        onHeavyDirOverrideChange={vi.fn()}
+        onInstallRootOverrideChange={vi.fn()}
+        onMemoryDirOverrideChange={vi.fn()}
+        onUpdateEnvChange={vi.fn()}
+        onRebuildShortcutsChange={vi.fn()}
+      />
+    );
+
+    const text = view.container.textContent ?? '';
+    expect(text).toContain('android_avd');
+    expect(text).toContain('0 مجلدات ثقيلة');
+    expect(text).toContain('1 متغيرات بيئة');
+    expect(text).toContain('ANDROID_USER_HOME');
+    expect(text).not.toContain('Flutter Complete Ecosystem (Install Root)');
+    expect(text).not.toContain('Android Studio Settings & Plugins');
+    expect(text).not.toContain('Android Studio System Cache');
+    expect(text).not.toContain('C:\\Users\\AMMAR\\AppData\\Local\\Pub\\Cache');
+  });
+
+  it('DevStacksGrid renders brand SVG icons for all 21 supported dev stacks', () => {
+    expect(SUPPORTED_DEVSTACK_ICON_KEYS.length).toBe(21);
+    for (const key of SUPPORTED_DEVSTACK_ICON_KEYS) {
+      expect(hasDevStackBrandIcon(key)).toBe(true);
+    }
+
+    const view = mountEl(
+      <DevStacksGrid
+        stacks={[
+          {
+            id: 'flutter',
+            recipeId: 'flutter',
+            name: 'Flutter',
+            description: 'Flutter SDK',
+            detected: true,
+            heavyDirs: [],
+            envVars: [],
+            linkedStackIds: [],
+            iconKey: 'flutter',
+            detectionStatus: 'detected',
+          },
+          {
+            id: 'java_jdk',
+            recipeId: 'java_jdk',
+            name: 'Java / JDK',
+            description: 'Java JDK',
+            detected: true,
+            heavyDirs: [],
+            envVars: [],
+            linkedStackIds: [],
+            iconKey: 'java_jdk',
+            detectionStatus: 'detected',
+          },
+        ]}
+        isLoading={false}
+        isError={false}
+        error={null}
+        isDesktopRuntime={true}
+        onRetry={vi.fn()}
+        onPackStack={vi.fn()}
+        onInspectStack={vi.fn()}
+        onMoveStack={vi.fn()}
+        onOpenAddCustom={vi.fn()}
+        onRemoveCustomStack={vi.fn()}
+      />
+    );
+
+    expect(view.container.querySelector('[data-devstack-icon="flutter"]')).not.toBeNull();
+    expect(view.container.querySelector('[data-devstack-icon="java_jdk"]')).not.toBeNull();
+  });
+
+  it('AppShell captures full page state from uacResumeProvider when elevating to Admin', async () => {
+    const api = cloneboxApi as unknown as {
+      restartAsAdmin: ReturnType<typeof vi.fn>;
+    };
+    api.restartAsAdmin = vi.fn().mockResolvedValue(undefined);
+    useJobStore.getState().setIsAdmin(false);
+
+    const unregister = useJobStore.getState().registerUacResumeProvider(() => ({
+      route: '/restore',
+      restoreWizard: {
+        packagePath: 'D:\\Backups\\App.clonebox',
+        currentStep: 2,
+        mode: 'custom',
+        selectedAppIds: ['android_sdk'],
+        includeRuntime: false,
+        includeCache: false,
+        selectedMemorySubkeys: { android_sdk: ['android_avd'] },
+        heavyDirOverrides: {},
+        installRootOverrides: {},
+        memoryDirOverrides: {},
+        linkRelocatedPaths: true,
+        conflictPolicy: 'overwrite_with_backup',
+        updateEnv: true,
+        rebuildShortcuts: true,
+      },
+    }));
+
+    const view = mountEl(
+      <AppShell>
+        <div>workspace</div>
+      </AppShell>
+    );
+
+    const adminBtn = view.container.querySelector(
+      'button[title="تشغيل كمسؤول"]'
+    ) as HTMLButtonElement | null ?? Array.from(view.container.querySelectorAll('button')).find((b) =>
+      /(مسؤول|Admin|Elevate)/i.test(b.getAttribute('title') || b.textContent || '')
+    );
+    expect(adminBtn).toBeDefined();
+    await act(async () => {
+      adminBtn?.click();
+    });
+
+    expect(api.restartAsAdmin).toHaveBeenCalledTimes(1);
+    const callArgs = api.restartAsAdmin.mock.calls[0][0];
+    expect(callArgs.resumeState?.restoreWizard?.packagePath).toBe('D:\\Backups\\App.clonebox');
+    expect(callArgs.resumeState?.restoreWizard?.currentStep).toBe(2);
+    expect(callArgs.args).toEqual(['D:\\Backups\\App.clonebox']);
+    unregister();
   });
 });

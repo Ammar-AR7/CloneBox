@@ -1,4 +1,4 @@
-# 📘 CloneBox v2.1.0 Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
+# 📘 CloneBox v2.1.1 Technical & User Documentation (التوثيق الشامل لمشروع CloneBox)
 
 <div align="center">
   <img src="docs/images/clonebox-hero-banner.jpg" alt="CloneBox Hero Banner" width="100%" />
@@ -244,13 +244,13 @@ e:\Projects\Desktop\CloneBox
 # 1. فحص TypeScript
 npx tsc --noEmit
 
-# 2. اختبارات الواجهة وتدفقات المستخدم (Vitest + jsdom — 58 اختباراً عبر 11 ملفاً في v2.1.0)
+# 2. اختبارات الواجهة وتدفقات المستخدم (Vitest + jsdom — 61 اختباراً عبر 11 ملفاً في v2.1.1)
 npm run test
 
 # 3. بناء الواجهة (Vite)
 npm run build
 
-# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (145 unit + 1 main + 9 E2E = 155 اختباراً؛ المجموع 213 اختباراً)
+# 4. اختبارات Rust للوحدات + محاكاة E2E المعزولة (145 unit + 1 main + 9 E2E = 155 اختباراً؛ المجموع 216 اختباراً)
 cd src-tauri
 cargo test --offline
 

@@ -61,6 +61,9 @@ export const PackPage: React.FC = () => {
   const packSession = useJobStore((s) => s.packSession ?? null);
   const setPackSession = useJobStore((s) => s.setPackSession);
 
+  const pendingUacResume = useJobStore((s) => s.pendingUacResume);
+  const setPendingUacResume = useJobStore((s) => s.setPendingUacResume);
+
   const [initialHandoff] = useState(() => peekPackHandoff());
 
   const hasActiveOrFinishedPackSession =
@@ -75,6 +78,37 @@ export const PackPage: React.FC = () => {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Restore Pack Wizard state after UAC elevation restart
+  useEffect(() => {
+    const resume = pendingUacResume?.packWizard;
+    if (!resume) return;
+    setPendingUacResume(null);
+    userEditedNameRef.current = true;
+    userEditedPathRef.current = true;
+    settingsAppliedRef.current = true;
+    setCurrentStep(resume.currentStep);
+    setSelectedAppIds(resume.selectedAppIds ?? []);
+    setIncludeLinkedComponents(resume.includeLinkedComponents);
+    setExtraPaths(resume.extraPaths ?? []);
+    setExtraRegistryKeys(resume.extraRegistryKeys ?? []);
+    setExtraEnvVars(resume.extraEnvVars ?? []);
+    setIncludeRuntime(resume.includeRuntime);
+    setIncludeCache(resume.includeCache);
+    setIncludeRuntimeSnapshot(resume.includeRuntimeSnapshot);
+    setSelectedMemorySubkeys(resume.selectedMemorySubkeys ?? {});
+    setAppLayerSelections(resume.appLayerSelections ?? {});
+    setExclusionGlobs(resume.exclusionGlobs ?? DEFAULT_EXCLUSION_GLOBS);
+    setFootprintOverrides(resume.footprintOverrides ?? {});
+    setPackageName(resume.packageName);
+    setOutputPath(resume.outputPath);
+    setCompressionLevel(resume.compressionLevel);
+    setTurboMode(resume.turboMode);
+    setCreateSystemRestorePoint(resume.createSystemRestorePoint);
+    setBackupEnvBeforePack(resume.backupEnvBeforePack);
+    setBrowserPasswordCsvPaths(resume.browserPasswordCsvPaths ?? {});
+    setOutputMode(resume.outputMode);
+  }, [pendingUacResume, setPendingUacResume]);
 
   const [currentStep, setCurrentStep] = useState<1 | 2 | 3 | 4>(() =>
     hasActiveOrFinishedPackSession ? 4 : 1
@@ -131,6 +165,60 @@ export const PackPage: React.FC = () => {
   const [outputMode, setOutputMode] = useState<PackOutputMode>('clonebox_only');
   const [oversizeAutoSwitched, setOversizeAutoSwitched] = useState<boolean>(false);
   const exportSfxExe = outputMode === 'exe_only' || outputMode === 'both';
+
+  // Register live Pack Wizard state so clicking top-bar Admin button preserves everything
+  useEffect(() => {
+    const register = useJobStore.getState().registerUacResumeProvider;
+    if (typeof register !== 'function') return;
+    return register(() => ({
+      route: '/pack',
+      packWizard: {
+        currentStep,
+        selectedAppIds,
+        includeLinkedComponents,
+        extraPaths,
+        extraRegistryKeys,
+        extraEnvVars,
+        includeRuntime,
+        includeCache,
+        includeRuntimeSnapshot,
+        selectedMemorySubkeys,
+        appLayerSelections,
+        exclusionGlobs,
+        footprintOverrides,
+        packageName,
+        outputPath,
+        compressionLevel,
+        turboMode,
+        createSystemRestorePoint,
+        backupEnvBeforePack,
+        browserPasswordCsvPaths,
+        outputMode,
+      },
+    }));
+  }, [
+    currentStep,
+    selectedAppIds,
+    includeLinkedComponents,
+    extraPaths,
+    extraRegistryKeys,
+    extraEnvVars,
+    includeRuntime,
+    includeCache,
+    includeRuntimeSnapshot,
+    selectedMemorySubkeys,
+    appLayerSelections,
+    exclusionGlobs,
+    footprintOverrides,
+    packageName,
+    outputPath,
+    compressionLevel,
+    turboMode,
+    createSystemRestorePoint,
+    backupEnvBeforePack,
+    browserPasswordCsvPaths,
+    outputMode,
+  ]);
 
   const userEditedNameRef = useRef(false);
   const userEditedPathRef = useRef(false);

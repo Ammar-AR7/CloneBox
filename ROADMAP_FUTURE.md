@@ -52,9 +52,11 @@
 - **درع حماية مفاتيح الريجستري ✅:** إضافة `is_safe_delete_registry_key()` في [safety.rs](src-tauri/src/safety.rs) وتفعيله داخل `validate_purge_config_safety` وقبل `delete_registry_subtree` في [mover.rs](src-tauri/src/mover.rs) برمز `[SYSTEM_PROTECTED_APP] [UNSAFE_REGISTRY_KEY]`.
 - **التحقق الشامل لـ `v2.1.0` ✅:** إضافة [v210.features.test.tsx](src/__tests__/v210.features.test.tsx) (`58` اختبار Vitest عبر `11` ملفاً) + `155` اختبار Rust (`145` وحدة في `clonebox_lib` + `1` اختبار `clonebox` + `9` E2E في `simulation_e2e`) = **`213`** اختباراً ناجحاً، `0` أخطاء، `0` تحذيرات.
 
+- **تحسينات `v2.1.1` ✅:** إصلاح فلترة المجلدات الثقيلة ومتغيرات البيئة في [Step2HeavyPaths.tsx](src/features/restore/components/Step2HeavyPaths.tsx) للأوضاع غير الكاملة (`custom`/`cache_merge`/`memory_only`)، وإضافة أيقونات العلامات الرسمية الخفيفة لكل الـ 21 بيئة تطوير في [devStackIcons.tsx](src/features/explorer/devStackIcons.tsx)، وتعميم الحفظ والاستعادة التلقائية عند التبديل لصلاحيات المسؤول (`UAC`) عبر `uacResumeProvider` في [useJobStore.ts](src/core/store/useJobStore.ts) و[AppShell.tsx](src/components/layout/AppShell.tsx) (مع الاستعادة التلقائية لموضع التمرير وحالة الاستعادة/التغليف/المستكشف/ناقل الأقراص) — **`61` اختبار Vitest + `155` اختبار Rust = `216` اختباراً ناجحاً**.
+
 ---
 
-## 5. أفكار مستقبلية مقترحة (لما بعد `v2.1.0`)
+## 5. أفكار مستقبلية مقترحة (لما بعد `v2.1.1`)
 - **تنفيذ تلقائي لاختيار `.vsconfig` في VS Installer عند الاستعادة:** تشغيل `vs_installer.exe modify --config visual_studio.vsconfig` اختيارياً بنقرة واحدة عند غياب Workloads Visual Studio على الجهاز الجديد.
 - **تكامل تنفيذ `wsl --export` / `wsl --import` التلقائي:** خيار تفاعلي داخل معالج التغليف والاستعادة لتصدير واستيراد توزيعات `WSL2` مباشرةً مع خطة استعادة `Docker Desktop`.
 - **دعم التزامن عبر الشبكة المحلية أو التخزين السحابي (`LAN / Cloud Vault Sync`):** إمكانية نقل حزم `.clonebox` ومجلدات المثبّت مباشرةً عبر الشبكة المحلية (`LAN Transfer`) أو مزامنة الفهرس مع مخازن سحابية مشفّرة.

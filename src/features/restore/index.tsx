@@ -828,38 +828,68 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
     }
   };
 
+  const buildRestoreResumeState = useCallback((): UacResumeState | undefined => {
+    if (!packagePath) return undefined;
+    return {
+      route: '/restore',
+      restoreWizard: {
+        packagePath,
+        ...(packagePassword ? { packagePassword } : {}),
+        currentStep,
+        mode,
+        selectedAppIds,
+        includeRuntime,
+        includeCache,
+        selectedMemorySubkeys,
+        heavyDirOverrides,
+        installRootOverrides,
+        memoryDirOverrides,
+        linkRelocatedPaths,
+        conflictPolicy,
+        updateEnv,
+        rebuildShortcuts,
+        autoRunPreflight: currentStep === 3,
+        archiveCleanupMode,
+        createSystemRestorePoint,
+        backupEnvBeforeRestore,
+        ...(mode === 'custom' && Object.keys(appLayerSelections).length > 0
+          ? { appLayerSelections }
+          : {}),
+      },
+    };
+  }, [
+    packagePath,
+    packagePassword,
+    currentStep,
+    mode,
+    selectedAppIds,
+    includeRuntime,
+    includeCache,
+    selectedMemorySubkeys,
+    heavyDirOverrides,
+    installRootOverrides,
+    memoryDirOverrides,
+    linkRelocatedPaths,
+    conflictPolicy,
+    updateEnv,
+    rebuildShortcuts,
+    archiveCleanupMode,
+    createSystemRestorePoint,
+    backupEnvBeforeRestore,
+    appLayerSelections,
+  ]);
+
+  // Register live Restore Wizard state so clicking the top-bar Admin button preserves everything
+  useEffect(() => {
+    const register = useJobStore.getState().registerUacResumeProvider;
+    if (typeof register !== 'function') return;
+    return register(() => buildRestoreResumeState() ?? { route: '/restore' });
+  }, [buildRestoreResumeState]);
+
   const handleElevateAdmin = async () => {
     const state = useJobStore.getState();
     const args = !standaloneSfxMode && packagePath ? [packagePath] : [];
-    const resumeState: UacResumeState | undefined = packagePath
-      ? {
-          route: '/restore',
-          restoreWizard: {
-            packagePath,
-            ...(packagePassword ? { packagePassword } : {}),
-            currentStep,
-            mode,
-            selectedAppIds,
-            includeRuntime,
-            includeCache,
-            selectedMemorySubkeys,
-            heavyDirOverrides,
-            installRootOverrides,
-            memoryDirOverrides,
-            linkRelocatedPaths,
-            conflictPolicy,
-            updateEnv,
-            rebuildShortcuts,
-            autoRunPreflight: currentStep === 3,
-            archiveCleanupMode,
-            createSystemRestorePoint,
-            backupEnvBeforeRestore,
-            ...(mode === 'custom' && Object.keys(appLayerSelections).length > 0
-              ? { appLayerSelections }
-              : {}),
-          },
-        }
-      : undefined;
+    const resumeState = buildRestoreResumeState();
 
     if (state.activeJob || state.packSession?.inProgress || state.restoreSession?.inProgress) {
       state.requestAdminElevation(args, resumeState);

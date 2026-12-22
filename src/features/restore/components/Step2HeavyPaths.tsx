@@ -74,6 +74,130 @@ function getAppIconSrc(iconBase64?: string): string | null {
   return `data:image/png;base64,${trimmed}`;
 }
 
+function normalizePathCompare(raw?: string | null): string {
+  if (!raw) return '';
+  return raw.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+}
+
+const RECIPE_HEAVY_PREFIX_MAP: Array<[string, string]> = [
+  ['flutter_', 'flutter'],
+  ['android_studio_', 'android_studio'],
+  ['android_sdk_', 'android_sdk'],
+  ['android_avd', 'android_sdk'],
+  ['gradle_home', 'android_sdk'],
+  ['pub_cache', 'flutter'],
+  ['fvm_', 'flutter'],
+  ['npm_', 'node_nodered'],
+  ['pnpm_', 'node_nodered'],
+  ['nodered_', 'node_nodered'],
+  ['pip_', 'python'],
+  ['uv_', 'python'],
+  ['python_', 'python'],
+  ['cargo_', 'rust_cargo'],
+  ['rustup_', 'rust_cargo'],
+  ['vscode_', 'vscode'],
+  ['dotfile_', 'dev_dotfiles'],
+  ['dotnet_', 'dotnet'],
+  ['nuget_', 'dotnet'],
+  ['java_', 'java_jdk'],
+  ['jdk_', 'java_jdk'],
+  ['maven_', 'java_jdk'],
+  ['go_', 'golang'],
+  ['gopath', 'golang'],
+  ['goroot', 'golang'],
+  ['php_', 'php_web'],
+  ['composer_', 'php_web'],
+  ['docker_', 'docker'],
+  ['cpp_', 'cpp_toolchain'],
+  ['mingw_', 'cpp_toolchain'],
+  ['msys', 'cpp_toolchain'],
+  ['vcpkg_', 'cpp_toolchain'],
+  ['vs_', 'visual_studio'],
+  ['jetbrains_', 'jetbrains'],
+  ['git_cli_', 'git_cli'],
+  ['git_ssh_', 'git_cli'],
+  ['gh_cli_', 'git_cli'],
+  ['cursor_', 'cursor_ide'],
+  ['ruby_', 'ruby'],
+  ['pg_data_', 'databases'],
+  ['pgadmin_', 'databases'],
+  ['unity_', 'gamedev'],
+  ['godot_', 'gamedev'],
+  ['unreal_', 'gamedev'],
+];
+
+function inferHeavyDirOwnerAppId(
+  dir: HeavyDirInfo,
+  apps: Array<{
+    id: string;
+    recipeId?: string;
+    originalInstallLocation?: string;
+    memoryPaths?: MemorySubItem[];
+  }>
+): string | null {
+  const dirIdLower = dir.id.toLowerCase();
+  const dirPathNorm = normalizePathCompare(dir.path);
+
+  // 1. Exact `<appId>_install` match
+  for (const app of apps) {
+    if (dirIdLower === `${app.id.toLowerCase()}_install`) {
+      return app.id;
+    }
+  }
+
+  // 2. Longest `<appId>_` or `<recipeId>_` prefix match
+  const candidates: Array<{ prefix: string; appId: string }> = [];
+  for (const app of apps) {
+    candidates.push({ prefix: `${app.id.toLowerCase()}_`, appId: app.id });
+    if (app.recipeId) {
+      candidates.push({ prefix: `${app.recipeId.toLowerCase()}_`, appId: app.id });
+    }
+  }
+  candidates.sort((a, b) => b.prefix.length - a.prefix.length);
+  for (const c of candidates) {
+    if (dirIdLower.startsWith(c.prefix)) {
+      return c.appId;
+    }
+  }
+
+  // 3. Known built-in recipe heavy-dir prefixes
+  for (const [prefix, recipeId] of RECIPE_HEAVY_PREFIX_MAP) {
+    if (dirIdLower.startsWith(prefix)) {
+      const owner = apps.find(
+        (a) =>
+          (a.recipeId && a.recipeId.toLowerCase() === recipeId) ||
+          a.id.toLowerCase() === recipeId
+      );
+      if (owner) return owner.id;
+    }
+  }
+
+  // 4. Path matches an app's memoryPaths or resides inside its originalInstallLocation
+  if (dirPathNorm) {
+    for (const app of apps) {
+      if (app.memoryPaths?.some((m) => normalizePathCompare(m.path) === dirPathNorm)) {
+        return app.id;
+      }
+    }
+    for (const app of apps) {
+      const origNorm = normalizePathCompare(app.originalInstallLocation);
+      if (origNorm && (dirPathNorm === origNorm || dirPathNorm.startsWith(`${origNorm}\\`))) {
+        return app.id;
+      }
+    }
+  }
+
+  return null;
+}
+
+function isDirAlreadyInMemoryPaths(
+  dir: HeavyDirInfo,
+  memoryPaths: Set<string>
+): boolean {
+  const norm = normalizePathCompare(dir.path);
+  return Boolean(norm && memoryPaths.has(norm));
+}
+
 export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
   language,
   inspection,
@@ -153,79 +277,6 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
     return map;
   }, [inspection.blocks]);
 
-  const filteredHeavyDirs = useMemo(() => {
-    const allDirs = manifest?.heavyDirs ?? [];
-    if (!mode || mode === 'full' || mode === 'cache_merge') return allDirs;
-    if (mode === 'memory_only') return [];
-
-    const selectedSet = new Set(selectedAppIds);
-    const cacheBlocks = inspection.blocks.filter((b) => b.layer === 'cache');
-    const anyCacheSelected = selectedAppIds.some(
-      (id) => appLayerSelections?.[id]?.includeCache ?? includeCache
-    );
-    if (!anyCacheSelected) return [];
-
-    return allDirs.filter((dir) => {
-      const matchingBlocks = cacheBlocks.filter(
-        (b) => b.subkey === dir.id || b.key.includes(dir.id)
-      );
-      if (matchingBlocks.length === 0) return true;
-      return matchingBlocks.some(
-        (b) =>
-          selectedSet.has(b.appId) &&
-          (appLayerSelections?.[b.appId]?.includeCache ?? includeCache)
-      );
-    });
-  }, [manifest?.heavyDirs, mode, selectedAppIds, inspection.blocks, appLayerSelections, includeCache]);
-
-  const groupedHeavyDirs = useMemo(() => {
-    const groups: Record<RelocationSafety, HeavyDirInfo[]> = {
-      relocatable: [],
-      relocatable_with_remap: [],
-      pinned: [],
-    };
-    for (const dir of filteredHeavyDirs) {
-      groups[dir.safety].push(dir);
-    }
-    return groups;
-  }, [filteredHeavyDirs]);
-
-  const envPreviewRows = useMemo(() => {
-    if (!manifest) return [];
-    const baseRows = manifest.envVars.map((env) => {
-      const { remapped, changed } = computeRemappedEnvValue(
-        env,
-        manifest.heavyDirs,
-        heavyDirOverrides,
-        installRootOverrides
-      );
-      return { env, remapped, changed, synthesized: false };
-    });
-
-    const existingUpper = new Set(manifest.envVars.map((e) => e.name.toUpperCase()));
-    for (const dir of manifest.heavyDirs) {
-      if (!dir.envVarName || !dir.envVarName.trim()) continue;
-      const override = heavyDirOverrides[dir.id]?.trim();
-      if (!override) continue;
-      if (existingUpper.has(dir.envVarName.toUpperCase())) continue;
-      existingUpper.add(dir.envVarName.toUpperCase());
-      baseRows.push({
-        env: {
-          scope: 'user',
-          name: dir.envVarName,
-          value: dir.path,
-          isPathList: false,
-          matchedTokens: [],
-        },
-        remapped: override,
-        changed: override !== dir.path,
-        synthesized: true,
-      });
-    }
-
-    return baseRows;
-  }, [manifest, heavyDirOverrides, installRootOverrides]);
-
   const memorySubdirRows = useMemo(() => {
     if (!manifest) return [];
     const rows: Array<{
@@ -275,6 +326,194 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
     return rows;
   }, [manifest, selectedAppIds, inspection.blocks, mode, selectedMemorySubkeys]);
 
+  const filteredHeavyDirs = useMemo(() => {
+    const allDirs = manifest?.heavyDirs ?? [];
+    const allApps = manifest?.apps ?? [];
+    if (allDirs.length === 0) return [];
+    if (mode === 'memory_only') return [];
+
+    const selectedSet = new Set(selectedAppIds);
+    const allAppsSelected =
+      allApps.length === 0 || allApps.every((a) => selectedSet.has(a.id));
+
+    if (!mode || mode === 'full') {
+      if (allAppsSelected) return allDirs;
+      return allDirs.filter((dir) => {
+        const ownerId = inferHeavyDirOwnerAppId(dir, allApps);
+        return ownerId ? selectedSet.has(ownerId) : false;
+      });
+    }
+
+    const cacheBlocks = inspection.blocks.filter((b) => b.layer === 'cache');
+    const selectedCacheApps = new Set(
+      selectedAppIds.filter((id) =>
+        mode === 'cache_merge'
+          ? true
+          : (appLayerSelections?.[id]?.includeCache ?? includeCache)
+      )
+    );
+    const selectedRuntimeApps = new Set(
+      mode === 'cache_merge'
+        ? []
+        : selectedAppIds.filter(
+            (id) => appLayerSelections?.[id]?.includeRuntime ?? includeRuntime
+          )
+    );
+
+    if (selectedCacheApps.size === 0 && selectedRuntimeApps.size === 0) {
+      return [];
+    }
+
+    const shownMemoryNorms = new Set(
+      memorySubdirRows.map((r) => normalizePathCompare(r.item.path)).filter(Boolean)
+    );
+
+    return allDirs.filter((dir) => {
+      const dirIdLower = dir.id.toLowerCase();
+
+      // 1. `<appId>_install` relocation entry -> show ONLY when that app's Runtime is restored
+      const installOwner = allApps.find((a) => dirIdLower === `${a.id.toLowerCase()}_install`);
+      if (installOwner) {
+        return selectedRuntimeApps.has(installOwner.id);
+      }
+
+      // 2. Explicit cache block match -> show ONLY when a matched block's app restores Cache
+      const matchingBlocks = cacheBlocks.filter(
+        (b) => b.subkey === dir.id || b.key.includes(dir.id)
+      );
+      if (matchingBlocks.length > 0) {
+        return matchingBlocks.some((b) => selectedCacheApps.has(b.appId));
+      }
+
+      // 3. Avoid duplicating a path that is already editable in Memory overrides above
+      if (mode === 'custom' && isDirAlreadyInMemoryPaths(dir, shownMemoryNorms)) {
+        return false;
+      }
+
+      // 4. Infer owner app from id prefix / recipe map / install location / memoryPaths
+      const ownerId = inferHeavyDirOwnerAppId(dir, allApps);
+      if (ownerId) {
+        if (!selectedSet.has(ownerId)) return false;
+        const ownerApp = allApps.find((a) => a.id === ownerId);
+        const isMemoryOnlyPathForOwner =
+          Boolean(ownerApp?.memoryPaths?.some((m) => normalizePathCompare(m.path) === normalizePathCompare(dir.path)));
+        if (isMemoryOnlyPathForOwner) {
+          return false;
+        }
+        return selectedCacheApps.has(ownerId) || selectedRuntimeApps.has(ownerId);
+      }
+
+      // 5. Fallback: strictly hide unowned heavy dirs in non-full modes (fixes leaking all 17 dirs!)
+      return false;
+    });
+  }, [
+    manifest?.heavyDirs,
+    manifest?.apps,
+    mode,
+    selectedAppIds,
+    inspection.blocks,
+    appLayerSelections,
+    includeCache,
+    includeRuntime,
+    memorySubdirRows,
+  ]);
+
+  const groupedHeavyDirs = useMemo(() => {
+    const groups: Record<RelocationSafety, HeavyDirInfo[]> = {
+      relocatable: [],
+      relocatable_with_remap: [],
+      pinned: [],
+    };
+    for (const dir of filteredHeavyDirs) {
+      groups[dir.safety].push(dir);
+    }
+    return groups;
+  }, [filteredHeavyDirs]);
+
+  const envPreviewRows = useMemo(() => {
+    if (!manifest) return [];
+    const selectedSet = new Set(selectedAppIds);
+    const allAppsSelected =
+      manifest.apps.length === 0 || manifest.apps.every((a) => selectedSet.has(a.id));
+    const activeEnvNames = new Set(
+      filteredHeavyDirs
+        .map((d) => d.envVarName?.trim().toUpperCase())
+        .filter((n): n is string => Boolean(n))
+    );
+    const activePathNorms = new Set<string>();
+    for (const d of filteredHeavyDirs) {
+      const n = normalizePathCompare(d.path);
+      if (n) activePathNorms.add(n);
+    }
+    for (const r of memorySubdirRows) {
+      const n = normalizePathCompare(r.item.path);
+      if (n) activePathNorms.add(n);
+    }
+    for (const app of manifest.apps) {
+      if (!selectedSet.has(app.id)) continue;
+      if (mode === 'custom' && !(appLayerSelections?.[app.id]?.includeRuntime ?? includeRuntime)) {
+        continue;
+      }
+      const n = normalizePathCompare(app.originalInstallLocation);
+      if (n) activePathNorms.add(n);
+    }
+
+    const baseEnvSource =
+      (!mode || mode === 'full') && allAppsSelected
+        ? manifest.envVars
+        : manifest.envVars.filter((env) => {
+            if (activeEnvNames.has(env.name.trim().toUpperCase())) return true;
+            const valLower = env.value.replace(/\//g, '\\').toLowerCase();
+            for (const p of activePathNorms) {
+              if (valLower.includes(p)) return true;
+            }
+            return false;
+          });
+
+    const baseRows = baseEnvSource.map((env) => {
+      const { remapped, changed } = computeRemappedEnvValue(
+        env,
+        manifest.heavyDirs,
+        heavyDirOverrides,
+        installRootOverrides
+      );
+      return { env, remapped, changed, synthesized: false };
+    });
+
+    const existingUpper = new Set(baseEnvSource.map((e) => e.name.toUpperCase()));
+    for (const dir of filteredHeavyDirs) {
+      if (!dir.envVarName || !dir.envVarName.trim()) continue;
+      const override = heavyDirOverrides[dir.id]?.trim();
+      if (!override) continue;
+      if (existingUpper.has(dir.envVarName.toUpperCase())) continue;
+      existingUpper.add(dir.envVarName.toUpperCase());
+      baseRows.push({
+        env: {
+          scope: 'user',
+          name: dir.envVarName,
+          value: dir.path,
+          isPathList: false,
+          matchedTokens: [],
+        },
+        remapped: override,
+        changed: override !== dir.path,
+        synthesized: true,
+      });
+    }
+
+    return baseRows;
+  }, [
+    manifest,
+    mode,
+    selectedAppIds,
+    appLayerSelections,
+    includeRuntime,
+    filteredHeavyDirs,
+    memorySubdirRows,
+    heavyDirOverrides,
+    installRootOverrides,
+  ]);
+
   const browseDirectory = async (currentPath: string, onPick: (picked: string) => void) => {
     try {
       const selected = await openDialog({
@@ -317,7 +556,7 @@ export const Step2HeavyPaths: React.FC<Step2HeavyPathsProps> = ({
   if (!manifest) return null;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 pb-24">
       {/* Header & Available Drives Strip + Quick Relocate */}
       <Card className="space-y-3">
         <div>

@@ -9,11 +9,11 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/Version-v2.1.0-00A0FF?style=flat-square" alt="Version v2.1.0" />
+    <img src="https://img.shields.io/badge/Version-v2.1.1-00A0FF?style=flat-square" alt="Version v2.1.1" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-00A0FF?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Core-Tauri%20v2%20%2B%20Rust-0E284D?style=flat-square&logo=rust" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/UI-React%2019%20%2B%20TanStack-00A0FF?style=flat-square&logo=react" alt="React 19 + TanStack" />
-    <img src="https://img.shields.io/badge/Tests-58%20Vitest%20%2B%20155%20Rust%20Pass-10B981?style=flat-square" alt="58 Vitest + 155 Rust Tests Passing" />
+    <img src="https://img.shields.io/badge/Tests-61%20Vitest%20%2B%20155%20Rust%20Pass-10B981?style=flat-square" alt="61 Vitest + 155 Rust Tests Passing" />
     <img src="https://img.shields.io/badge/Docs-DOCUMENTATION.md-10B981?style=flat-square" alt="Documentation" />
   </p>
 
@@ -146,7 +146,12 @@
 
 > للتفاصيل المعمارية الكاملة ومواصفات الصيغة الثنائية وجدول الـ 59 أمر IPC راجع [**DOCUMENTATION.md**](DOCUMENTATION.md).
 
-> **سجل الاختبارات المُتحقَّق منها في `v2.1.0`:** **`213`** اختباراً ناجحاً بصفر أخطاء وصفر تحذيرات (`58` اختبار Vitest عبر `11` ملفاً + `155` اختبار Rust = `145` اختبار وحدة في `clonebox_lib` + `1` اختبار `clonebox` + `9` محاكاة E2E معزولة في `simulation_e2e`) مع اجتياز `npx tsc --noEmit` و`npm run build` و`cargo test --offline`.
+- **تحسينات `v2.1.1`:**
+  - **إصلاح فلترة المسارات في الخطوة 2 من الاستعادة (`Step2HeavyPaths.tsx`):** إخفاء المجلدات الثقيلة ومتغيرات البيئة غير المرتبطة بالبرامج أو الطبقات المختارة في الأوضاع غير الكاملة (`custom` / `cache_merge` / `memory_only`) مع منع تكرار مسارات الذاكرة وإضافة هامش سفلي `pb-24`.
+  - **أيقونات العلامات الرسمية الخفيفة لكل الـ 21 بيئة تطوير (`devStackIcons.tsx`):** أيقونات SVG ملونة مدمجة محلياً في `DevStacksGrid` و`DevStackDetailsModal` بدون أي تحميل خارجي.
+  - **استئناف تلقائي شامل عند التحويل لصلاحيات المسؤول (`UAC`):** ربط زر «صلاحيات المسؤول» في الشريط العلوي (`AppShell.tsx`) بمرجع `uacResumeProvider` في `useJobStore.ts` لحفظ كامل حالة معالج الاستعادة/التغليف/المستكشف/ناقل الأقراص وموضع التمرير واستعادتها تلقائياً بعد إعادة التشغيل كمسؤول.
+
+> **سجل الاختبارات المُتحقَّق منها في `v2.1.1`:** **`216`** اختباراً ناجحاً بصفر أخطاء وصفر تحذيرات (`61` اختبار Vitest عبر `11` ملفاً + `155` اختبار Rust = `145` اختبار وحدة في `clonebox_lib` + `1` اختبار `clonebox` + `9` محاكاة E2E معزولة في `simulation_e2e`) مع اجتياز `npx tsc --noEmit` و`npm run build`.
 
 ---
 
