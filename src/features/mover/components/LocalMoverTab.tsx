@@ -41,6 +41,8 @@ import type {
   MoveLocalResult,
   MoveStrategy,
 } from '@/types/clonebox';
+import { DevStackIcon } from '@/features/explorer/devStackIcons';
+import { AppIconBadge } from './AppIconBadge';
 import { BidiBytes, BidiDuration, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
 import {
   extractDriveLetter,
@@ -669,13 +671,16 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                               : 'border-[var(--surface-border,#DDE7F3)] hover:border-[var(--color-primary,#00A0FF)]/50 bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40'
                           }`}
                         >
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
-                              {app.name}
-                            </p>
-                            <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate selectable-text">
-                              {app.installLocation}
-                            </p>
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <AppIconBadge iconBase64={app.iconBase64} name={app.name} />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
+                                {app.name}
+                              </p>
+                              <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate selectable-text">
+                                {app.installLocation}
+                              </p>
+                            </div>
                           </div>
                           <Badge variant="neutral" className="text-[10px] shrink-0 tabular-nums">
                             <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
@@ -723,9 +728,17 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
-                              {stack.name} • {dir.label}
-                            </span>
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <div className="w-7 h-7 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center p-1 shrink-0">
+                                <DevStackIcon
+                                  iconKey={stack.iconKey || stack.recipeId}
+                                  className="w-5 h-5"
+                                />
+                              </div>
+                              <span className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
+                                {stack.name} • {dir.label}
+                              </span>
+                            </div>
                             <Badge variant="primary" className="text-[10px] shrink-0 tabular-nums">
                               <BidiBytes bytes={dir.sizeBytes} lang={language} />
                             </Badge>

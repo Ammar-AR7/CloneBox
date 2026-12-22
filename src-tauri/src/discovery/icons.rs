@@ -465,7 +465,7 @@ fn extract_via_png_file(path: &Path) -> Option<String> {
         return None;
     }
     let raw = std::fs::read(path).ok()?;
-    if raw.len() <= 256 * 1024 && raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if raw.len() <= 512 * 1024 && raw.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(format!(
             "data:image/png;base64,{}",
             BASE64_STANDARD.encode(&raw)

@@ -35,6 +35,7 @@ import type {
   PurgeConfig,
   PurgeResult,
 } from '@/types/clonebox';
+import { AppIconBadge } from './AppIconBadge';
 import { BidiBytes } from '@/shared/utils/format';
 import { formatBytes } from '../utils/format';
 import {
@@ -748,6 +749,7 @@ export const CleanPurgeTab: React.FC = () => {
                         isProtectedLocked ? 'cursor-not-allowed opacity-90' : ''
                       }`}
                     >
+                      <AppIconBadge iconBase64={app.iconBase64} name={app.name} />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                           <p className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">

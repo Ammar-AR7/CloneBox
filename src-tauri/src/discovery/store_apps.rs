@@ -194,16 +194,71 @@ pub fn resolve_display_name_and_logo_from_manifest(
         .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("ms-resource:"))
         .unwrap_or(fallback);
 
-    let raw_logo = extract_tag_inner(props_slice, "Logo")
+    let mut logo_candidates: Vec<String> = Vec::new();
+    // Prefer VisualElements Square44x44Logo (clean app icon, often unplated),
+    // then Properties/Logo (StoreLogo), then Square150x150Logo — mirroring NetLock's MSIX resolver.
+    if let Some(ve_idx) = xml
+        .find("<uap:VisualElements")
+        .or_else(|| xml.find("<VisualElements"))
+    {
+        let ve_slice = &xml[ve_idx..];
+        let tag_end = ve_slice.find('>').unwrap_or(ve_slice.len());
+        let ve_tag = &ve_slice[..tag_end];
+        if let Some(sq44) = extract_xml_attr(ve_tag, "Square44x44Logo") {
+            logo_candidates.push(unescape_xml_entities(sq44));
+        }
+    }
+    if let Some(raw_logo) = extract_tag_inner(props_slice, "Logo")
         .map(unescape_xml_entities)
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+    {
+        logo_candidates.push(raw_logo);
+    }
+    if let Some(ve_idx) = xml
+        .find("<uap:VisualElements")
+        .or_else(|| xml.find("<VisualElements"))
+    {
+        let ve_slice = &xml[ve_idx..];
+        let tag_end = ve_slice.find('>').unwrap_or(ve_slice.len());
+        let ve_tag = &ve_slice[..tag_end];
+        if let Some(sq150) = extract_xml_attr(ve_tag, "Square150x150Logo") {
+            logo_candidates.push(unescape_xml_entities(sq150));
+        }
+    }
 
-    let logo_path = raw_logo
-        .and_then(|rel| resolve_logo_asset_variant(install_location, &rel))
+    let logo_path = logo_candidates
+        .into_iter()
+        .find_map(|rel| resolve_logo_asset_variant(install_location, &rel))
         .map(|p| p.to_string_lossy().to_string());
 
     (display_name, logo_path)
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')?;
+    let val = tag[start..start + end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn is_safe_relative_package_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(':') || trimmed.starts_with('\\') || trimmed.starts_with('/') {
+        return false;
+    }
+    let norm = trimmed.replace('/', "\\");
+    Path::new(&norm).components().all(|c| match c {
+        std::path::Component::Normal(_) | std::path::Component::CurDir => true,
+        std::path::Component::ParentDir
+        | std::path::Component::RootDir
+        | std::path::Component::Prefix(_) => false,
+    })
 }
 
 fn extract_tag_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
@@ -243,6 +298,9 @@ fn unescape_xml_entities(input: &str) -> String {
 }
 
 fn resolve_logo_asset_variant(install_location: &Path, raw_rel: &str) -> Option<PathBuf> {
+    if !is_safe_relative_package_path(raw_rel) {
+        return None;
+    }
     let rel_norm = raw_rel.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
     let exact = install_location.join(&rel_norm);
     if exact.is_file() {
@@ -252,22 +310,11 @@ fn resolve_logo_asset_variant(install_location: &Path, raw_rel: &str) -> Option<
     let parent = exact.parent()?;
     let stem = exact.file_stem()?.to_str()?.to_ascii_lowercase();
     let ext = exact.extension()?.to_str()?.to_ascii_lowercase();
-    if !parent.is_dir() {
+    if stem.is_empty() || !parent.is_dir() {
         return None;
     }
 
-    let preferred_suffixes = [
-        ".targetsize-48",
-        ".targetsize-64",
-        ".targetsize-96",
-        ".scale-200",
-        ".scale-150",
-        ".scale-125",
-        ".scale-100",
-        ".scale-400",
-    ];
-
-    let mut best: Option<(usize, PathBuf)> = None;
+    let mut best: Option<(i32, PathBuf)> = None;
     let Ok(rd) = std::fs::read_dir(parent) else {
         return None;
     };
@@ -281,17 +328,33 @@ fn resolve_logo_asset_variant(install_location: &Path, raw_rel: &str) -> Option<
             continue;
         }
         let rest = &fname_lc[stem.len()..fname_lc.len() - ext.len() - 1];
-        if !rest.is_empty() && !rest.starts_with('.') {
+        if !rest.is_empty()
+            && !rest.starts_with('.')
+            && !rest.starts_with('_')
+            && !rest.starts_with('-')
+        {
             continue;
         }
-        let score = preferred_suffixes
-            .iter()
-            .position(|&s| rest.contains(s))
-            .unwrap_or(preferred_suffixes.len() + 1);
-        match &best {
-            None => best = Some((score, p)),
-            Some((best_score, _)) if score < *best_score => best = Some((score, p)),
-            _ => {}
+        // Score mirroring NetLock's MSIX resolver, preferring unplated targetsize-48 / scale-200 icons.
+        let score = if fname_lc.contains("altform-unplated_targetsize-48")
+            || fname_lc.contains("altform-lightunplated_targetsize-48")
+        {
+            5
+        } else if fname_lc.contains("targetsize-48") || fname_lc.contains("scale-200") {
+            4
+        } else if fname_lc.contains("targetsize-64")
+            || fname_lc.contains("targetsize-96")
+            || fname_lc.contains("scale-150")
+            || fname_lc.contains("scale-125")
+        {
+            3
+        } else if fname_lc.contains("scale-100") || fname_lc.contains("scale-400") {
+            2
+        } else {
+            1
+        };
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, p));
         }
     }
 
@@ -649,7 +712,10 @@ pub fn store_apps_to_installed_apps(entries: &[StoreAppEntry]) -> Vec<InstalledA
                 publisher: entry.publisher.clone(),
                 install_location: entry.install_location.clone(),
                 display_icon: entry.logo_path.clone().unwrap_or_default(),
-                icon_base64: None,
+                icon_base64: entry
+                    .logo_path
+                    .as_deref()
+                    .and_then(|p| super::icons::extract_icon_base64(p, &entry.install_location)),
                 uninstall_string: None,
                 estimated_size_bytes,
                 install_date: None,

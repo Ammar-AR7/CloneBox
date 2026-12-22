@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const CATALOG_CACHE_FORMAT_VERSION: u32 = 2;
+pub const CATALOG_CACHE_FORMAT_VERSION: u32 = 3;
 pub const FOOTPRINT_CACHE_FORMAT_VERSION: u32 = 2;
 pub const FOOTPRINT_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
 
