@@ -380,6 +380,45 @@ function UpdateCheckerBridge({ isSfxInstaller }: { isSfxInstaller: boolean }) {
     };
   }, [isSfxInstaller]);
 
+  // Auto-launch queued update installer as soon as active pack/restore/move/purge job finishes
+  const pendingUpdateInstallerPath = useJobStore((s) => s.pendingUpdateInstallerPath);
+  const activeJob = useJobStore((s) => s.activeJob);
+  const packInProgress = useJobStore((s) => Boolean(s.packSession?.inProgress));
+  const restoreInProgress = useJobStore((s) => Boolean(s.restoreSession?.inProgress));
+
+  useEffect(() => {
+    if (isSfxInstaller || !pendingUpdateInstallerPath) return;
+    const busy =
+      packInProgress ||
+      restoreInProgress ||
+      Boolean(activeJob && !activeJob.done && !activeJob.cancelled && !activeJob.error);
+    if (busy) return;
+
+    const filePath = pendingUpdateInstallerPath;
+    const store = useJobStore.getState();
+    store.setPendingUpdateInstallerPath(null);
+    const isAr = useUIStore.getState().language === 'ar';
+    store.addToast({
+      title: isAr ? 'انتهت العملية — جاري تثبيت التحديث' : 'Task Finished — Installing Update',
+      description: isAr
+        ? 'سيتم إغلاق CloneBox وتشغيل ملف التثبيت تلقائياً.'
+        : 'CloneBox will close and launch the installer automatically.',
+      variant: 'info',
+    });
+
+    const timer = window.setTimeout(() => {
+      void cloneboxApi.launchUpdateInstallerAndExit({ filePath }).catch((err) => {
+        useJobStore.getState().addToast({
+          title: isAr ? 'تعذر تشغيل المثبّت' : 'Failed to Launch Installer',
+          description: err instanceof Error ? err.message : String(err),
+          variant: 'danger',
+        });
+      });
+    }, 600);
+
+    return () => window.clearTimeout(timer);
+  }, [isSfxInstaller, pendingUpdateInstallerPath, activeJob, packInProgress, restoreInProgress]);
+
   return null;
 }
 

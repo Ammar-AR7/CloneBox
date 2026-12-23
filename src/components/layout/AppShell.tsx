@@ -20,7 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { useUIStore, isDarkTheme } from '@/core/store/useUIStore';
-import { getRouteForJobType, useJobStore } from '@/core/store/useJobStore';
+import { getRouteForJobType, isCloneBoxJobBusy, useJobStore } from '@/core/store/useJobStore';
 import { APP_VERSION, getTranslations } from '@/core/i18n/translations';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { Button, Modal } from '@/shared/ui';
@@ -196,17 +196,36 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       try {
         const dl = await cloneboxApi.downloadUpdateInstaller({
           asset: availableUpdate.preferredAsset,
-          launch: true,
+          launch: false,
         });
-        addToast({
-          title: isRtl ? 'تم تحميل التحديث بنجاح' : 'Update Downloaded',
-          description: dl.verifiedSha256
-            ? isRtl
-              ? `تم التحقق من البصمة SHA-256: ${dl.filePath}`
-              : `SHA-256 verified: ${dl.filePath}`
-            : dl.filePath,
-          variant: 'success',
-        });
+        const jobState = useJobStore.getState();
+        if (isCloneBoxJobBusy(jobState)) {
+          jobState.setPendingUpdateInstallerPath(dl.filePath);
+          addToast({
+            title: isRtl
+              ? 'تم تحميل التحديث — بانتظار انتهاء العملية الحالية'
+              : 'Update Downloaded — Waiting for Active Task',
+            description: isRtl
+              ? 'سيتم تشغيل ملف التثبيت وإغلاق CloneBox تلقائياً فور انتهاء التغليف أو الفك أو الحذف.'
+              : 'The installer will launch and close CloneBox automatically once the current task finishes.',
+            variant: 'warning',
+          });
+        } else {
+          addToast({
+            title: isRtl
+              ? 'تم تحميل التحديث — جاري التشغيل'
+              : 'Update Downloaded — Launching Installer',
+            description: dl.verifiedSha256
+              ? isRtl
+                ? `تم التحقق من SHA-256 وسيتم إغلاق البرنامج للتحديث: ${dl.filePath}`
+                : `SHA-256 verified. Closing CloneBox to update: ${dl.filePath}`
+              : dl.filePath,
+            variant: 'success',
+          });
+          if (typeof cloneboxApi.launchUpdateInstallerAndExit === 'function') {
+            await cloneboxApi.launchUpdateInstallerAndExit({ filePath: dl.filePath });
+          }
+        }
       } catch (err) {
         addToast({
           title: t.common.error,

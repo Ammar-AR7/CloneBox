@@ -320,6 +320,11 @@ export const cloneboxApi = {
       launch: params.launch ?? true,
     }),
 
+  launchUpdateInstallerAndExit: (params: { filePath: string }): Promise<void> =>
+    safeInvoke<void>('launch_update_installer_and_exit', {
+      filePath: params.filePath,
+    }),
+
   runStoreInstallCommand: (params: {
     appId: string;
     packageName?: string;

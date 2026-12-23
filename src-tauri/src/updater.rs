@@ -1,8 +1,9 @@
 //! CloneBox Safe In-App Update Checker & Verified Installer Downloader.
 //!
-//! Offline-safe with ZERO extra crates: uses Windows' built-in `curl.exe` (schannel TLS)
-//! inside a hidden console window (`CREATE_NO_WINDOW`) to query GitHub Releases, verify
-//! optional SHA-256 digests, and optionally launch the downloaded installer.
+//! Offline-safe with ZERO extra crates: uses Windows' built-in in-process **WinHTTP** API
+//! (`Win32_Networking_WinHttp`) directly inside `clonebox.exe` (no external `curl.exe` process
+//! that firewalls can block independently), verifies optional SHA-256 digests, and launches
+//! the downloaded installer detached after exiting CloneBox cleanly.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -363,26 +364,189 @@ fn offline_error_result(current_version: &str, err_msg: String) -> UpdateCheckRe
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn curl_binary() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "curl.exe"
-    } else {
-        "curl"
+    "curl"
+}
+
+#[cfg(target_os = "windows")]
+struct WinHttpHandle(*mut core::ffi::c_void);
+
+#[cfg(target_os = "windows")]
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Networking::WinHttp::WinHttpCloseHandle(self.0);
+            }
+        }
     }
 }
 
-fn apply_hidden_window(cmd: &mut std::process::Command) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+#[cfg(target_os = "windows")]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn parse_https_url(url: &str) -> Result<(String, u16, String, bool), String> {
+    let trimmed = url.trim();
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("Unsupported URL scheme: '{}'", trimmed));
+    };
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if host_port.is_empty() {
+        return Err(format!("Missing host in URL: '{}'", trimmed));
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = cmd;
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => {
+            let port_num = p
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid port in URL: '{}'", trimmed))?;
+            (h.to_string(), port_num)
+        }
+        None => (host_port.to_string(), if is_https { 443 } else { 80 }),
+    };
+    Ok((host, port, path.to_string(), is_https))
+}
+
+#[cfg(target_os = "windows")]
+fn winhttp_get_to_writer<W: std::io::Write>(
+    url: &str,
+    user_agent: &str,
+    extra_headers: Option<&str>,
+    timeout_ms: i32,
+    writer: &mut W,
+) -> Result<u64, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+        WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    let (host, port, path, is_https) = parse_https_url(url)?;
+    let ua_w = to_wide_null(user_agent);
+    let host_w = to_wide_null(&host);
+    let path_w = to_wide_null(&path);
+    let method_w = to_wide_null("GET");
+    let headers_w = extra_headers.map(to_wide_null);
+
+    unsafe {
+        let session_ptr = WinHttpOpen(
+            PCWSTR(ua_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session_ptr.is_null() {
+            return Err(format!(
+                "WinHttpOpen failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let session = WinHttpHandle(session_ptr);
+
+        let _ = WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        let _ = WinHttpSetOption(
+            Some(session.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(std::slice::from_raw_parts(
+                (&policy as *const u32).cast::<u8>(),
+                std::mem::size_of::<u32>(),
+            )),
+        );
+
+        let conn_ptr = WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0);
+        if conn_ptr.is_null() {
+            return Err(format!(
+                "WinHttpConnect({}) failed: {}",
+                host,
+                std::io::Error::last_os_error()
+            ));
+        }
+        let conn = WinHttpHandle(conn_ptr);
+
+        let flags = if is_https { WINHTTP_FLAG_SECURE } else { windows::Win32::Networking::WinHttp::WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let req_ptr = WinHttpOpenRequest(
+            conn.0,
+            PCWSTR(method_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        if req_ptr.is_null() {
+            return Err(format!(
+                "WinHttpOpenRequest failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let req = WinHttpHandle(req_ptr);
+
+        let header_slice = headers_w.as_deref().map(|h| &h[..h.len().saturating_sub(1)]);
+        WinHttpSendRequest(req.0, header_slice, None, 0, 0, 0)
+            .map_err(|e| format!("WinHttpSendRequest failed: {}", e))?;
+
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut())
+            .map_err(|e| format!("WinHttpReceiveResponse failed: {}", e))?;
+
+        let mut status_code: u32 = 0;
+        let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&mut status_code as *mut u32).cast()),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| format!("WinHttpQueryHeaders failed: {}", e))?;
+
+        if !(200..300).contains(&status_code) {
+            return Err(format!("GitHub returned HTTP {}", status_code));
+        }
+
+        let mut total: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let mut avail: u32 = 0;
+            WinHttpQueryDataAvailable(req.0, &mut avail)
+                .map_err(|e| format!("WinHttpQueryDataAvailable failed: {}", e))?;
+            if avail == 0 {
+                break;
+            }
+            let want = (avail as usize).min(buf.len()) as u32;
+            let mut read: u32 = 0;
+            WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read)
+                .map_err(|e| format!("WinHttpReadData failed: {}", e))?;
+            if read == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..read as usize])
+                .map_err(|e| format!("Failed writing response data: {}", e))?;
+            total += read as u64;
+        }
+        Ok(total)
     }
 }
+
+#[cfg(not(target_os = "windows"))]
+fn apply_hidden_window(_cmd: &mut std::process::Command) {}
 
 fn compute_file_sha256_hex(path: &Path) -> Result<String, String> {
     let mut file = File::open(path)
@@ -405,44 +569,62 @@ fn compute_file_sha256_hex(path: &Path) -> Result<String, String> {
 // Public Network / Download Functions
 // ---------------------------------------------------------------------------
 
-/// Checks GitHub Releases for a newer CloneBox version via built-in `curl.exe`.
+/// Checks GitHub Releases for a newer CloneBox version directly in-process via WinHTTP on Windows.
 /// Never panics: offline or API failures return `update_available: false` with `error`.
 pub fn check_for_updates(current_version: &str) -> UpdateCheckResult {
     let ua = format!("CloneBox/{}", current_version.trim());
-    let mut cmd = std::process::Command::new(curl_binary());
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "12",
-        "-H",
-        "Accept: application/vnd.github+json",
-        "-H",
-        &format!("User-Agent: {}", ua),
-        LATEST_RELEASE_API,
-    ]);
-    apply_hidden_window(&mut cmd);
 
-    let output = match cmd.output() {
-        Ok(out) => out,
-        Err(e) => {
-            return offline_error_result(
-                current_version,
-                format!("Failed to run {}: {}", curl_binary(), e),
-            );
+    #[cfg(target_os = "windows")]
+    let body = {
+        let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+        match winhttp_get_to_writer(
+            LATEST_RELEASE_API,
+            &ua,
+            Some("Accept: application/vnd.github+json\r\n"),
+            12_000,
+            &mut buf,
+        ) {
+            Ok(_) => String::from_utf8_lossy(&buf).into_owned(),
+            Err(e) => return offline_error_result(current_version, e),
         }
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let msg = if stderr.is_empty() {
-            format!("Update check failed (exit {:?})", output.status.code())
-        } else {
-            stderr
-        };
-        return offline_error_result(current_version, msg);
-    }
+    #[cfg(not(target_os = "windows"))]
+    let body = {
+        let mut cmd = std::process::Command::new(curl_binary());
+        cmd.args([
+            "-fsSL",
+            "--max-time",
+            "12",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            &format!("User-Agent: {}", ua),
+            LATEST_RELEASE_API,
+        ]);
+        apply_hidden_window(&mut cmd);
 
-    let body = String::from_utf8_lossy(&output.stdout);
+        let output = match cmd.output() {
+            Ok(out) => out,
+            Err(e) => {
+                return offline_error_result(
+                    current_version,
+                    format!("Failed to run {}: {}", curl_binary(), e),
+                );
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let msg = if stderr.is_empty() {
+                format!("Update check failed (exit {:?})", output.status.code())
+            } else {
+                stderr
+            };
+            return offline_error_result(current_version, msg);
+        }
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
     match parse_github_release_json(&body, current_version) {
         Ok(res) => res,
         Err(e) => offline_error_result(current_version, e),
@@ -450,8 +632,8 @@ pub fn check_for_updates(current_version: &str) -> UpdateCheckResult {
 }
 
 /// Validates that `asset.download_url` belongs to GitHub, downloads it to
-/// `%TEMP%\CloneBoxUpdates\<sanitized_name>` via `curl.exe`, verifies SHA-256 when provided
-/// (deleting the file on mismatch), and optionally launches the installer.
+/// `%TEMP%\CloneBoxUpdates\<sanitized_name>` in-process via WinHTTP on Windows, verifies
+/// SHA-256 when provided (deleting the file on mismatch), and optionally launches the installer.
 pub fn download_and_verify_update(
     asset: &UpdateAssetInfo,
     launch: bool,
@@ -474,28 +656,56 @@ pub fn download_and_verify_update(
     })?;
 
     let dest_path = updates_dir.join(&safe_name);
-    let mut cmd = std::process::Command::new(curl_binary());
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "300",
-        "-o",
-        &dest_path.to_string_lossy(),
-        &asset.download_url,
-    ]);
-    apply_hidden_window(&mut cmd);
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to invoke {} for download: {}", curl_binary(), e))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(&dest_path);
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("Update download failed (exit {:?})", output.status.code())
-        } else {
-            format!("Update download failed: {}", stderr)
-        });
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write;
+        let mut out_file = File::create(&dest_path)
+            .map_err(|e| format!("Failed to create '{}': {}", dest_path.display(), e))?;
+        let dl_res = winhttp_get_to_writer(
+            &asset.download_url,
+            "CloneBox-Updater",
+            None,
+            60_000,
+            &mut out_file,
+        );
+        if let Err(e) = dl_res {
+            drop(out_file);
+            let _ = fs::remove_file(&dest_path);
+            return Err(format!("Update download failed: {}", e));
+        }
+        if let Err(e) = out_file.flush() {
+            drop(out_file);
+            let _ = fs::remove_file(&dest_path);
+            return Err(format!("Failed flushing downloaded update: {}", e));
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = std::process::Command::new(curl_binary());
+        cmd.args([
+            "-fsSL",
+            "--max-time",
+            "300",
+            "-o",
+            &dest_path.to_string_lossy(),
+            &asset.download_url,
+        ]);
+        apply_hidden_window(&mut cmd);
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to invoke {} for download: {}", curl_binary(), e))?;
+        if !output.status.success() {
+            let _ = fs::remove_file(&dest_path);
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                format!("Update download failed (exit {:?})", output.status.code())
+            } else {
+                format!("Update download failed: {}", stderr)
+            });
+        }
     }
 
     let size_bytes = fs::metadata(&dest_path)
@@ -559,6 +769,77 @@ pub fn download_and_verify_update(
         sha256_actual,
         launched,
     })
+}
+
+/// Validates that `file_path` is an existing `.exe`/`.msi` installer inside
+/// `%TEMP%\CloneBoxUpdates` and spawns it detached after a short delay so
+/// CloneBox can exit cleanly without locking its own files during upgrade.
+pub fn launch_verified_update_installer(file_path: &str) -> Result<(), String> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err("Update installer path is empty.".to_string());
+    }
+    let candidate = Path::new(trimmed);
+    if !candidate.is_file() {
+        return Err(format!(
+            "Downloaded update installer not found: '{}'.",
+            trimmed
+        ));
+    }
+
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "exe" && ext != "msi" {
+        return Err(format!(
+            "Refusing to launch non-installer file '{}'.",
+            trimmed
+        ));
+    }
+
+    let updates_dir = std::env::temp_dir().join("CloneBoxUpdates");
+    let canon_dir = fs::canonicalize(&updates_dir)
+        .map_err(|e| format!("Failed to resolve updates folder: {}", e))?;
+    let canon_file = fs::canonicalize(candidate)
+        .map_err(|e| format!("Failed to resolve installer path: {}", e))?;
+    if !canon_file.starts_with(&canon_dir) {
+        return Err(
+            "Refusing to launch installer outside CloneBoxUpdates temp directory.".to_string(),
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // Strip extended-length verbatim prefix (`\\?\`) before passing to `cmd.exe /C start`.
+        let raw_path = canon_file.to_string_lossy();
+        let clean_path = raw_path.strip_prefix(r"\\?\").unwrap_or(&raw_path);
+        let mut start_cmd = std::process::Command::new("cmd.exe");
+        // Pass uppercase NSIS flags `/P /UPDATE` (passive progress bar + skip uninstall / preserve AppData).
+        if ext == "exe" {
+            start_cmd.raw_arg(format!(
+                "/C timeout /t 2 /nobreak >nul & start \"\" \"{}\" /P /UPDATE",
+                clean_path
+            ));
+        } else {
+            start_cmd.raw_arg(format!(
+                "/C timeout /t 2 /nobreak >nul & start \"\" \"{}\"",
+                clean_path
+            ));
+        }
+        start_cmd.creation_flags(0x0800_0000);
+        start_cmd
+            .spawn()
+            .map_err(|e| format!("Failed to launch installer '{}': {}", clean_path, e))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = canon_file;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

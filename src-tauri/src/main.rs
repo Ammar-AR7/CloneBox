@@ -164,6 +164,26 @@ async fn download_update_installer(
         .map_err(|e| format!("Download update task panicked: {}", e))?
 }
 
+#[tauri::command]
+async fn launch_update_installer_and_exit(
+    app: tauri::AppHandle,
+    file_path: String,
+) -> Result<(), String> {
+    let path_clone = file_path.clone();
+    tauri::async_runtime::spawn_blocking(move || updater::launch_verified_update_installer(&path_clone))
+        .await
+        .map_err(|e| format!("Launch update task panicked: {}", e))??;
+
+    // Exit shortly after returning Ok so the frontend receives the IPC response cleanly
+    // while the detached installer waits 2s before starting and overwriting CloneBox binaries.
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        app_handle.exit(0);
+    });
+    Ok(())
+}
+
 fn has_control_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_control())
 }
@@ -555,6 +575,7 @@ fn main() {
             inspect_browser_profiles,
             check_for_updates,
             download_update_installer,
+            launch_update_installer_and_exit,
             run_store_install_command,
             process_guard::check_locking_processes,
             process_guard::terminate_processes,

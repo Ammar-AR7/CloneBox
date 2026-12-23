@@ -130,6 +130,228 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
   // Move Result
   const [moveResult, setMoveResult] = useState<MoveLocalResult | null>(null);
 
+  // Multi-Move Queue state (allows moving multiple apps & dev stacks with individual target paths)
+  interface MoveQueueItem {
+    key: string;
+    kind: 'app' | 'stack';
+    id: string;
+    label: string;
+    sourcePath: string;
+    targetPath: string;
+    sizeBytes: number;
+    iconBase64?: string;
+    iconKey?: string;
+    strategy: MoveStrategy;
+    registryKeys: string[];
+    envVarNames: string[];
+    status: 'pending' | 'moving' | 'done' | 'failed';
+    error?: string;
+  }
+  const [moveQueue, setMoveQueue] = useState<MoveQueueItem[]>([]);
+  const [isRunningQueue, setIsRunningQueue] = useState(false);
+
+  const suggestTargetForSource = (src: string): string => {
+    const srcDrive = extractDriveLetter(src);
+    const otherDrive =
+      drives.find((d) => !d.letter.toUpperCase().startsWith(srcDrive)) ?? drives[0];
+    if (!otherDrive) return '';
+    return normalizeTargetSuggestion(src, otherDrive.letter);
+  };
+
+  const toggleAppInQueue = async (app: InstalledApp) => {
+    const key = app.installLocation.trim().toLowerCase();
+    if (!key) return;
+    const exists = moveQueue.some((item) => item.key === key);
+    if (exists) {
+      setMoveQueue((prev) => prev.filter((item) => item.key !== key));
+      return;
+    }
+    const baseReg = app.registryKey ? [app.registryKey] : [];
+    const newItem: MoveQueueItem = {
+      key,
+      kind: 'app',
+      id: app.id,
+      label: app.name,
+      sourcePath: app.installLocation,
+      targetPath: suggestTargetForSource(app.installLocation),
+      sizeBytes: app.estimatedSizeBytes || 0,
+      iconBase64: app.iconBase64,
+      strategy,
+      registryKeys: baseReg,
+      envVarNames: [],
+      status: 'pending',
+    };
+    setMoveQueue((prev) => [...prev, newItem]);
+    try {
+      const footprints = await cloneboxApi.inspectAppFootprint({ appIds: [app.id] });
+      const fp = footprints.find((item) => item.appId === app.id) ?? footprints[0];
+      if (fp && fp.appId === app.id) {
+        const regList = Array.from(
+          new Set([
+            ...baseReg,
+            ...fp.registryKeys.map((r) => `${r.hive}\\${r.keyPath}`),
+          ])
+        );
+        const envList = Array.from(new Set(fp.envVars.map((e) => e.name)));
+        setMoveQueue((prev) =>
+          prev.map((it) =>
+            it.key === key
+              ? {
+                  ...it,
+                  registryKeys: regList,
+                  envVarNames: envList,
+                  sizeBytes: fp.runtimeSizeBytes > 0 ? fp.runtimeSizeBytes : it.sizeBytes,
+                }
+              : it
+          )
+        );
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const toggleStackInQueue = (stack: DevStack, dir: HeavyDirInfo) => {
+    const key = dir.path.trim().toLowerCase();
+    if (!key) return;
+    const exists = moveQueue.some((item) => item.key === key);
+    if (exists) {
+      setMoveQueue((prev) => prev.filter((item) => item.key !== key));
+      return;
+    }
+    const envs = new Set<string>();
+    if (dir.envVarName) envs.add(dir.envVarName);
+    stack.envVars.forEach((e) => envs.add(e.name));
+    const itemStrategy: MoveStrategy =
+      dir.safety === 'relocatable_with_remap' ? 'remap' : 'junction';
+    setMoveQueue((prev) => [
+      ...prev,
+      {
+        key,
+        kind: 'stack',
+        id: stack.id,
+        label: `${stack.name} • ${dir.label}`,
+        sourcePath: dir.path,
+        targetPath: suggestTargetForSource(dir.path),
+        sizeBytes: dir.sizeBytes || 0,
+        iconKey: stack.iconKey || stack.recipeId,
+        strategy: itemStrategy,
+        registryKeys: [],
+        envVarNames: Array.from(envs),
+        status: 'pending',
+      },
+    ]);
+  };
+
+  const updateQueueItemTarget = (key: string, nextTarget: string) => {
+    setMoveQueue((prev) =>
+      prev.map((it) => (it.key === key ? { ...it, targetPath: nextTarget } : it))
+    );
+  };
+
+  const browseQueueItemTarget = async (key: string) => {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: isRtl ? 'اختر المجلد الهدف لهذا العنصر' : 'Select Target Folder for Item',
+      });
+      if (typeof selected === 'string' && selected.trim()) {
+        updateQueueItemTarget(key, selected);
+      }
+    } catch {
+      // User cancelled
+    }
+  };
+
+  const applyDriveToAllQueueItems = (driveLetter: string) => {
+    setMoveQueue((prev) =>
+      prev.map((it) =>
+        it.status === 'done'
+          ? it
+          : { ...it, targetPath: normalizeTargetSuggestion(it.sourcePath, driveLetter) }
+      )
+    );
+  };
+
+  const handleRunMoveQueue = async () => {
+    const pending = moveQueue.filter((it) => it.status === 'pending' || it.status === 'failed');
+    if (pending.length === 0 || isRunningQueue) return;
+    setIsRunningQueue(true);
+    let okCount = 0;
+    let failCount = 0;
+    for (const item of pending) {
+      const cleanDst = item.targetPath.trim();
+      if (!cleanDst) {
+        failCount += 1;
+        setMoveQueue((prev) =>
+          prev.map((it) =>
+            it.key === item.key
+              ? {
+                  ...it,
+                  status: 'failed',
+                  error: isRtl ? 'المسار الهدف مطلوب' : 'Target path is required',
+                }
+              : it
+          )
+        );
+        continue;
+      }
+      setMoveQueue((prev) =>
+        prev.map((it) => (it.key === item.key ? { ...it, status: 'moving', error: undefined } : it))
+      );
+      try {
+        const res = await cloneboxApi.moveLocalApp({
+          config: {
+            appId: item.id,
+            sourcePath: item.sourcePath.trim(),
+            targetPath: cleanDst,
+            strategy: item.strategy,
+            registryKeys: item.registryKeys,
+            envVarNames: item.envVarNames,
+          },
+        });
+        if (res.success) {
+          okCount += 1;
+          setMoveQueue((prev) =>
+            prev.map((it) => (it.key === item.key ? { ...it, status: 'done' } : it))
+          );
+        } else {
+          failCount += 1;
+          setMoveQueue((prev) =>
+            prev.map((it) =>
+              it.key === item.key
+                ? { ...it, status: 'failed', error: res.error || (isRtl ? 'فشل النقل' : 'Move failed') }
+                : it
+            )
+          );
+        }
+      } catch (err) {
+        failCount += 1;
+        setMoveQueue((prev) =>
+          prev.map((it) =>
+            it.key === item.key
+              ? {
+                  ...it,
+                  status: 'failed',
+                  error: err instanceof Error ? err.message : String(err),
+                }
+              : it
+          )
+        );
+      }
+    }
+    setIsRunningQueue(false);
+    void queryClient.invalidateQueries({ queryKey: ['system-drives'] });
+    addToast({
+      title: isRtl ? 'اكتمل النقل المتعدد' : 'Batch Move Finished',
+      description: isRtl
+        ? `نجح: ${okCount} • فشل: ${failCount}`
+        : `Succeeded: ${okCount} • Failed: ${failCount}`,
+      variant: failCount === 0 ? 'success' : okCount > 0 ? 'warning' : 'danger',
+    });
+  };
+
   // Read Explorer -> Mover handoff once on mount
   useEffect(() => {
     try {
@@ -703,6 +925,32 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                           <Badge variant="neutral" className="text-[10px] shrink-0 tabular-nums">
                             <BidiBytes bytes={app.estimatedSizeBytes} lang={language} />
                           </Badge>
+                          <span
+                            role="checkbox"
+                            aria-checked={moveQueue.some(
+                              (q) => q.key === app.installLocation.trim().toLowerCase()
+                            )}
+                            title={isRtl ? 'إضافة/إزالة من النقل المتعدد' : 'Toggle in batch queue'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void toggleAppInQueue(app);
+                            }}
+                            className={`w-6 h-6 rounded-lg border flex items-center justify-center shrink-0 transition-colors ${
+                              moveQueue.some(
+                                (q) => q.key === app.installLocation.trim().toLowerCase()
+                              )
+                                ? 'bg-[var(--color-primary,#00A0FF)] border-[var(--color-primary,#00A0FF)] text-white'
+                                : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-[var(--color-primary,#00A0FF)]'
+                            }`}
+                          >
+                            {moveQueue.some(
+                              (q) => q.key === app.installLocation.trim().toLowerCase()
+                            ) ? (
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            ) : (
+                              <Plus className="w-3.5 h-3.5" />
+                            )}
+                          </span>
                         </button>
                       );
                     })}
@@ -760,6 +1008,28 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                             <Badge variant="primary" className="text-[10px] shrink-0 tabular-nums">
                               <BidiBytes bytes={dir.sizeBytes} lang={language} />
                             </Badge>
+                            <span
+                              role="checkbox"
+                              aria-checked={moveQueue.some(
+                                (q) => q.key === dir.path.trim().toLowerCase()
+                              )}
+                              title={isRtl ? 'إضافة/إزالة من النقل المتعدد' : 'Toggle in batch queue'}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleStackInQueue(stack, dir);
+                              }}
+                              className={`w-6 h-6 rounded-lg border flex items-center justify-center shrink-0 transition-colors ${
+                                moveQueue.some((q) => q.key === dir.path.trim().toLowerCase())
+                                  ? 'bg-[var(--color-primary,#00A0FF)] border-[var(--color-primary,#00A0FF)] text-white'
+                                  : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-[var(--color-primary,#00A0FF)]'
+                              }`}
+                            >
+                              {moveQueue.some((q) => q.key === dir.path.trim().toLowerCase()) ? (
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                              ) : (
+                                <Plus className="w-3.5 h-3.5" />
+                              )}
+                            </span>
                           </div>
                           <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate selectable-text">
                             {dir.path}
@@ -800,6 +1070,159 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                 )}
               </>
             )}
+          </div>
+        )}
+
+        {/* Multi-Move Queue Panel (each item has its own editable target path) */}
+        {moveQueue.length > 0 && (
+          <div className="rounded-2xl border border-[var(--color-primary,#00A0FF)]/35 bg-[#00A0FF]/[0.04] p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Layers className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
+                <span className="text-xs sm:text-sm font-extrabold text-[var(--color-title,#0E284D)]">
+                  {isRtl
+                    ? `قائمة النقل المتعدد (${moveQueue.length})`
+                    : `Batch Move Queue (${moveQueue.length})`}
+                </span>
+                <Badge variant="primary" className="text-[10px] tabular-nums">
+                  <BidiBytes
+                    bytes={moveQueue.reduce((sum, it) => sum + (it.sizeBytes || 0), 0)}
+                    lang={language}
+                  />
+                </Badge>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {drives.map((d) => (
+                  <button
+                    key={d.letter}
+                    type="button"
+                    onClick={() => applyDriveToAllQueueItems(d.letter)}
+                    className="px-2 py-0.5 rounded-lg text-[10.5px] font-bold border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] text-[var(--color-title,#0E284D)] hover:border-[var(--color-primary,#00A0FF)]"
+                    title={isRtl ? `تطبيق ${d.letter} على الكل` : `Apply ${d.letter} to all`}
+                  >
+                    {isRtl ? `الكل → ${d.letter}` : `All → ${d.letter}`}
+                  </button>
+                ))}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setMoveQueue([])}
+                  disabled={isRunningQueue}
+                  className="h-7 px-2 text-[11px]"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{isRtl ? 'مسح' : 'Clear'}</span>
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={isRunningQueue}
+                  disabled={
+                    isRunningQueue ||
+                    !moveQueue.some((it) => it.status === 'pending' || it.status === 'failed')
+                  }
+                  onClick={() => void handleRunMoveQueue()}
+                  className="h-8 px-3 text-xs"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>
+                    {isRtl
+                      ? `نقل الكل (${moveQueue.filter((it) => it.status !== 'done').length})`
+                      : `Move All (${moveQueue.filter((it) => it.status !== 'done').length})`}
+                  </span>
+                </Button>
+              </div>
+            </div>
+
+            <div className="space-y-2 max-h-72 overflow-y-auto pe-1">
+              {moveQueue.map((item) => (
+                <div
+                  key={item.key}
+                  className="rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] p-2.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      {item.kind === 'app' ? (
+                        <AppIconBadge iconBase64={item.iconBase64} name={item.label} />
+                      ) : (
+                        <div className="w-8 h-8 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] flex items-center justify-center p-1 shrink-0">
+                          <DevStackIcon iconKey={item.iconKey || ''} className="w-5 h-5" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
+                          {item.label}
+                        </p>
+                        <p
+                          dir="ltr"
+                          className="text-[10.5px] font-mono text-[var(--color-muted,#475E7A)] truncate text-start"
+                        >
+                          {item.sourcePath}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Badge variant="neutral" className="text-[10px] tabular-nums">
+                        <BidiBytes bytes={item.sizeBytes} lang={language} />
+                      </Badge>
+                      {item.status === 'moving' && (
+                        <Badge variant="primary" className="text-[10px]">
+                          {isRtl ? 'جاري النقل...' : 'Moving...'}
+                        </Badge>
+                      )}
+                      {item.status === 'done' && (
+                        <Badge variant="success" className="text-[10px]">
+                          {isRtl ? 'تم' : 'Done'}
+                        </Badge>
+                      )}
+                      {item.status === 'failed' && (
+                        <Badge variant="danger" className="text-[10px]">
+                          {isRtl ? 'فشل' : 'Failed'}
+                        </Badge>
+                      )}
+                      <button
+                        type="button"
+                        disabled={isRunningQueue}
+                        onClick={() =>
+                          setMoveQueue((prev) => prev.filter((it) => it.key !== item.key))
+                        }
+                        className="p-1 rounded-lg text-[var(--color-muted,#475E7A)] hover:text-rose-500 hover:bg-rose-500/10 disabled:opacity-40"
+                        aria-label={isRtl ? 'إزالة' : 'Remove'}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 min-w-0">
+                      <Input
+                        value={item.targetPath}
+                        disabled={isRunningQueue || item.status === 'done'}
+                        onChange={(e) => updateQueueItemTarget(item.key, e.target.value)}
+                        placeholder={
+                          isRtl ? 'المسار الهدف لهذا العنصر...' : 'Target path for this item...'
+                        }
+                        className="font-mono text-[11px] h-8"
+                      />
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={isRunningQueue || item.status === 'done'}
+                      onClick={() => void browseQueueItemTarget(item.key)}
+                      className="h-8 px-2.5 text-[11px] shrink-0"
+                    >
+                      <FolderOutput className="w-3.5 h-3.5" />
+                      <span>{isRtl ? 'استعراض' : 'Browse'}</span>
+                    </Button>
+                  </div>
+                  {item.error && (
+                    <p className="text-[11px] font-semibold text-rose-500">{item.error}</p>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

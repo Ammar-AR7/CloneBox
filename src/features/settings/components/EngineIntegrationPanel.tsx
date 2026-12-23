@@ -33,7 +33,7 @@ import { Badge, Button, Card, Input, Switch } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { APP_VERSION } from '@/core/i18n/translations';
-import { useJobStore } from '@/core/store/useJobStore';
+import { useJobStore, isCloneBoxJobBusy } from '@/core/store/useJobStore';
 import { useTourStore } from '@/features/tour';
 import type { AppSettings, EnvDiffEntry, UpdateCheckResult } from '@/types/clonebox';
 
@@ -129,13 +129,32 @@ export const EngineIntegrationPanel: React.FC = () => {
     try {
       const dl = await cloneboxApi.downloadUpdateInstaller({
         asset: updateResult.preferredAsset,
-        launch: true,
+        launch: false,
       });
-      addToast({
-        title: isRtl ? 'تم تحميل التحديث بنجاح' : 'Update Downloaded',
-        description: dl.filePath,
-        variant: 'success',
-      });
+      const jobState = useJobStore.getState();
+      if (isCloneBoxJobBusy(jobState)) {
+        jobState.setPendingUpdateInstallerPath(dl.filePath);
+        addToast({
+          title: isRtl
+            ? 'تم تحميل التحديث — بانتظار انتهاء العملية الحالية'
+            : 'Update Downloaded — Waiting for Active Task',
+          description: isRtl
+            ? 'سيتم تشغيل ملف التثبيت وإغلاق CloneBox تلقائياً فور انتهاء التغليف أو الفك أو الحذف.'
+            : 'The installer will launch and close CloneBox automatically once the current task finishes.',
+          variant: 'warning',
+        });
+      } else {
+        addToast({
+          title: isRtl
+            ? 'تم تحميل التحديث — جاري التشغيل'
+            : 'Update Downloaded — Launching Installer',
+          description: dl.filePath,
+          variant: 'success',
+        });
+        if (typeof cloneboxApi.launchUpdateInstallerAndExit === 'function') {
+          await cloneboxApi.launchUpdateInstallerAndExit({ filePath: dl.filePath });
+        }
+      }
     } catch (err) {
       addToast({
         title: isRtl ? 'فشل تحميل التحديث' : 'Update Download Failed',

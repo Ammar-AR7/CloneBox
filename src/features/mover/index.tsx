@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, ArrowRightLeft, Trash2 } from 'lucide-react';
+import { ArrowRightLeft, Trash2 } from 'lucide-react';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useJobStore } from '@/core/store/useJobStore';
 import { useUIStore } from '@/core/store/useUIStore';
@@ -8,9 +8,8 @@ import { getTranslations } from '@/core/i18n/translations';
 import { DiskOverviewBar } from './components/DiskOverviewBar';
 import { LocalMoverTab } from './components/LocalMoverTab';
 import { CleanPurgeTab } from './components/CleanPurgeTab';
-import { ActivityLogsTab } from './components/ActivityLogsTab';
 
-type MoverSubTab = 'mover' | 'purge' | 'logs';
+type MoverSubTab = 'mover' | 'purge';
 
 export const MoverPage: React.FC = () => {
   const language = useUIStore((s) => s.language);
@@ -21,13 +20,13 @@ export const MoverPage: React.FC = () => {
   const setPendingUacResume = useJobStore((s) => s.setPendingUacResume);
 
   const [activeTab, setActiveTab] = useState<MoverSubTab>(() =>
-    pendingUacResume?.moverTab ?? 'mover'
+    pendingUacResume?.moverTab === 'purge' ? 'purge' : 'mover'
   );
   const [selectedTargetDrive, setSelectedTargetDrive] = useState<string | undefined>(undefined);
 
   useEffect(() => {
     if (!pendingUacResume?.moverTab) return;
-    setActiveTab(pendingUacResume.moverTab);
+    setActiveTab(pendingUacResume.moverTab === 'purge' ? 'purge' : 'mover');
     setPendingUacResume(null);
   }, [pendingUacResume?.moverTab, setPendingUacResume]);
 
@@ -54,7 +53,6 @@ export const MoverPage: React.FC = () => {
   }> = [
     { id: 'mover', ar: 'ناقل الأقراص المحلي', en: 'Local Drive Mover', icon: ArrowRightLeft },
     { id: 'purge', ar: 'الحذف النظيف', en: 'Clean Purge', icon: Trash2 },
-    { id: 'logs', ar: 'سجل العمليات', en: 'Activity Logs', icon: Activity },
   ];
 
   return (
@@ -79,7 +77,7 @@ export const MoverPage: React.FC = () => {
         }
       />
 
-      {/* 3 Sub-Tabs */}
+      {/* 2 Sub-Tabs */}
       <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded-2xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)]">
         {tabs.map((tab) => {
           const Icon = tab.icon;
@@ -107,7 +105,6 @@ export const MoverPage: React.FC = () => {
         <LocalMoverTab drives={drives} externalTargetDrive={selectedTargetDrive} />
       )}
       {activeTab === 'purge' && <CleanPurgeTab />}
-      {activeTab === 'logs' && <ActivityLogsTab />}
     </div>
   );
 };

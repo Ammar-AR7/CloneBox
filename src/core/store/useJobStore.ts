@@ -53,6 +53,24 @@ export function getRouteForJobType(jobType: string): '/pack' | '/restore' | '/mo
   return '/pack';
 }
 
+export function isCloneBoxJobBusy(state: {
+  activeJob: JobProgressEvent | null;
+  packSession: PackJobSession | null;
+  restoreSession: RestoreJobSession | null;
+}): boolean {
+  if (state.packSession?.inProgress) return true;
+  if (state.restoreSession?.inProgress) return true;
+  if (
+    state.activeJob &&
+    !state.activeJob.done &&
+    !state.activeJob.cancelled &&
+    !state.activeJob.error
+  ) {
+    return true;
+  }
+  return false;
+}
+
 let activeUacResumeProvider: (() => Partial<UacResumeState>) | null = null;
 
 interface JobState {
@@ -70,6 +88,7 @@ interface JobState {
   pendingUacResume: UacResumeState | null;
   availableUpdate: UpdateCheckResult | null;
   updateDismissed: boolean;
+  pendingUpdateInstallerPath: string | null;
 
   updateJobProgress: (event: JobProgressEvent) => void;
   clearActiveJob: () => void;
@@ -90,6 +109,7 @@ interface JobState {
   clearElevationRequest: () => void;
   setAvailableUpdate: (update: UpdateCheckResult | null) => void;
   dismissUpdateBanner: () => void;
+  setPendingUpdateInstallerPath: (path: string | null) => void;
 }
 
 export const useJobStore = create<JobState>((set) => ({
@@ -107,6 +127,7 @@ export const useJobStore = create<JobState>((set) => ({
   pendingUacResume: readInitialWindowUacResume(),
   availableUpdate: null,
   updateDismissed: false,
+  pendingUpdateInstallerPath: null,
 
   updateJobProgress: (event) =>
     set((state) => {
@@ -246,4 +267,7 @@ export const useJobStore = create<JobState>((set) => ({
     })),
 
   dismissUpdateBanner: () => set({ updateDismissed: true }),
+
+  setPendingUpdateInstallerPath: (pendingUpdateInstallerPath) =>
+    set({ pendingUpdateInstallerPath }),
 }));
