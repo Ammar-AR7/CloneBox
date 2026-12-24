@@ -671,10 +671,8 @@ fn run_tauri_installer_gui(pkg_path: &Path) -> Result<(), String> {
         _ => "CloneBox Setup".to_string(),
     };
 
-    let wv2_data_dir =
-        std::env::temp_dir().join(format!("CloneBoxSfxWV2_{}", std::process::id()));
+    let wv2_data_dir = std::env::temp_dir().join("CloneBoxSfxWV2");
     let _ = fs::create_dir_all(&wv2_data_dir);
-    let wv2_data_dir_cleanup = wv2_data_dir.clone();
 
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
@@ -742,7 +740,6 @@ fn run_tauri_installer_gui(pkg_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to initialize CloneBox Setup UI: {}", e))?;
     app.run(|_app_handle, _event| {});
 
-    let _ = fs::remove_dir_all(&wv2_data_dir_cleanup);
     Ok(())
 }
 

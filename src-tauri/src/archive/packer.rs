@@ -2457,7 +2457,7 @@ pub(crate) fn pack_bundle_with_limits(
         return Err("Nothing selected to pack: no footprints or extra items provided".to_string());
     }
 
-    let effective_footprints: Vec<AppFootprint> = footprints
+    let mut effective_footprints: Vec<AppFootprint> = footprints
         .iter()
         .map(|fp| {
             let mut cloned = fp.clone();
@@ -2653,7 +2653,24 @@ pub(crate) fn pack_bundle_with_limits(
         }
     }
 
-    let sfx_icon_uri = sfx::select_sfx_icon_from_footprints(&effective_footprints);
+    // If footprints lack an icon (e.g., Dev Stack packages), apply the frontend-supplied
+    // rasterized brand icon so the Setup .exe, taskbar, and manifest all display it.
+    let fallback_sfx_icon = config
+        .sfx_icon_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && sfx::decode_icon_data_uri_to_rgba(s).is_some())
+        .map(|s| s.to_string());
+    if let Some(ref fallback_uri) = fallback_sfx_icon {
+        if sfx::select_sfx_icon_from_footprints(&effective_footprints).is_none() {
+            if let Some(first_fp) = effective_footprints.first_mut() {
+                first_fp.icon_base64 = Some(fallback_uri.clone());
+            }
+        }
+    }
+
+    let sfx_icon_uri =
+        sfx::select_sfx_icon_from_footprints(&effective_footprints).or(fallback_sfx_icon);
     let tmp_path = match output_mode {
         PackOutputMode::ExeOnly => {
             primary_out.with_extension(format!("exe.tmp.{}", uuid::Uuid::new_v4()))

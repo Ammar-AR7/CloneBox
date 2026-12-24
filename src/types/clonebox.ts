@@ -426,6 +426,7 @@ export interface PackConfig {
   createSystemRestorePoint?: boolean;
   backupEnvBeforePack?: boolean;
   browserPasswordCsvPaths?: Record<string, string>;
+  sfxIconBase64?: string;
 }
 
 export interface PackResult {

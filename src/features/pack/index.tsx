@@ -34,6 +34,7 @@ import {
   fetchInstalledAppsCatalog,
   INSTALLED_APPS_QUERY_KEY,
 } from '@/features/explorer/utils';
+import { renderDevStackIconToPngDataUri } from '@/features/explorer/devStackIcons';
 import {
   applyFootprintOverride,
   applyOutputExtensionForMode,
@@ -842,8 +843,26 @@ export const PackPage: React.FC = () => {
       error: null,
     });
 
-    void cloneboxApi
-      .packBundle({ config })
+    const hasAppIcon = installedApps.some(
+      (a) => selectedAppIds.includes(a.id) && Boolean(a.iconBase64?.trim())
+    );
+    const primaryStack = !hasAppIcon
+      ? devStacks.find((s) => selectedAppIds.includes(s.id))
+      : undefined;
+
+    const invokePack = async () => {
+      if (primaryStack) {
+        const stackIconUri = await renderDevStackIconToPngDataUri(
+          primaryStack.iconKey || primaryStack.recipeId || primaryStack.name
+        );
+        if (stackIconUri) {
+          config.sfxIconBase64 = stackIconUri;
+        }
+      }
+      return cloneboxApi.packBundle({ config });
+    };
+
+    void invokePack()
       .then((res) => {
         const store = useJobStore.getState();
         store.setPackSession?.({

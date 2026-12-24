@@ -1875,6 +1875,7 @@ fn create_purge_backup_archive(
         app_layer_selections: HashMap::new(),
         turbo_mode: true,
         create_system_restore_point: false,
+        sfx_icon_base64: None,
         backup_env_before_pack: false,
         browser_password_csv_paths: HashMap::new(),
     };

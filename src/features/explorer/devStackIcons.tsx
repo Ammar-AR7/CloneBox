@@ -1,4 +1,5 @@
 import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { Terminal } from 'lucide-react';
 
 export interface DevStackIconProps {
@@ -299,3 +300,64 @@ export const DevStackIcon: React.FC<DevStackIconProps> = ({ iconKey, className =
       return <Terminal className={className} data-devstack-icon="custom" />;
   }
 };
+
+/**
+ * Renders a bundled Dev Stack brand SVG into a crisp PNG data URI (e.g., 128×128)
+ * so Rust can embed it as the PE executable icon and window icon on generated SFX
+ * setups and Installer Folder packages. Returns `undefined` in headless/test envs.
+ */
+export async function renderDevStackIconToPngDataUri(
+  iconKey: string,
+  size = 128
+): Promise<string | undefined> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return undefined;
+  }
+  try {
+    let svgMarkup = renderToStaticMarkup(
+      <DevStackIcon iconKey={iconKey} className="w-full h-full" />
+    );
+    if (!svgMarkup.includes('xmlns=')) {
+      svgMarkup = svgMarkup.replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" ');
+    }
+    const svgBlob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(svgBlob);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('SVG rasterize failed'));
+        el.src = url;
+      });
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return undefined;
+
+      // Soft rounded white badge background so dark/transparent brand SVGs stay crisp on Windows desktops
+      const r = Math.round(size * 0.2);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.moveTo(r, 0);
+      ctx.lineTo(size - r, 0);
+      ctx.quadraticCurveTo(size, 0, size, r);
+      ctx.lineTo(size, size - r);
+      ctx.quadraticCurveTo(size, size, size - r, size);
+      ctx.lineTo(r, size);
+      ctx.quadraticCurveTo(0, size, 0, size - r);
+      ctx.lineTo(0, r);
+      ctx.quadraticCurveTo(0, 0, r, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      const pad = Math.round(size * 0.14);
+      ctx.drawImage(img, pad, pad, size - pad * 2, size - pad * 2);
+      return canvas.toDataURL('image/png');
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  } catch {
+    return undefined;
+  }
+}

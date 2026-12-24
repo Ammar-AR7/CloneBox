@@ -425,6 +425,8 @@ pub struct PackConfig {
     #[serde(default)]
     pub create_system_restore_point: bool,
     #[serde(default)]
+    pub sfx_icon_base64: Option<String>,
+    #[serde(default)]
     pub backup_env_before_pack: bool,
     #[serde(default)]
     pub browser_password_csv_paths: HashMap<String, String>,
