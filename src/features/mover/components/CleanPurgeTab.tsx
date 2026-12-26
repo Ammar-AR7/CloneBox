@@ -76,6 +76,81 @@ function isAdminRequiredError(errText?: string | null): boolean {
   );
 }
 
+function formatPurgeErrorFeedback(
+  errText: string,
+  isRtl: boolean,
+  isBatch = false
+): { title: string; description: string } {
+  const upper = errText.toUpperCase();
+  const keyMatch = errText.match(/'([^']*HK[^']*)'/i);
+  const pathMatch = errText.match(/directory '([^']+)'/i);
+
+  if (isAdminRequiredError(errText)) {
+    return {
+      title: isRtl
+        ? 'يتطلب الحذف صلاحيات المسؤول (UAC)'
+        : 'Administrator Privileges Required (UAC)',
+      description: isRtl
+        ? 'رفض ويندوز الوصول لبعض الملفات أو مفاتيح السجل. أعد تشغيل CloneBox كمسؤول ثم حاول مجدداً.'
+        : 'Windows denied access to some files or registry keys. Restart CloneBox as Administrator and retry.',
+    };
+  }
+
+  if (upper.includes('[UNSAFE_REGISTRY_KEY]')) {
+    const keyLabel = keyMatch?.[1] ?? '';
+    return {
+      title: isRtl
+        ? 'تم إيقاف الحذف لحماية مفتاح سجل (ريجستري)'
+        : 'Purge Paused — Protected Registry Key',
+      description: isRtl
+        ? keyLabel
+          ? `رفضت طبقة الأمان حذف المفتاح المحمي أو الواسع (${keyLabel}). ألغِ تحديد هذا المفتاح من القائمة أو استخدم مزيل ويندوز الرسمي لإكمال العملية بأمان.`
+          : 'رفضت طبقة الأمان حذف مفتاح سجل محمي أو واسع. ألغِ تحديد المفتاح المحمي ثم أعد المحاولة.'
+        : keyLabel
+          ? `Safety shield refused to delete protected or broad registry key (${keyLabel}). Uncheck this key or use the official uninstaller to proceed safely.`
+          : 'Safety shield refused to delete a protected or broad registry key. Uncheck it and retry.',
+    };
+  }
+
+  if (upper.includes('[UNSAFE_DELETE_ROOT]')) {
+    const pathLabel = pathMatch?.[1] ?? '';
+    return {
+      title: isRtl
+        ? 'تم إيقاف الحذف لحماية مسار مشترك أو جذري'
+        : 'Purge Paused — Protected or Shared Path',
+      description: isRtl
+        ? pathLabel
+          ? `رفضت طبقة الأمان حذف المجلد (${pathLabel}) لأنه مسار جذري أو مشترك بين عدة برامج. ألغِ تحديده أو استخدم مزيل ويندوز الرسمي.`
+          : 'رفضت طبقة الأمان حذف مجلد جذري أو مشترك بين عدة برامج. ألغِ تحديده ثم أعد المحاولة.'
+        : pathLabel
+          ? `Safety shield refused to delete (${pathLabel}) because it is a root or shared folder. Uncheck it or use the official uninstaller.`
+          : 'Safety shield refused to delete a root or shared folder. Uncheck it and retry.',
+    };
+  }
+
+  if (upper.includes('[SYSTEM_PROTECTED_APP]')) {
+    return {
+      title: isRtl
+        ? 'تعذر الحذف — برنامج محمي أو متجذر بالنظام'
+        : 'Cannot Purge — Protected System App',
+      description: isRtl
+        ? 'هذا البرنامج أو أحد عناصره محمي لحماية استقرار ويندوز. يُنصح باستخدام «مزيل ويندوز الرسمي» بدلاً من الحذف المباشر.'
+        : 'This app or one of its items is protected to keep Windows stable. Use the official uninstaller instead.',
+    };
+  }
+
+  return {
+    title: isBatch
+      ? isRtl
+        ? 'خطأ في الحذف الجماعي'
+        : 'Batch Purge Error'
+      : isRtl
+        ? 'خطأ أثناء الحذف النظيف'
+        : 'Clean Purge Error',
+    description: errText,
+  };
+}
+
 const PROTECTED_ENV_NAMES = new Set([
   'PATH',
   'PATHEXT',
@@ -460,15 +535,10 @@ export const CleanPurgeTab: React.FC = () => {
         freedBytes: 0,
         error: msg,
       });
+      const feedback = formatPurgeErrorFeedback(msg, isRtl, false);
       addToast({
-        title: isAdminRequiredError(msg)
-          ? isRtl
-            ? 'يتطلب الحذف صلاحيات المسؤول (UAC)'
-            : 'Administrator Privileges Required (UAC)'
-          : isRtl
-            ? 'خطأ أثناء الحذف النظيف'
-            : 'Clean Purge Error',
-        description: msg,
+        title: feedback.title,
+        description: feedback.description,
         variant: 'danger',
       });
     },
@@ -568,9 +638,10 @@ export const CleanPurgeTab: React.FC = () => {
         totalFreedBytes: 0,
         error: msg,
       });
+      const feedback = formatPurgeErrorFeedback(msg, isRtl, true);
       addToast({
-        title: isRtl ? 'خطأ في الحذف الجماعي' : 'Batch Purge Error',
-        description: msg,
+        title: feedback.title,
+        description: feedback.description,
         variant: 'danger',
       });
     },
@@ -1420,23 +1491,27 @@ export const CleanPurgeTab: React.FC = () => {
             </div>
           )}
 
-          {purgeResult.error && (
-            isAdminRequiredError(purgeResult.error) ? (
-              <details className="text-xs">
-                <summary className="cursor-pointer font-semibold text-rose-700 dark:text-rose-300 inline-flex items-center gap-1 select-none">
-                  <ChevronDown className="w-3.5 h-3.5" />
-                  <span>{isRtl ? 'عرض التفاصيل التقنية للخطأ' : 'Show technical error details'}</span>
-                </summary>
-                <pre className="mt-2 p-2.5 rounded-lg bg-slate-950/10 dark:bg-slate-950/40 font-mono text-[11px] whitespace-pre-wrap break-words text-rose-700 dark:text-rose-300 selectable-text">
-                  {purgeResult.error}
-                </pre>
-              </details>
-            ) : (
-              <p className="text-xs text-rose-600 dark:text-rose-400 break-words">
-                {purgeResult.error}
-              </p>
-            )
-          )}
+          {purgeResult.error && (() => {
+            const fb = formatPurgeErrorFeedback(purgeResult.error, isRtl, false);
+            return (
+              <div className="space-y-2">
+                {!isAdminRequiredError(purgeResult.error) && (
+                  <p className="text-xs font-semibold text-rose-700 dark:text-rose-300 leading-relaxed">
+                    {fb.description}
+                  </p>
+                )}
+                <details className="text-xs">
+                  <summary className="cursor-pointer font-semibold text-rose-700 dark:text-rose-300 inline-flex items-center gap-1 select-none">
+                    <ChevronDown className="w-3.5 h-3.5" />
+                    <span>{isRtl ? 'عرض التفاصيل التقنية للخطأ' : 'Show technical error details'}</span>
+                  </summary>
+                  <pre className="mt-2 p-2.5 rounded-lg bg-slate-950/10 dark:bg-slate-950/40 font-mono text-[11px] whitespace-pre-wrap break-words text-rose-700 dark:text-rose-300 selectable-text">
+                    {purgeResult.error}
+                  </pre>
+                </details>
+              </div>
+            );
+          })()}
         </Card>
       )}
 

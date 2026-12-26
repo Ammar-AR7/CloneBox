@@ -618,12 +618,18 @@ pub fn is_safe_delete_registry_key(raw_key: &str) -> bool {
             }
             let second = eff[1].as_str();
             if second == "windows" {
-                // Allow ONLY `...\Microsoft\Windows\CurrentVersion\Uninstall\<app_subkey>`
+                // Allow explicit per-app `...\Microsoft\Windows\CurrentVersion\Uninstall\<app_subkey>`
+                // or `...\Microsoft\Windows\CurrentVersion\App Paths\<app.exe>`.
                 let is_specific_uninstall_entry = eff.len() >= 5
                     && eff[2] == "currentversion"
                     && eff[3] == "uninstall"
                     && !eff[4].is_empty();
-                if !is_specific_uninstall_entry {
+                let is_specific_app_paths_entry = eff.len() >= 5
+                    && eff[2] == "currentversion"
+                    && eff[3] == "app paths"
+                    && eff[4].ends_with(".exe")
+                    && eff[4].len() > 4;
+                if !is_specific_uninstall_entry && !is_specific_app_paths_entry {
                     return false;
                 }
             } else if second == "windows nt"
