@@ -144,11 +144,39 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
     strategy: MoveStrategy;
     registryKeys: string[];
     envVarNames: string[];
-    status: 'pending' | 'moving' | 'done' | 'failed';
+    status: 'pending' | 'moving' | 'done' | 'failed' | 'cancelled';
     error?: string;
   }
   const [moveQueue, setMoveQueue] = useState<MoveQueueItem[]>([]);
   const [isRunningQueue, setIsRunningQueue] = useState(false);
+  const queueCancelRef = useRef(false);
+
+  const isSharedVendorDirPath = (raw: string): boolean => {
+    const norm = raw.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+    const parts = norm.split('\\').filter(Boolean);
+    const segs = parts[0]?.endsWith(':') ? parts.slice(1) : parts;
+    if (segs.length === 2 && ['program files', 'program files (x86)', 'programdata'].includes(segs[0])) {
+      return [
+        'adobe',
+        'google',
+        'microsoft',
+        'microsoft office',
+        'common files',
+        'autodesk',
+        'jetbrains',
+        'nvidia corporation',
+        'amd',
+        'intel',
+        'oracle',
+        'dotnet',
+        'java',
+        'mozilla',
+        'windowsapps',
+      ].includes(segs[1]);
+    }
+    const last = segs[segs.length - 1];
+    return last === 'steamapps' || (last === 'common' && segs[segs.length - 2] === 'steamapps');
+  };
 
   const suggestTargetForSource = (src: string): string => {
     const srcDrive = extractDriveLetter(src);
@@ -275,28 +303,73 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
   };
 
   const handleRunMoveQueue = async () => {
-    const pending = moveQueue.filter((it) => it.status === 'pending' || it.status === 'failed');
+    const pending = moveQueue.filter(
+      (it) => it.status === 'pending' || it.status === 'failed' || it.status === 'cancelled'
+    );
     if (pending.length === 0 || isRunningQueue) return;
+
+    // Detect duplicate/nested target paths inside the batch queue before touching disk.
+    const seenTargets = new Set<string>();
+    for (const item of pending) {
+      const dstNorm = item.targetPath.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+      if (!dstNorm) {
+        addToast({
+          title: isRtl ? 'مسار هدف ناقص' : 'Missing Target Path',
+          description: isRtl
+            ? `يرجى تحديد المسار الهدف لـ ${item.label}`
+            : `Please set a target path for ${item.label}.`,
+          variant: 'warning',
+        });
+        return;
+      }
+      if (seenTargets.has(dstNorm)) {
+        addToast({
+          title: isRtl ? 'تعارض في المسارات الهدف' : 'Duplicate Target Path',
+          description: isRtl
+            ? `أكثر من عنصر يشير إلى نفس المجلد الهدف: ${item.targetPath}`
+            : `Multiple items share the same target folder: ${item.targetPath}`,
+          variant: 'danger',
+        });
+        return;
+      }
+      seenTargets.add(dstNorm);
+    }
+
+    // Pre-flight locking process check across ALL queued paths before starting any move.
+    try {
+      const allLocks = await cloneboxApi.checkLockingProcesses({
+        paths: pending.map((it) => it.sourcePath.trim()),
+      });
+      if (allLocks.length > 0) {
+        setLockingProcesses(allLocks);
+        setHasCheckedLocks(true);
+        addToast({
+          title: isRtl ? 'توجد عمليات قيد التشغيل' : 'Running Processes Detected',
+          description: isRtl
+            ? `تم رصد ${allLocks.length} عملية تقفل أحد العناصر المحددة. أغلقها قبل بدء النقل المتعدد.`
+            : `${allLocks.length} process(es) are locking queued item(s). Close them before starting batch move.`,
+          variant: 'warning',
+        });
+        return;
+      }
+    } catch {
+      // Non-fatal: each move still validates locks individually in Rust
+    }
+
+    queueCancelRef.current = false;
     setIsRunningQueue(true);
     let okCount = 0;
     let failCount = 0;
+    let cancelledCount = 0;
     for (const item of pending) {
-      const cleanDst = item.targetPath.trim();
-      if (!cleanDst) {
-        failCount += 1;
+      if (queueCancelRef.current) {
+        cancelledCount += 1;
         setMoveQueue((prev) =>
-          prev.map((it) =>
-            it.key === item.key
-              ? {
-                  ...it,
-                  status: 'failed',
-                  error: isRtl ? 'المسار الهدف مطلوب' : 'Target path is required',
-                }
-              : it
-          )
+          prev.map((it) => (it.key === item.key ? { ...it, status: 'cancelled' } : it))
         );
         continue;
       }
+      const cleanDst = item.targetPath.trim();
       setMoveQueue((prev) =>
         prev.map((it) => (it.key === item.key ? { ...it, status: 'moving', error: undefined } : it))
       );
@@ -327,29 +400,50 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
           );
         }
       } catch (err) {
-        failCount += 1;
-        setMoveQueue((prev) =>
-          prev.map((it) =>
-            it.key === item.key
-              ? {
-                  ...it,
-                  status: 'failed',
-                  error: err instanceof Error ? err.message : String(err),
-                }
-              : it
-          )
-        );
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes('cancel')) {
+          cancelledCount += 1;
+          setMoveQueue((prev) =>
+            prev.map((it) => (it.key === item.key ? { ...it, status: 'cancelled', error: undefined } : it))
+          );
+        } else {
+          failCount += 1;
+          setMoveQueue((prev) =>
+            prev.map((it) =>
+              it.key === item.key ? { ...it, status: 'failed', error: msg } : it
+            )
+          );
+        }
       }
     }
     setIsRunningQueue(false);
     void queryClient.invalidateQueries({ queryKey: ['system-drives'] });
     addToast({
-      title: isRtl ? 'اكتمل النقل المتعدد' : 'Batch Move Finished',
+      title:
+        cancelledCount > 0
+          ? isRtl
+            ? 'تم إلغاء النقل المتعدد'
+            : 'Batch Move Cancelled'
+          : isRtl
+            ? 'اكتمل النقل المتعدد'
+            : 'Batch Move Finished',
       description: isRtl
-        ? `نجح: ${okCount} • فشل: ${failCount}`
-        : `Succeeded: ${okCount} • Failed: ${failCount}`,
-      variant: failCount === 0 ? 'success' : okCount > 0 ? 'warning' : 'danger',
+        ? `نجح: ${okCount} • فشل: ${failCount}${cancelledCount > 0 ? ` • ملغى: ${cancelledCount}` : ''}`
+        : `Succeeded: ${okCount} • Failed: ${failCount}${cancelledCount > 0 ? ` • Cancelled: ${cancelledCount}` : ''}`,
+      variant: failCount === 0 && cancelledCount === 0 ? 'success' : okCount > 0 ? 'warning' : 'danger',
     });
+  };
+
+  const handleCancelActiveMove = async () => {
+    queueCancelRef.current = true;
+    const jobId = activeJob?.jobType === 'move' ? activeJob.jobId : null;
+    if (jobId && typeof cloneboxApi.cancelJob === 'function') {
+      try {
+        await cloneboxApi.cancelJob({ jobId });
+      } catch {
+        // Ignore if job already ended
+      }
+    }
   };
 
   // Read Explorer -> Mover handoff once on mount
@@ -900,6 +994,7 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                     {filteredApps.map((app) => {
                       const active =
                         selectedAppId === app.id && sourcePath === app.installLocation;
+                      const isProtectedApp = Boolean(app.protection?.protected);
                       return (
                         <button
                           key={app.id}
@@ -908,15 +1003,24 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                           className={`text-start rounded-xl border p-2.5 transition-all flex items-center justify-between gap-2 min-w-0 ${
                             active
                               ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/10'
-                              : 'border-[var(--surface-border,#DDE7F3)] hover:border-[var(--color-primary,#00A0FF)]/50 bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40'
+                              : isProtectedApp
+                                ? 'border-amber-500/35 bg-amber-500/5'
+                                : 'border-[var(--surface-border,#DDE7F3)] hover:border-[var(--color-primary,#00A0FF)]/50 bg-[var(--background,#F3F7FC)]/40 dark:bg-slate-900/40'
                           }`}
                         >
                           <div className="flex items-center gap-2.5 min-w-0 flex-1">
                             <AppIconBadge iconBase64={app.iconBase64} name={app.name} />
                             <div className="min-w-0 flex-1">
-                              <p className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
-                                {app.name}
-                              </p>
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <p className="text-xs font-bold text-[var(--color-title,#0E284D)] truncate">
+                                  {app.name}
+                                </p>
+                                {isProtectedApp && (
+                                  <Badge variant="warning" className="text-[9px] shrink-0">
+                                    {isRtl ? 'محمي' : 'Protected'}
+                                  </Badge>
+                                )}
+                              </div>
                               <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate selectable-text">
                                 {app.installLocation}
                               </p>
@@ -927,25 +1031,48 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                           </Badge>
                           <span
                             role="checkbox"
+                            aria-disabled={isProtectedApp}
                             aria-checked={moveQueue.some(
                               (q) => q.key === app.installLocation.trim().toLowerCase()
                             )}
-                            title={isRtl ? 'إضافة/إزالة من النقل المتعدد' : 'Toggle in batch queue'}
+                            title={
+                              isProtectedApp
+                                ? isRtl
+                                  ? 'برنامج نظام محمي — لا يُنصح بنقله'
+                                  : 'Protected system app — moving is blocked'
+                                : isRtl
+                                  ? 'إضافة/إزالة من النقل المتعدد'
+                                  : 'Toggle in batch queue'
+                            }
                             onClick={(e) => {
                               e.stopPropagation();
+                              if (isProtectedApp) {
+                                addToast({
+                                  title: isRtl ? 'برنامج محمي' : 'Protected App',
+                                  description: isRtl
+                                    ? 'لا يمكن إضافة برامج النظام أو التعريفات إلى قائمة النقل.'
+                                    : 'System apps and drivers cannot be added to batch move.',
+                                  variant: 'warning',
+                                });
+                                return;
+                              }
                               void toggleAppInQueue(app);
                             }}
                             className={`w-6 h-6 rounded-lg border flex items-center justify-center shrink-0 transition-colors ${
-                              moveQueue.some(
-                                (q) => q.key === app.installLocation.trim().toLowerCase()
-                              )
-                                ? 'bg-[var(--color-primary,#00A0FF)] border-[var(--color-primary,#00A0FF)] text-white'
-                                : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-[var(--color-primary,#00A0FF)]'
+                              isProtectedApp
+                                ? 'opacity-40 cursor-not-allowed border-amber-500/40 text-amber-600'
+                                : moveQueue.some(
+                                    (q) => q.key === app.installLocation.trim().toLowerCase()
+                                  )
+                                  ? 'bg-[var(--color-primary,#00A0FF)] border-[var(--color-primary,#00A0FF)] text-white'
+                                  : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-[var(--color-primary,#00A0FF)]'
                             }`}
                           >
-                            {moveQueue.some(
-                              (q) => q.key === app.installLocation.trim().toLowerCase()
-                            ) ? (
+                            {isProtectedApp ? (
+                              <ShieldAlert className="w-3.5 h-3.5" />
+                            ) : moveQueue.some(
+                                (q) => q.key === app.installLocation.trim().toLowerCase()
+                              ) ? (
                               <CheckCircle2 className="w-3.5 h-3.5" />
                             ) : (
                               <Plus className="w-3.5 h-3.5" />
@@ -1180,6 +1307,11 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                           {isRtl ? 'فشل' : 'Failed'}
                         </Badge>
                       )}
+                      {item.status === 'cancelled' && (
+                        <Badge variant="warning" className="text-[10px]">
+                          {isRtl ? 'ملغى' : 'Cancelled'}
+                        </Badge>
+                      )}
                       <button
                         type="button"
                         disabled={isRunningQueue}
@@ -1257,6 +1389,16 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                     {' '}(<BidiBytes bytes={sourceSizeBytes} lang={language} />)
                   </>
                 )}
+              </p>
+            )}
+            {sourcePath.trim() && isSharedVendorDirPath(sourcePath) && (
+              <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 flex items-start gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  {isRtl
+                    ? 'تنبيه: هذا المجلد يبدو مشتركاً بين عدة برامج (مثل Adobe أو Steam). حدّد مجلد البرنامج الفرعي وحده لتجنّب نقل برامج أخرى بالخطأ.'
+                    : 'Warning: this looks like a shared parent folder (e.g., Adobe or Steam). Select the specific app subfolder instead.'}
+                </span>
               </p>
             )}
           </div>
@@ -1610,8 +1752,13 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                 variant="danger"
                 size="sm"
                 loading={terminateMutation.isPending}
+                disabled={lockingProcesses.every((p) => p.isCritical || p.canTerminate === false)}
                 onClick={() =>
-                  terminateMutation.mutate(lockingProcesses.map((p) => p.pid))
+                  terminateMutation.mutate(
+                    lockingProcesses
+                      .filter((p) => !p.isCritical && p.canTerminate !== false)
+                      .map((p) => p.pid)
+                  )
                 }
               >
                 <Skull className="w-3.5 h-3.5" />
@@ -1620,33 +1767,50 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
             </div>
 
             <div className="space-y-1.5">
-              {lockingProcesses.map((proc) => (
-                <div
-                  key={proc.pid}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--surface-card,#FFFFFF)]/80 dark:bg-slate-900/70 border border-rose-500/20 px-3 py-2 text-xs"
-                >
-                  <div className="min-w-0 flex-1">
-                    <span className="font-bold text-[var(--color-title,#0E284D)]">
-                      {proc.name}
-                    </span>{' '}
-                    <span className="text-[var(--color-muted,#475E7A)] font-mono">
-                      (PID {proc.pid})
-                    </span>
-                    <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate selectable-text">
-                      {proc.exePath}
-                    </p>
-                  </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => terminateMutation.mutate([proc.pid])}
-                    loading={terminateMutation.isPending}
-                    className="h-7 text-[11px] border-rose-500/30 text-rose-600 dark:text-rose-400"
+              {lockingProcesses.map((proc) => {
+                const blockedCritical = Boolean(proc.isCritical || proc.canTerminate === false);
+                return (
+                  <div
+                    key={proc.pid}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--surface-card,#FFFFFF)]/80 dark:bg-slate-900/70 border border-rose-500/20 px-3 py-2 text-xs"
                   >
-                    {isRtl ? 'إنهاء' : 'Kill'}
-                  </Button>
-                </div>
-              ))}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold text-[var(--color-title,#0E284D)]">
+                          {proc.name}
+                        </span>
+                        <span className="text-[var(--color-muted,#475E7A)] font-mono">
+                          (PID {proc.pid})
+                        </span>
+                        {blockedCritical && (
+                          <Badge variant="warning" className="text-[10px]">
+                            {isRtl ? 'محمية — عملية نظام' : 'Protected OS Process'}
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-[var(--color-muted,#475E7A)] truncate selectable-text">
+                        {proc.exePath}
+                      </p>
+                    </div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={blockedCritical}
+                      onClick={() => terminateMutation.mutate([proc.pid])}
+                      loading={terminateMutation.isPending}
+                      className="h-7 text-[11px] border-rose-500/30 text-rose-600 dark:text-rose-400"
+                    >
+                      {blockedCritical
+                        ? isRtl
+                          ? 'مقفلة'
+                          : 'Protected'
+                        : isRtl
+                          ? 'إنهاء'
+                          : 'Kill'}
+                    </Button>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1654,17 +1818,36 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
         {/* Live Progress */}
         {isMoveJobRunning && (
           <div className="rounded-xl border border-[#00A0FF]/30 bg-[#00A0FF]/8 p-3.5 space-y-2">
-            <ProgressBar
-              value={activeJob?.jobType === 'move' ? activeJob.percent : 35}
-              label={
-                activeJob?.jobType === 'move'
-                  ? activeJob.currentItem || activeJob.stage
-                  : isRtl
-                    ? 'جاري نقل الملفات وتحديث الروابط...'
-                    : 'Moving files and applying links...'
-              }
-              animated
-            />
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex-1 min-w-0">
+                <ProgressBar
+                  value={activeJob?.jobType === 'move' ? activeJob.percent : 35}
+                  label={
+                    activeJob?.jobType === 'move'
+                      ? `${
+                          activeJob.stage === 'verifying'
+                            ? isRtl
+                              ? 'تحقق SHA-256: '
+                              : 'Verifying SHA-256: '
+                            : ''
+                        }${activeJob.currentItem || activeJob.stage}`
+                      : isRtl
+                        ? 'جاري نقل الملفات وتحديث الروابط...'
+                        : 'Moving files and applying links...'
+                  }
+                  animated
+                />
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void handleCancelActiveMove()}
+                className="h-8 px-2.5 text-xs border-rose-500/35 text-rose-600 dark:text-rose-400 shrink-0"
+              >
+                <XCircle className="w-3.5 h-3.5" />
+                <span>{isRtl ? 'إلغاء' : 'Cancel'}</span>
+              </Button>
+            </div>
             {activeJob?.jobType === 'move' && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--color-muted,#475E7A)] tabular-nums">
                 <BidiRatio

@@ -56,7 +56,21 @@
 
 ---
 
-## 5. أفكار مستقبلية مقترحة (لما بعد `v2.1.1`)
-- **تنفيذ تلقائي لاختيار `.vsconfig` في VS Installer عند الاستعادة:** تشغيل `vs_installer.exe modify --config visual_studio.vsconfig` اختيارياً بنقرة واحدة عند غياب Workloads Visual Studio على الجهاز الجديد.
-- **تكامل تنفيذ `wsl --export` / `wsl --import` التلقائي:** خيار تفاعلي داخل معالج التغليف والاستعادة لتصدير واستيراد توزيعات `WSL2` مباشرةً مع خطة استعادة `Docker Desktop`.
-- **دعم التزامن عبر الشبكة المحلية أو التخزين السحابي (`LAN / Cloud Vault Sync`):** إمكانية نقل حزم `.clonebox` ومجلدات المثبّت مباشرةً عبر الشبكة المحلية (`LAN Transfer`) أو مزامنة الفهرس مع مخازن سحابية مشفّرة.
+## 5. حزمة `v2.2.0` المُنجزة — ✅ مكتمل ومُتحقَّق منه
+
+- **تقوية أمان وأداء ناقل الأقراص (`Local Drive Mover` & `Process Guard`) ✅:**
+  - قائمة حظر صريحة لعمليات النظام الحرجة (`is_critical_system_process`) مع `isCritical`/`canTerminate` في [process_guard.rs](src-tauri/src/process_guard.rs) وتعطيل زر `Kill` لها.
+  - تطبيق درع البرامج المحمية (`is_system_protected_app`) والجذور غير الآمنة (`is_safe_delete_root`) وكشف المجلدات المشتركة (`is_shared_vendor_parent_dir`) في [safety.rs](src-tauri/src/safety.rs) و[mover.rs](src-tauri/src/mover.rs) و[LocalMoverTab.tsx](src/features/mover/components/LocalMoverTab.tsx).
+  - بث التقدم والإلغاء **منتصف الملفات الضخمة** (نسخ `0–72%` + تحقق SHA-256 `72–90%`) وزر **إلغاء** في الواجهة وفحص العمليات القافلة المسبق وكشف تعارض المسارات لجميع عناصر النقل المتعدد.
+- **الترقية الذكية حسب الإصدار (`Version-Aware Smart Upgrade`) ✅:**
+  - `compare_app_versions` المرنة (حتى 4 أجزاء + `prerelease` + `unknown`) في [updater.rs](src-tauri/src/updater.rs) وتصنيف `VersionComparison` / `UpgradeSafetyTier` في [restorer.rs](src-tauri/src/archive/restorer.rs).
+  - شارات واضحة وأزرار **`تحديث البرنامج فقط وحفظ بياناتي`** و**`تخطّي البرنامج (الذاكرة فقط)`** في [Step3Preflight.tsx](src/features/restore/components/Step3Preflight.tsx).
+- **شريط التقدم الحي لتحميل التحديثات (`WinHTTP Download Progress Bar`) ✅:**
+  - قراءة `Content-Length` وبث `clonebox://update-download-progress` مع أمر `cancel_update_download` في [updater.rs](src-tauri/src/updater.rs) و[AppShell.tsx](src/components/layout/AppShell.tsx) و[EngineIntegrationPanel.tsx](src/features/settings/components/EngineIntegrationPanel.tsx).
+- **تطبيق `.vsconfig` التلقائي لـ Visual Studio ✅:**
+  - أوامر `detect_vs_installer_status` و`apply_vsconfig_workload` (بدون shell) في [contracts.rs](src-tauri/src/archive/contracts.rs) ومكوّن [VsConfigApplyCard.tsx](src/features/restore/components/VsConfigApplyCard.tsx).
+- **التكامل التفاعلي مع `WSL2` و`Docker Desktop` ✅:**
+  - وحدة [wsl.rs](src-tauri/src/wsl.rs) (`decode_wsl_output` UTF-16LE/UTF-8، `list_wsl_distros`، `export_wsl_distro`، `import_wsl_distro`) ومكوّن [WslDistrosCard.tsx](src/features/pack/components/WslDistrosCard.tsx).
+- **نقل الخزنة عبر الشبكة المحلية (`LAN Vault Transfer`) ✅:**
+  - وحدة [lan_transfer.rs](src-tauri/src/lan_transfer.rs) (محمية برمز PIN عشوائي، قفل بعد 5 محاولات خاطئة، مهلة 15 دقيقة، حظر عناوين IP العامة، ملف `.clonebox_part` مؤقت + تحقق SHA-256) ونافذة [LanTransferModal.tsx](src/features/vault/components/LanTransferModal.tsx).
+- **التحقق الشامل لـ `v2.2.0` ✅:** `153` اختبار Rust (`--lib`) + `65` اختبار Vitest (`12` ملفاً منها [v220.features.test.tsx](src/__tests__/v220.features.test.tsx)) = **`218`** اختباراً ناجحاً، و`npx tsc --noEmit` بصفر أخطاء.

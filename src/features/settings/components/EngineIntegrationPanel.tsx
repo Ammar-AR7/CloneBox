@@ -29,7 +29,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { Badge, Button, Card, Input, Switch } from '@/shared/ui';
+import { Badge, Button, Card, Input, ProgressBar, Switch } from '@/shared/ui';
+import { BidiRatio, BidiSpeed } from '@/shared/utils/format';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { APP_VERSION } from '@/core/i18n/translations';
@@ -81,6 +82,7 @@ export const EngineIntegrationPanel: React.FC = () => {
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const updateDownloadProgress = useJobStore((s) => s.updateDownloadProgress);
 
   const handleCheckUpdatesNow = async () => {
     if (typeof cloneboxApi.checkForUpdates !== 'function') return;
@@ -1192,6 +1194,51 @@ export const EngineIntegrationPanel: React.FC = () => {
                     </span>
                   </Button>
                 </div>
+                {downloadingUpdate && updateDownloadProgress && !updateDownloadProgress.done && (
+                  <div className="rounded-xl border border-[#00A0FF]/30 bg-[#00A0FF]/8 p-2.5 space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1 min-w-0">
+                        <ProgressBar
+                          value={
+                            updateDownloadProgress.percent >= 0
+                              ? updateDownloadProgress.percent
+                              : 40
+                          }
+                          label={
+                            updateDownloadProgress.stage === 'verifying'
+                              ? isRtl
+                                ? 'جاري التحقق من SHA-256...'
+                                : 'Verifying SHA-256...'
+                              : updateDownloadProgress.stage === 'connecting'
+                                ? isRtl
+                                  ? 'جاري الاتصال بخادم GitHub...'
+                                  : 'Connecting to GitHub...'
+                                : isRtl
+                                  ? `جاري تحميل ${updateDownloadProgress.assetName}...`
+                                  : `Downloading ${updateDownloadProgress.assetName}...`
+                          }
+                          animated
+                        />
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-2 text-[11px] text-rose-600 dark:text-rose-400"
+                        onClick={() => void cloneboxApi.cancelUpdateDownload?.()}
+                      >
+                        {isRtl ? 'إلغاء' : 'Cancel'}
+                      </Button>
+                    </div>
+                    <div className="flex items-center justify-between text-[10.5px] text-[var(--color-muted,#475E7A)] tabular-nums">
+                      <BidiRatio
+                        processed={updateDownloadProgress.downloadedBytes}
+                        total={updateDownloadProgress.totalBytes}
+                        lang={isRtl}
+                      />
+                      <BidiSpeed mbps={updateDownloadProgress.speedMbps} lang={isRtl} />
+                    </div>
+                  </div>
+                )}
                 {updateResult.releaseNotes && (
                   <pre className="text-[11px] font-mono whitespace-pre-wrap break-words max-h-32 overflow-y-auto bg-[var(--surface-card,#FFFFFF)]/70 dark:bg-slate-900/50 rounded-lg p-2 text-[var(--color-muted,#475E7A)]">
                     {updateResult.releaseNotes}

@@ -1675,6 +1675,57 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
               onElevateAdmin={() => void handleElevateAdmin()}
               onKillLockingProcesses={(pids) => void handleKillLockingProcesses(pids)}
               onSkipExistingApps={() => void handleSkipExistingApps()}
+              onUpgradeRuntimeOnly={(appId) => {
+                setMode('custom');
+                setSelectedAppIds((prev) => (prev.includes(appId) ? prev : [...prev, appId]));
+                setConflictPolicy('overwrite_with_backup');
+                setAppLayerSelections((prev) => ({
+                  ...prev,
+                  [appId]: {
+                    includeRuntime: true,
+                    includeMemory: false,
+                    includeCache: false,
+                    includeRegistry: true,
+                    includeShortcuts: true,
+                  },
+                }));
+                addToast({
+                  title:
+                    language === 'ar'
+                      ? 'تم ضبط التحديث الذكي'
+                      : 'Smart Upgrade Configured',
+                  description:
+                    language === 'ar'
+                      ? 'سيتم تحديث ملفات البرنامج فقط مع الحفاظ على بياناتك وإعداداتك الحالية.'
+                      : 'Only app binaries/runtime will update while keeping your current data.',
+                  variant: 'success',
+                });
+              }}
+              onSkipAppRuntime={(appId) => {
+                setMode('custom');
+                setSelectedAppIds((prev) => (prev.includes(appId) ? prev : [...prev, appId]));
+                setAppLayerSelections((prev) => ({
+                  ...prev,
+                  [appId]: {
+                    includeRuntime: false,
+                    includeMemory: true,
+                    includeCache: false,
+                    includeRegistry: false,
+                    includeShortcuts: false,
+                  },
+                }));
+                addToast({
+                  title:
+                    language === 'ar'
+                      ? 'تم تخطّي ملفات البرنامج'
+                      : 'App Runtime Skipped',
+                  description:
+                    language === 'ar'
+                      ? 'سيتم استعادة الذاكرة والبيانات فقط مع إبقاء النسخة المثبتة الحالية.'
+                      : 'Only memory/data will restore while keeping your installed version.',
+                  variant: 'info',
+                });
+              }}
               archiveCleanupMode={archiveCleanupMode}
               onArchiveCleanupModeChange={setArchiveCleanupMode}
               streamingConfirmed={streamingConfirmed}
@@ -1685,6 +1736,7 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
               onBackupEnvBeforeRestoreChange={setBackupEnvBeforeRestore}
               isRunningSfxExe={standaloneSfxMode || packagePath.toLowerCase().endsWith('.exe')}
               manifestApps={inspection.manifest.apps}
+              vsconfigJson={inspection.manifest.vsconfigJson}
             />
           )}
 

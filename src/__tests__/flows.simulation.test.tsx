@@ -468,14 +468,6 @@ function setInputValue(el: HTMLInputElement, value: string): void {
   });
 }
 
-function setSelectValue(el: HTMLSelectElement, value: string): void {
-  act(() => {
-    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
-    setter?.call(el, value);
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  });
-}
-
 function findButtonByText(root: ParentNode, text: string): HTMLButtonElement {
   const buttons = Array.from(root.querySelectorAll('button'));
   const found = buttons.find((b) => b.textContent?.includes(text));
@@ -1118,29 +1110,11 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
       expect(mover.container.textContent).toContain('1 paths • 1 keys');
     });
 
-    // Activity Logs Tab: filter & export
-    clickEl(findButtonByText(mover.container, 'Activity Logs'));
-    await waitForCondition(() => {
-      expect(mover.container.textContent).toContain('Packed Flutter Bundle');
-      expect(mover.container.textContent).toContain('Moved Node-RED to D:\\');
-    });
-
-    const actionSelect = mover.container.querySelector(
-      'select[aria-label="Filter by action"]'
-    ) as HTMLSelectElement;
-    setSelectValue(actionSelect, 'move');
-    await waitForCondition(() => {
-      expect(mover.container.textContent).not.toContain('Packed Flutter Bundle');
-      expect(mover.container.textContent).toContain('Moved Node-RED to D:\\');
-    });
-
-    clickEl(findButtonByText(mover.container, 'Export JSON'));
-    await waitForCondition(() => {
-      expect(api.exportActivityLogs).toHaveBeenCalledWith({
-        format: 'json',
-        targetPath: 'D:\\logs\\clonebox-activity.json',
-      });
-    });
+    // Activity Logs tab was intentionally removed in v2.1.4+ (Mover keeps 2 tabs: Local Drive Mover & Clean Purge)
+    const tabLabels = Array.from(mover.container.querySelectorAll('button')).map((b) =>
+      b.textContent?.trim()
+    );
+    expect(tabLabels).not.toContain('Activity Logs');
     mover.unmount();
 
     // ---- 3. SettingsPage (Theme Switch, Preset Click, File Association Toggle) ----

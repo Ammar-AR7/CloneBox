@@ -33,6 +33,8 @@ import type {
 } from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
 import { restoreTexts } from '../restoreI18n';
+import { VsConfigApplyCard } from './VsConfigApplyCard';
+import { WslDistrosCard } from '@/features/pack/components/WslDistrosCard';
 
 interface StoreAppEntryView {
   appId: string;
@@ -66,6 +68,8 @@ interface Step3PreflightProps {
   onElevateAdmin: () => void;
   onKillLockingProcesses: (pids: number[]) => void;
   onSkipExistingApps?: () => void;
+  onUpgradeRuntimeOnly?: (appId: string) => void;
+  onSkipAppRuntime?: (appId: string) => void;
   archiveCleanupMode?: ArchiveCleanupMode;
   onArchiveCleanupModeChange?: (mode: ArchiveCleanupMode) => void;
   streamingConfirmed?: boolean;
@@ -76,6 +80,7 @@ interface Step3PreflightProps {
   onBackupEnvBeforeRestoreChange?: (val: boolean) => void;
   isRunningSfxExe?: boolean;
   manifestApps?: PackageAppSummary[];
+  vsconfigJson?: string;
 }
 
 export const Step3Preflight: React.FC<Step3PreflightProps> = ({
@@ -91,6 +96,8 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
   onElevateAdmin,
   onKillLockingProcesses,
   onSkipExistingApps,
+  onUpgradeRuntimeOnly,
+  onSkipAppRuntime,
   archiveCleanupMode = 'keep',
   onArchiveCleanupModeChange,
   streamingConfirmed = false,
@@ -101,6 +108,7 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
   onBackupEnvBeforeRestoreChange,
   isRunningSfxExe = false,
   manifestApps = [],
+  vsconfigJson,
 }) => {
   const txt = restoreTexts[language].step3;
   const [installingStoreId, setInstallingStoreId] = useState<string | null>(null);
@@ -376,38 +384,96 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-            {flaggedExistingApps.map((app) => (
-              <div
-                key={app.appId}
-                className="rounded-xl border border-amber-500/30 bg-[var(--surface-card,#FFFFFF)] p-2.5 space-y-1 min-w-0"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <span className="text-xs font-extrabold text-[var(--color-title,#0E284D)] truncate">
-                    {app.appName}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1">
-                    {app.alreadyInstalled && (
-                      <Badge variant="warning">
-                        {txt.alreadyInstalledBadge}
-                        {app.installedVersion ? ` v${app.installedVersion}` : ''}
-                      </Badge>
-                    )}
-                    {app.isRunning && (
-                      <Badge variant="danger">{txt.runningNowBadge}</Badge>
-                    )}
+            {flaggedExistingApps.map((app) => {
+              const cmp = app.versionComparison ?? 'unknown';
+              const isSystemWarn = app.upgradeSafety === 'system_managed_warning';
+              return (
+                <div
+                  key={app.appId}
+                  className="rounded-xl border border-amber-500/30 bg-[var(--surface-card,#FFFFFF)] p-2.5 space-y-1.5 min-w-0"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-xs font-extrabold text-[var(--color-title,#0E284D)] truncate">
+                      {app.appName}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {app.alreadyInstalled && (
+                        <Badge variant="warning">
+                          {txt.alreadyInstalledBadge}
+                          {app.installedVersion ? ` v${app.installedVersion}` : ''}
+                        </Badge>
+                      )}
+                      {cmp === 'newer' && (
+                        <Badge variant={isSystemWarn ? 'warning' : 'success'}>
+                          {language === 'ar'
+                            ? `الحزمة أحدث${app.packageVersion ? ` (v${app.packageVersion})` : ''}`
+                            : `Package Newer${app.packageVersion ? ` (v${app.packageVersion})` : ''}`}
+                        </Badge>
+                      )}
+                      {cmp === 'older' && (
+                        <Badge variant="neutral">
+                          {language === 'ar'
+                            ? `نسختك أحدث${app.packageVersion ? ` (الحزمة v${app.packageVersion})` : ''}`
+                            : `Installed Newer${app.packageVersion ? ` (pkg v${app.packageVersion})` : ''}`}
+                        </Badge>
+                      )}
+                      {cmp === 'same' && (
+                        <Badge variant="primary">
+                          {language === 'ar' ? 'نفس الإصدار' : 'Same Version'}
+                        </Badge>
+                      )}
+                      {app.isRunning && (
+                        <Badge variant="danger">{txt.runningNowBadge}</Badge>
+                      )}
+                    </div>
                   </div>
+                  {app.alreadyInstalled && cmp === 'newer' && isSystemWarn && (
+                    <p className="text-[10.5px] font-semibold text-amber-700 dark:text-amber-300 leading-relaxed">
+                      {language === 'ar'
+                        ? 'هذا البرنامج مرتبط بنظام MSI/المتجر أو خدمات النظام — يُنصح بتحديثه عبر المثبّت الرسمي بدلاً من استبدال الملفات.'
+                        : 'This app is MSI/Store/system-managed. Using the official installer or winget is safer than overwriting files.'}
+                    </p>
+                  )}
+                  {app.installLocation && (
+                    <p
+                      dir="ltr"
+                      className="text-[11px] font-mono text-[var(--color-muted,#475E7A)] truncate selectable-text"
+                      title={app.installLocation}
+                    >
+                      {app.installLocation}
+                    </p>
+                  )}
+                  {app.alreadyInstalled && (onUpgradeRuntimeOnly || onSkipAppRuntime) && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      {cmp === 'newer' && !isSystemWarn && onUpgradeRuntimeOnly && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          className="h-7 px-2 text-[10.5px]"
+                          onClick={() => onUpgradeRuntimeOnly(app.appId)}
+                        >
+                          {language === 'ar'
+                            ? 'تحديث البرنامج فقط وحفظ بياناتي'
+                            : 'Upgrade App Only (Keep My Data)'}
+                        </Button>
+                      )}
+                      {(cmp === 'older' || cmp === 'same' || isSystemWarn) && onSkipAppRuntime && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2 text-[10.5px]"
+                          onClick={() => onSkipAppRuntime(app.appId)}
+                        >
+                          {language === 'ar'
+                            ? 'تخطّي البرنامج (الذاكرة فقط)'
+                            : 'Skip App (Memory Only)'}
+                        </Button>
+                      )}
+                    </div>
+                  )}
                 </div>
-                {app.installLocation && (
-                  <p
-                    dir="ltr"
-                    className="text-[11px] font-mono text-[var(--color-muted,#475E7A)] truncate selectable-text"
-                    title={app.installLocation}
-                  >
-                    {app.installLocation}
-                  </p>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -1032,6 +1098,17 @@ export const Step3Preflight: React.FC<Step3PreflightProps> = ({
           )}
         </Card>
       )}
+
+      {/* Optional Visual Studio .vsconfig auto-apply & WSL2 import helpers */}
+      {vsconfigJson && vsconfigJson.trim().length > 0 && (
+        <VsConfigApplyCard vsconfigJson={vsconfigJson} language={language} />
+      )}
+      {manifestApps.some(
+        (a) =>
+          a.recipeId === 'docker' ||
+          a.name.toLowerCase().includes('docker') ||
+          a.name.toLowerCase().includes('wsl')
+      ) && <WslDistrosCard language={language} mode="import" />}
 
       {/* Warnings */}
       {report.warnings.length > 0 && (

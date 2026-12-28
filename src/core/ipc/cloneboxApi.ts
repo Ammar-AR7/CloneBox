@@ -46,7 +46,15 @@ import type {
   UacStatus,
   UpdateAssetInfo,
   UpdateCheckResult,
+  UpdateDownloadProgressEvent,
   UpdateDownloadResult,
+  VsConfigApplyResult,
+  VsInstallerStatus,
+  WslOpResult,
+  WslStatusResult,
+  LanShareManifest,
+  LanShareStatus,
+  LanTransferProgressEvent,
   VaultPackageSummary,
   VerifyPackageResult,
 } from '@/types/clonebox';
@@ -325,6 +333,85 @@ export const cloneboxApi = {
       filePath: params.filePath,
     }),
 
+  cancelUpdateDownload: (): Promise<void> =>
+    safeInvoke<void>('cancel_update_download'),
+
+  // v2.2.0 Visual Studio .vsconfig Auto-Apply
+  detectVsInstallerStatus: (): Promise<VsInstallerStatus> =>
+    safeInvoke<VsInstallerStatus>('detect_vs_installer_status'),
+
+  applyVsconfigWorkload: (params: {
+    vsconfigJson: string;
+    installPath?: string;
+    passive?: boolean;
+  }): Promise<VsConfigApplyResult> =>
+    safeInvoke<VsConfigApplyResult>('apply_vsconfig_workload', {
+      vsconfigJson: params.vsconfigJson,
+      installPath: params.installPath,
+      passive: params.passive ?? false,
+    }),
+
+  // v2.2.0 WSL2 / Docker Export & Import
+  listWslDistros: (): Promise<WslStatusResult> =>
+    safeInvoke<WslStatusResult>('list_wsl_distros'),
+
+  exportWslDistro: (params: {
+    distroName: string;
+    outputTarPath: string;
+    stopIfRunning?: boolean;
+  }): Promise<WslOpResult> =>
+    safeInvoke<WslOpResult>('export_wsl_distro', {
+      distroName: params.distroName,
+      outputTarPath: params.outputTarPath,
+      stopIfRunning: params.stopIfRunning ?? false,
+    }),
+
+  importWslDistro: (params: {
+    distroName: string;
+    installDir: string;
+    tarPath: string;
+    version?: number;
+  }): Promise<WslOpResult> =>
+    safeInvoke<WslOpResult>('import_wsl_distro', {
+      distroName: params.distroName,
+      installDir: params.installDir,
+      tarPath: params.tarPath,
+      version: params.version ?? 2,
+    }),
+
+  // v2.2.0 LAN Vault Transfer (opt-in, PIN-protected)
+  startLanShare: (params: { filePath: string; packageName?: string }): Promise<LanShareStatus> =>
+    safeInvoke<LanShareStatus>('start_lan_share', {
+      filePath: params.filePath,
+      packageName: params.packageName,
+    }),
+
+  stopLanShare: (): Promise<void> =>
+    safeInvoke<void>('stop_lan_share'),
+
+  getLanShareStatus: (): Promise<LanShareStatus> =>
+    safeInvoke<LanShareStatus>('get_lan_share_status'),
+
+  fetchLanShareInfo: (params: { address: string; pin: string }): Promise<LanShareManifest> =>
+    safeInvoke<LanShareManifest>('fetch_lan_share_info', {
+      address: params.address,
+      pin: params.pin,
+    }),
+
+  downloadFromLanShare: (params: {
+    address: string;
+    pin: string;
+    targetDir?: string;
+  }): Promise<string> =>
+    safeInvoke<string>('download_from_lan_share', {
+      address: params.address,
+      pin: params.pin,
+      targetDir: params.targetDir,
+    }),
+
+  cancelLanTransfer: (): Promise<void> =>
+    safeInvoke<void>('cancel_lan_transfer'),
+
   runStoreInstallCommand: (params: {
     appId: string;
     packageName?: string;
@@ -350,4 +437,14 @@ export const cloneboxApi = {
 
   onStoreInstallLog: (handler: (event: StoreInstallLogEvent) => void): Promise<() => void> =>
     safeListen<StoreInstallLogEvent>('clonebox://store-install-log', handler),
+
+  onUpdateDownloadProgress: (
+    handler: (event: UpdateDownloadProgressEvent) => void
+  ): Promise<() => void> =>
+    safeListen<UpdateDownloadProgressEvent>('clonebox://update-download-progress', handler),
+
+  onLanTransferProgress: (
+    handler: (event: LanTransferProgressEvent) => void
+  ): Promise<() => void> =>
+    safeListen<LanTransferProgressEvent>('clonebox://lan-transfer-progress', handler),
 };

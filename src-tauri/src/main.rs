@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use clonebox_lib::models::JobRegistry;
-use clonebox_lib::{archive, desktop, discovery, mover, process_guard, safety, updater, vault};
+use clonebox_lib::{
+    archive, desktop, discovery, lan_transfer, mover, process_guard, safety, updater, vault, wsl,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::Ordering;
@@ -156,12 +158,135 @@ async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
 
 #[tauri::command]
 async fn download_update_installer(
+    app: tauri::AppHandle,
     asset: updater::UpdateAssetInfo,
     launch: bool,
 ) -> Result<updater::UpdateDownloadResult, String> {
-    tauri::async_runtime::spawn_blocking(move || updater::download_and_verify_update(&asset, launch))
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::download_and_verify_update_with_progress(&asset, launch, Some(&app))
+    })
+    .await
+    .map_err(|e| format!("Download update task panicked: {}", e))?
+}
+
+#[tauri::command]
+fn cancel_update_download() {
+    updater::cancel_update_download();
+}
+
+#[tauri::command]
+async fn detect_vs_installer_status() -> Result<archive::contracts::VsInstallerStatus, String> {
+    tauri::async_runtime::spawn_blocking(archive::contracts::detect_vs_installer_status)
         .await
-        .map_err(|e| format!("Download update task panicked: {}", e))?
+        .map_err(|e| format!("VS installer detection panicked: {}", e))
+}
+
+#[tauri::command]
+async fn apply_vsconfig_workload(
+    vsconfig_json: String,
+    install_path: Option<String>,
+    passive: Option<bool>,
+) -> Result<archive::contracts::VsConfigApplyResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        archive::contracts::apply_vsconfig_workload(
+            &vsconfig_json,
+            install_path.as_deref(),
+            passive.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("VS config apply panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn list_wsl_distros() -> Result<wsl::WslStatusResult, String> {
+    tauri::async_runtime::spawn_blocking(wsl::list_wsl_distros)
+        .await
+        .map_err(|e| format!("WSL list task panicked: {}", e))
+}
+
+#[tauri::command]
+async fn export_wsl_distro(
+    distro_name: String,
+    output_tar_path: String,
+    stop_if_running: Option<bool>,
+) -> Result<wsl::WslOpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wsl::export_wsl_distro(
+            &distro_name,
+            &output_tar_path,
+            stop_if_running.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("WSL export task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn import_wsl_distro(
+    distro_name: String,
+    install_dir: String,
+    tar_path: String,
+    version: Option<u8>,
+) -> Result<wsl::WslOpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wsl::import_wsl_distro(&distro_name, &install_dir, &tar_path, version.unwrap_or(2))
+    })
+    .await
+    .map_err(|e| format!("WSL import task panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn start_lan_share(
+    file_path: String,
+    package_name: Option<String>,
+) -> Result<lan_transfer::LanShareStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        lan_transfer::start_lan_share(&file_path, package_name.as_deref())
+    })
+    .await
+    .map_err(|e| format!("LAN share start panicked: {}", e))?
+}
+
+#[tauri::command]
+fn stop_lan_share() {
+    lan_transfer::stop_lan_share();
+}
+
+#[tauri::command]
+fn get_lan_share_status() -> lan_transfer::LanShareStatus {
+    lan_transfer::get_lan_share_status()
+}
+
+#[tauri::command]
+async fn fetch_lan_share_info(
+    address: String,
+    pin: String,
+) -> Result<lan_transfer::LanShareManifest, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        lan_transfer::fetch_lan_share_info(&address, &pin)
+    })
+    .await
+    .map_err(|e| format!("LAN fetch info panicked: {}", e))?
+}
+
+#[tauri::command]
+async fn download_from_lan_share(
+    app: tauri::AppHandle,
+    address: String,
+    pin: String,
+    target_dir: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        lan_transfer::download_from_lan_share(&address, &pin, target_dir.as_deref(), Some(&app))
+    })
+    .await
+    .map_err(|e| format!("LAN download panicked: {}", e))?
+}
+
+#[tauri::command]
+fn cancel_lan_transfer() {
+    lan_transfer::cancel_lan_transfer();
 }
 
 #[tauri::command]
@@ -575,7 +700,19 @@ fn main() {
             inspect_browser_profiles,
             check_for_updates,
             download_update_installer,
+            cancel_update_download,
             launch_update_installer_and_exit,
+            detect_vs_installer_status,
+            apply_vsconfig_workload,
+            list_wsl_distros,
+            export_wsl_distro,
+            import_wsl_distro,
+            start_lan_share,
+            stop_lan_share,
+            get_lan_share_status,
+            fetch_lan_share_info,
+            download_from_lan_share,
+            cancel_lan_transfer,
             run_store_install_command,
             process_guard::check_locking_processes,
             process_guard::terminate_processes,

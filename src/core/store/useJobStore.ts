@@ -5,6 +5,7 @@ import type {
   RestoreResult,
   UacResumeState,
   UpdateCheckResult,
+  UpdateDownloadProgressEvent,
 } from '@/types/clonebox';
 
 function readInitialWindowUacResume(): UacResumeState | null {
@@ -89,6 +90,7 @@ interface JobState {
   availableUpdate: UpdateCheckResult | null;
   updateDismissed: boolean;
   pendingUpdateInstallerPath: string | null;
+  updateDownloadProgress: UpdateDownloadProgressEvent | null;
 
   updateJobProgress: (event: JobProgressEvent) => void;
   clearActiveJob: () => void;
@@ -110,6 +112,7 @@ interface JobState {
   setAvailableUpdate: (update: UpdateCheckResult | null) => void;
   dismissUpdateBanner: () => void;
   setPendingUpdateInstallerPath: (path: string | null) => void;
+  setUpdateDownloadProgress: (progress: UpdateDownloadProgressEvent | null) => void;
 }
 
 export const useJobStore = create<JobState>((set) => ({
@@ -128,6 +131,7 @@ export const useJobStore = create<JobState>((set) => ({
   availableUpdate: null,
   updateDismissed: false,
   pendingUpdateInstallerPath: null,
+  updateDownloadProgress: null,
 
   updateJobProgress: (event) =>
     set((state) => {
@@ -270,4 +274,7 @@ export const useJobStore = create<JobState>((set) => ({
 
   setPendingUpdateInstallerPath: (pendingUpdateInstallerPath) =>
     set({ pendingUpdateInstallerPath }),
+
+  setUpdateDownloadProgress: (updateDownloadProgress) =>
+    set({ updateDownloadProgress }),
 }));

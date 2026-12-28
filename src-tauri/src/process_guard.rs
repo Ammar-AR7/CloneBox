@@ -2,6 +2,46 @@ use crate::models::LockingProcessInfo;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
+/// Explicit denylist of core Windows OS / session / security processes that
+/// must never be force-terminated by CloneBox's Process Guard.
+pub fn is_critical_system_process(exe_name: &str, pid: u32) -> bool {
+    if pid == 0 || pid == 4 {
+        return true;
+    }
+    let normalized = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_name)
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "system"
+            | "system idle process"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "lsm.exe"
+            | "svchost.exe"
+            | "explorer.exe"
+            | "dwm.exe"
+            | "sihost.exe"
+            | "fontdrvhost.exe"
+            | "audiodg.exe"
+            | "msmpeng.exe"
+            | "nissrv.exe"
+            | "securityhealthservice.exe"
+            | "trustedinstaller.exe"
+            | "tiworker.exe"
+            | "spoolsv.exe"
+            | "registry"
+            | "memory compression"
+    )
+}
+
 #[cfg(target_os = "windows")]
 fn normalize_win_path(p: &str) -> String {
     let mut s = p.trim().replace('/', "\\").to_lowercase();
@@ -335,11 +375,22 @@ pub async fn check_locking_processes(
 
             let mut result: Vec<LockingProcessInfo> = found
                 .into_iter()
-                .map(|(pid, (name, exe_path, locked_set))| LockingProcessInfo {
-                    pid,
-                    name,
-                    exe_path,
-                    locked_paths: locked_set.into_iter().collect(),
+                .map(|(pid, (name, exe_path, locked_set))| {
+                    let exe_for_check = if !exe_path.trim().is_empty() {
+                        &exe_path
+                    } else {
+                        &name
+                    };
+                    let is_critical = is_critical_system_process(&name, pid)
+                        || is_critical_system_process(exe_for_check, pid);
+                    LockingProcessInfo {
+                        pid,
+                        name,
+                        exe_path,
+                        locked_paths: locked_set.into_iter().collect(),
+                        is_critical,
+                        can_terminate: !is_critical,
+                    }
                 })
                 .collect();
 
@@ -376,6 +427,11 @@ pub async fn terminate_processes(pids: Vec<u32>) -> Result<Vec<u32>, String> {
                 if pid == 0 || pid == 4 || pid == current_pid || !seen.insert(pid) {
                     continue;
                 }
+                if let Some(exe_path) = query_process_exe_path(pid) {
+                    if is_critical_system_process(&exe_path, pid) {
+                        continue;
+                    }
+                }
                 unsafe {
                     if let Ok(handle) =
                         OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
@@ -399,5 +455,21 @@ pub async fn terminate_processes(pids: Vec<u32>) -> Result<Vec<u32>, String> {
     {
         let _ = pids;
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn critical_system_process_denylist_blocks_os_core_and_allows_user_apps() {
+        assert!(is_critical_system_process("System", 4));
+        assert!(is_critical_system_process("anything.exe", 0));
+        assert!(is_critical_system_process(r"C:\Windows\System32\csrss.exe", 512));
+        assert!(is_critical_system_process("lsass.exe", 640));
+        assert!(is_critical_system_process("explorer.exe", 4200));
+        assert!(is_critical_system_process("svchost.exe", 900));
+        assert!(!is_critical_system_process(r"C:\Apps\MyTool\mytool.exe", 8888));
     }
 }

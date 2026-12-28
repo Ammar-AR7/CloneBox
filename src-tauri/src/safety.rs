@@ -482,6 +482,73 @@ pub fn is_safe_delete_root(path: &Path) -> bool {
     true
 }
 
+/// Detects broad multi-app vendor parent folders directly inside `Program Files`,
+/// `Program Files (x86)`, or `ProgramData` (e.g., `C:\Program Files\Adobe`,
+/// `C:\Program Files\Google`, `C:\Program Files (x86)\Steam\steamapps`) so Mover
+/// and Purge can warn users not to move/delete sibling apps accidentally.
+pub fn is_shared_vendor_parent_dir(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"').trim().replace('/', "\\");
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<String> = trimmed
+        .split('\\')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    let segs = if parts[0].ends_with(':') {
+        &parts[1..]
+    } else {
+        &parts[..]
+    };
+    if segs.len() < 2 {
+        return false;
+    }
+    if segs.len() == 2
+        && matches!(
+            segs[0].as_str(),
+            "program files" | "program files (x86)" | "programdata"
+        )
+    {
+        const SHARED_VENDORS: &[&str] = &[
+            "adobe",
+            "google",
+            "microsoft",
+            "microsoft office",
+            "common files",
+            "autodesk",
+            "jetbrains",
+            "nvidia corporation",
+            "amd",
+            "intel",
+            "oracle",
+            "dotnet",
+            "java",
+            "mozilla",
+            "windowsapps",
+            "reference assemblies",
+            "msbuild",
+            "windows kits",
+        ];
+        if SHARED_VENDORS.contains(&segs[1].as_str()) {
+            return true;
+        }
+    }
+    if let Some(last) = segs.last() {
+        if last == "steamapps" {
+            return true;
+        }
+        if segs.len() >= 2 && last == "common" && segs[segs.len() - 2] == "steamapps" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` only if `raw_key` is a safe, app-specific Windows Registry subkey for deletion.
 /// Rejects hive roots, `SOFTWARE`/`SYSTEM`/`Classes` roots, OS/service/driver subtrees,
 /// `Environment` keys, and broad vendor roots with fewer than 2 subkey levels after `SOFTWARE`.
@@ -2098,5 +2165,22 @@ mod tests {
                 k
             );
         }
+
+        // Per-app App Paths\*.exe is allowed while parent App Paths remains blocked.
+        assert!(is_safe_delete_registry_key(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\InDesign.exe"
+        ));
+        assert!(!is_safe_delete_registry_key(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+        ));
+
+        // Shared vendor parent folder detector.
+        assert!(is_shared_vendor_parent_dir(Path::new(r"C:\Program Files\Adobe")));
+        assert!(is_shared_vendor_parent_dir(Path::new(
+            r"C:\Program Files (x86)\Steam\steamapps\common"
+        )));
+        assert!(!is_shared_vendor_parent_dir(Path::new(
+            r"C:\Program Files\Adobe\Adobe InDesign 2023"
+        )));
     }
 }

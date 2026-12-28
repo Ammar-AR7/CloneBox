@@ -23,6 +23,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Wifi,
 } from 'lucide-react';
 import { Badge, Button, Card, EmptyState, Input, PlainTechHint, cn } from '@/shared/ui';
 import { useUIStore } from '@/core/store/useUIStore';
@@ -46,6 +47,7 @@ import { VerifyReportModal } from './components/VerifyReportModal';
 import { VaultPasswordModal } from './components/VaultPasswordModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 import { PackageEditorModal } from './components/PackageEditorModal';
+import { LanTransferModal } from './components/LanTransferModal';
 
 type VaultFilter = 'all' | 'encrypted' | 'multi_app';
 type PendingPasswordAction =
@@ -79,6 +81,8 @@ export const VaultPage: React.FC = () => {
   const [verifyResult, setVerifyResult] = useState<VerifyPackageResult | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<VaultPackageSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [lanOpen, setLanOpen] = useState(false);
+  const [lanSharePkg, setLanSharePkg] = useState<VaultPackageSummary | null>(null);
 
   // Password prompt for encrypted inspect / verify
   const [pendingAction, setPendingAction] = useState<PendingPasswordAction | null>(null);
@@ -386,6 +390,17 @@ export const VaultPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setLanSharePkg(null);
+              setLanOpen(true);
+            }}
+          >
+            <Wifi className="w-3.5 h-3.5" />
+            {language === 'ar' ? 'نقل عبر LAN' : 'LAN Transfer'}
+          </Button>
           <Button
             size="sm"
             variant="outline"
@@ -758,13 +773,24 @@ export const VaultPage: React.FC = () => {
                       <span className="hidden lg:inline">{txt.card.actions.openExplorer}</span>
                     </Button>
 
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
-                      onClick={() => setDeleteTarget(pkg)}
-                      title={txt.card.actions.delete}
-                    >
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setLanSharePkg(pkg);
+                          setLanOpen(true);
+                        }}
+                        title={language === 'ar' ? 'مشاركة عبر الشبكة المحلية' : 'Share over LAN'}
+                      >
+                        <Wifi className="w-3.5 h-3.5" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+                        onClick={() => setDeleteTarget(pkg)}
+                        title={txt.card.actions.delete}
+                      >
                       <Trash2 className="w-3.5 h-3.5" />
                     </Button>
                   </div>
@@ -836,6 +862,18 @@ export const VaultPage: React.FC = () => {
         loading={deleting}
         onConfirm={() => void handleDeleteConfirm()}
         onClose={() => setDeleteTarget(null)}
+      />
+
+      <LanTransferModal
+        open={lanOpen}
+        onClose={() => setLanOpen(false)}
+        language={language}
+        packages={packages}
+        initialSharePackage={lanSharePkg}
+        vaultDir={settings?.vaultDir}
+        onReceived={() => {
+          void queryClient.invalidateQueries({ queryKey: ['clonebox-vault-packages'] });
+        }}
       />
     </div>
   );

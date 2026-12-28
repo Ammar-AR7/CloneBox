@@ -326,7 +326,15 @@ pub(crate) fn remove_path_robust(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_file_verified_sha256(src: &Path, dst: &Path) -> Result<u64, String> {
+fn copy_file_verified_sha256<F>(
+    src: &Path,
+    dst: &Path,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    mut on_chunk: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, bool),
+{
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             format_io_err(
@@ -346,6 +354,11 @@ fn copy_file_verified_sha256(src: &Path, dst: &Path) -> Result<u64, String> {
     let mut bytes_copied: u64 = 0;
 
     loop {
+        if is_cancelled(cancel_flag) {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err("Move cancelled by user.".to_string());
+        }
         let n = reader
             .read(&mut buf)
             .map_err(|e| format!("Failed reading '{}': {}", src.display(), e))?;
@@ -357,6 +370,7 @@ fn copy_file_verified_sha256(src: &Path, dst: &Path) -> Result<u64, String> {
             .write_all(&buf[..n])
             .map_err(|e| format!("Failed writing '{}': {}", dst.display(), e))?;
         bytes_copied += n as u64;
+        on_chunk(bytes_copied, false);
     }
 
     writer
@@ -368,7 +382,13 @@ fn copy_file_verified_sha256(src: &Path, dst: &Path) -> Result<u64, String> {
     let mut verify_reader = File::open(dst)
         .map_err(|e| format!("Failed to reopen target file '{}': {}", dst.display(), e))?;
     let mut dst_hasher = Sha256::new();
+    let mut verified_bytes: u64 = 0;
     loop {
+        if is_cancelled(cancel_flag) {
+            drop(verify_reader);
+            let _ = fs::remove_file(dst);
+            return Err("Move cancelled by user.".to_string());
+        }
         let n = verify_reader
             .read(&mut buf)
             .map_err(|e| format!("Failed reading target file '{}' for SHA-256 verify: {}", dst.display(), e))?;
@@ -376,6 +396,8 @@ fn copy_file_verified_sha256(src: &Path, dst: &Path) -> Result<u64, String> {
             break;
         }
         dst_hasher.update(&buf[..n]);
+        verified_bytes += n as u64;
+        on_chunk(verified_bytes, true);
     }
 
     let src_digest = src_hasher.finalize();
@@ -1119,6 +1141,37 @@ fn move_local_app_sync_inner(
         ));
     }
 
+    // Refuse moving unsafe root/OS/system directories (or CloneBox itself).
+    if !crate::safety::is_safe_delete_root(src_path) {
+        return Err(format!(
+            "[UNSAFE_MOVE_ROOT] Refusing to move protected or root directory '{}'. Select a specific app folder instead.",
+            src_clean
+        ));
+    }
+    let dir_name_guess = src_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let protection_verdict = crate::safety::is_system_protected_app(
+        dir_name_guess,
+        "",
+        &src_clean,
+        "",
+        None,
+        false,
+        None,
+    );
+    if protection_verdict.protected {
+        return Err(format!(
+            "[SYSTEM_PROTECTED_APP] Refusing to move protected system/critical directory '{}': {}",
+            src_clean,
+            protection_verdict
+                .reason_en
+                .as_deref()
+                .unwrap_or("Protected Windows or critical app")
+        ));
+    }
+
     if is_sub_or_equal_path(&src_clean, &dst_clean) {
         return Err(
             "Target path cannot be identical to or nested inside the source path (or vice versa)."
@@ -1281,7 +1334,42 @@ fn move_local_app_sync_inner(
         }
 
         let dst_file = dst_path.join(rel_path);
-        match copy_file_verified_sha256(src_file, &dst_file) {
+        let base_bytes = processed_bytes;
+        let rel_label = rel_path.to_string_lossy().to_string();
+        let copy_res = copy_file_verified_sha256(src_file, &dst_file, cancel_flag, |chunk_bytes, is_verify| {
+            if last_emit.elapsed().as_millis() >= PROGRESS_EMIT_INTERVAL_MS {
+                // Copy counts 0..72% weight of each file; SHA-256 re-read verify counts 72..90%.
+                let effective_done = if is_verify {
+                    base_bytes.saturating_add(
+                        (_file_len.saturating_mul(72) / 100)
+                            .saturating_add(chunk_bytes.saturating_mul(18) / 100),
+                    )
+                } else {
+                    base_bytes.saturating_add(chunk_bytes.saturating_mul(72) / 100)
+                };
+                let pct = if total_bytes > 0 {
+                    ((effective_done as f64 / total_bytes as f64) * 90.0).min(90.0)
+                } else {
+                    90.0
+                };
+                let stage = if is_verify { "verifying" } else { "copying" };
+                emit_move_progress(
+                    app,
+                    job_id,
+                    stage,
+                    Some(rel_label.clone()),
+                    pct,
+                    base_bytes.saturating_add(if is_verify { *_file_len } else { chunk_bytes }),
+                    total_bytes,
+                    started.elapsed().as_secs_f64(),
+                    false,
+                    false,
+                    None,
+                );
+                last_emit = Instant::now();
+            }
+        });
+        match copy_res {
             Ok(copied) => {
                 processed_bytes += copied;
                 files_moved += 1;
@@ -1295,7 +1383,7 @@ fn move_local_app_sync_inner(
                         app,
                         job_id,
                         "copying",
-                        Some(rel_path.to_string_lossy().to_string()),
+                        Some(rel_label),
                         pct,
                         processed_bytes,
                         total_bytes,
@@ -1306,6 +1394,36 @@ fn move_local_app_sync_inner(
                     );
                     last_emit = Instant::now();
                 }
+            }
+            Err(err_msg) if err_msg == "Move cancelled by user." => {
+                let _ = remove_path_robust(dst_path);
+                let duration_ms = started.elapsed().as_millis() as u64;
+                emit_move_progress(
+                    app,
+                    job_id,
+                    "cancelled",
+                    Some(rel_label),
+                    if total_bytes > 0 {
+                        (processed_bytes as f64 / total_bytes as f64) * 90.0
+                    } else {
+                        0.0
+                    },
+                    processed_bytes,
+                    total_bytes,
+                    started.elapsed().as_secs_f64(),
+                    true,
+                    true,
+                    Some(err_msg.clone()),
+                );
+                vault::append_activity_log_default(make_activity_entry(
+                    "move",
+                    format!("Move {}", src_clean),
+                    "cancelled",
+                    format!("Cancelled move from {} to {}", src_clean, dst_clean),
+                    processed_bytes,
+                    duration_ms,
+                ));
+                return Err(err_msg);
             }
             Err(err_msg) => {
                 let _ = remove_path_robust(dst_path);

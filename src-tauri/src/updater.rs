@@ -11,6 +11,51 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+pub const UPDATE_DOWNLOAD_PROGRESS_EVENT: &str = "clonebox://update-download-progress";
+
+static UPDATE_DOWNLOAD_CANCEL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+fn update_cancel_flag() -> Arc<AtomicBool> {
+    UPDATE_DOWNLOAD_CANCEL
+        .get_or_init(|| Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+pub fn cancel_update_download() {
+    update_cancel_flag().store(true, Ordering::SeqCst);
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadProgressEvent {
+    pub asset_name: String,
+    pub stage: String, // "connecting" | "downloading" | "verifying" | "done" | "failed" | "cancelled"
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: f64, // 0..=100, or -1.0 when total_bytes == 0
+    pub speed_mbps: f64,
+    pub done: bool,
+    pub error: Option<String>,
+}
+
+pub fn compute_download_progress_percent(downloaded: u64, total: u64) -> f64 {
+    if total == 0 {
+        -1.0
+    } else {
+        ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+    }
+}
+
+fn emit_update_progress(app: Option<&tauri::AppHandle>, evt: UpdateDownloadProgressEvent) {
+    if let Some(handle) = app {
+        use tauri::Emitter;
+        let _ = handle.emit(UPDATE_DOWNLOAD_PROGRESS_EVENT, evt);
+    }
+}
 
 pub const DEFAULT_GITHUB_REPO: &str = "Ammar-AR7/CloneBox";
 pub const LATEST_RELEASE_API: &str =
@@ -161,6 +206,70 @@ fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
     a_parts.len().cmp(&b_parts.len())
+}
+
+/// Compares a package app version against a locally installed app version,
+/// supporting 1- to 4-segment Windows versions (`13.4.3.0` == `13.4.3`), `v` prefixes,
+/// build metadata, and prerelease suffixes. Returns `Unknown` if either side is missing
+/// or non-numeric.
+pub fn compare_app_versions(
+    pkg_ver: Option<&str>,
+    inst_ver: Option<&str>,
+) -> crate::models::VersionComparison {
+    use crate::models::VersionComparison;
+    use std::cmp::Ordering;
+
+    fn parse_flex_version(raw: &str) -> Option<([u64; 4], Option<String>)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let no_prefix = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        let without_build = no_prefix.split('+').next().unwrap_or(no_prefix);
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) => {
+                let p_trim = p.trim();
+                (c, (!p_trim.is_empty()).then(|| p_trim.to_string()))
+            }
+            None => (without_build, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.is_empty() || parts.len() > 4 {
+            return None;
+        }
+        let mut nums = [0u64; 4];
+        for (idx, p) in parts.iter().enumerate() {
+            nums[idx] = p.trim().parse::<u64>().ok()?;
+        }
+        Some((nums, pre))
+    }
+
+    let (Some(pv), Some(iv)) = (pkg_ver, inst_ver) else {
+        return VersionComparison::Unknown;
+    };
+    let (Some((p_nums, p_pre)), Some((i_nums, i_pre))) =
+        (parse_flex_version(pv), parse_flex_version(iv))
+    else {
+        return VersionComparison::Unknown;
+    };
+
+    match p_nums.cmp(&i_nums) {
+        Ordering::Greater => VersionComparison::Newer,
+        Ordering::Less => VersionComparison::Older,
+        Ordering::Equal => match (p_pre, i_pre) {
+            (None, None) => VersionComparison::Same,
+            (None, Some(_)) => VersionComparison::Newer,
+            (Some(_), None) => VersionComparison::Older,
+            (Some(a), Some(b)) => match compare_prerelease(&a, &b) {
+                Ordering::Greater => VersionComparison::Newer,
+                Ordering::Less => VersionComparison::Older,
+                Ordering::Equal => VersionComparison::Same,
+            },
+        },
+    }
 }
 
 /// Returns `true` if `latest` is strictly newer than `current` under semver precedence
@@ -424,6 +533,8 @@ fn winhttp_get_to_writer<W: std::io::Write>(
     extra_headers: Option<&str>,
     timeout_ms: i32,
     writer: &mut W,
+    cancel_flag: Option<&AtomicBool>,
+    mut on_progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<u64, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Networking::WinHttp::{
@@ -431,8 +542,8 @@ fn winhttp_get_to_writer<W: std::io::Write>(
         WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
         WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-        WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     let (host, port, path, is_https) = parse_https_url(url)?;
@@ -520,9 +631,35 @@ fn winhttp_get_to_writer<W: std::io::Write>(
             return Err(format!("GitHub returned HTTP {}", status_code));
         }
 
+        // Read Content-Length header as UTF-16 string so >4 GiB responses never truncate.
+        let mut content_length: u64 = 0;
+        let mut cl_buf = [0u16; 64];
+        let mut cl_bytes: u32 = (cl_buf.len() * std::mem::size_of::<u16>()) as u32;
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(cl_buf.as_mut_ptr().cast()),
+            &mut cl_bytes,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+        {
+            let chars = (cl_bytes as usize) / std::mem::size_of::<u16>();
+            let text = String::from_utf16_lossy(&cl_buf[..chars.min(cl_buf.len())]);
+            content_length = text.trim_matches('\0').trim().parse::<u64>().unwrap_or(0);
+        }
+
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(0, content_length);
+        }
+
         let mut total: u64 = 0;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                return Err("Update download cancelled by user.".to_string());
+            }
             let mut avail: u32 = 0;
             WinHttpQueryDataAvailable(req.0, &mut avail)
                 .map_err(|e| format!("WinHttpQueryDataAvailable failed: {}", e))?;
@@ -540,6 +677,9 @@ fn winhttp_get_to_writer<W: std::io::Write>(
                 .write_all(&buf[..read as usize])
                 .map_err(|e| format!("Failed writing response data: {}", e))?;
             total += read as u64;
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(total, content_length);
+            }
         }
         Ok(total)
     }
@@ -583,6 +723,8 @@ pub fn check_for_updates(current_version: &str) -> UpdateCheckResult {
             Some("Accept: application/vnd.github+json\r\n"),
             12_000,
             &mut buf,
+            None,
+            None,
         ) {
             Ok(_) => String::from_utf8_lossy(&buf).into_owned(),
             Err(e) => return offline_error_result(current_version, e),
@@ -638,6 +780,16 @@ pub fn download_and_verify_update(
     asset: &UpdateAssetInfo,
     launch: bool,
 ) -> Result<UpdateDownloadResult, String> {
+    download_and_verify_update_with_progress(asset, launch, None)
+}
+
+/// Same as `download_and_verify_update`, additionally emitting throttled
+/// `clonebox://update-download-progress` events when `app` is provided.
+pub fn download_and_verify_update_with_progress(
+    asset: &UpdateAssetInfo,
+    launch: bool,
+    app: Option<&tauri::AppHandle>,
+) -> Result<UpdateDownloadResult, String> {
     if !is_allowed_download_url(&asset.download_url) {
         return Err(format!(
             "Refusing untrusted update URL '{}'. Only GitHub HTTPS release URLs are allowed.",
@@ -656,23 +808,87 @@ pub fn download_and_verify_update(
     })?;
 
     let dest_path = updates_dir.join(&safe_name);
+    let cancel_flag = update_cancel_flag();
+    cancel_flag.store(false, Ordering::SeqCst);
+    let started = Instant::now();
+    let expected_total_hint = asset.size_bytes;
+
+    emit_update_progress(
+        app,
+        UpdateDownloadProgressEvent {
+            asset_name: safe_name.clone(),
+            stage: "connecting".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: expected_total_hint,
+            percent: 0.0,
+            speed_mbps: 0.0,
+            done: false,
+            error: None,
+        },
+    );
 
     #[cfg(target_os = "windows")]
     {
         use std::io::Write;
         let mut out_file = File::create(&dest_path)
             .map_err(|e| format!("Failed to create '{}': {}", dest_path.display(), e))?;
+        let mut last_emit = Instant::now();
+        let mut progress_cb = |downloaded: u64, content_len: u64| {
+            let total = if content_len > 0 {
+                content_len
+            } else {
+                expected_total_hint
+            };
+            if downloaded == 0 || last_emit.elapsed().as_millis() >= 100 || (total > 0 && downloaded >= total) {
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                let speed_mbps = (downloaded as f64 / (1024.0 * 1024.0)) / elapsed;
+                emit_update_progress(
+                    app,
+                    UpdateDownloadProgressEvent {
+                        asset_name: safe_name.clone(),
+                        stage: "downloading".to_string(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        percent: compute_download_progress_percent(downloaded, total),
+                        speed_mbps,
+                        done: false,
+                        error: None,
+                    },
+                );
+                last_emit = Instant::now();
+            }
+        };
         let dl_res = winhttp_get_to_writer(
             &asset.download_url,
             "CloneBox-Updater",
             None,
             60_000,
             &mut out_file,
+            Some(&cancel_flag),
+            Some(&mut progress_cb),
         );
         if let Err(e) = dl_res {
             drop(out_file);
             let _ = fs::remove_file(&dest_path);
-            return Err(format!("Update download failed: {}", e));
+            let cancelled = e.to_lowercase().contains("cancel");
+            emit_update_progress(
+                app,
+                UpdateDownloadProgressEvent {
+                    asset_name: safe_name.clone(),
+                    stage: if cancelled { "cancelled" } else { "failed" }.to_string(),
+                    downloaded_bytes: 0,
+                    total_bytes: expected_total_hint,
+                    percent: 0.0,
+                    speed_mbps: 0.0,
+                    done: true,
+                    error: Some(e.clone()),
+                },
+            );
+            return Err(if cancelled {
+                e
+            } else {
+                format!("Update download failed: {}", e)
+            });
         }
         if let Err(e) = out_file.flush() {
             drop(out_file);
@@ -716,6 +932,20 @@ pub fn download_and_verify_update(
         return Err("Downloaded update file is empty.".to_string());
     }
 
+    emit_update_progress(
+        app,
+        UpdateDownloadProgressEvent {
+            asset_name: safe_name.clone(),
+            stage: "verifying".to_string(),
+            downloaded_bytes: size_bytes,
+            total_bytes: size_bytes,
+            percent: 100.0,
+            speed_mbps: 0.0,
+            done: false,
+            error: None,
+        },
+    );
+
     let sha256_actual = match compute_file_sha256_hex(&dest_path) {
         Ok(h) => h,
         Err(e) => {
@@ -733,15 +963,43 @@ pub fn download_and_verify_update(
             .to_ascii_lowercase();
         if !expected.is_empty() && sha256_actual != expected {
             let _ = fs::remove_file(&dest_path);
-            return Err(format!(
+            let msg = format!(
                 "SHA-256 verification failed for '{}': expected {}, got {}. File was deleted.",
                 safe_name, expected, sha256_actual
-            ));
+            );
+            emit_update_progress(
+                app,
+                UpdateDownloadProgressEvent {
+                    asset_name: safe_name.clone(),
+                    stage: "failed".to_string(),
+                    downloaded_bytes: size_bytes,
+                    total_bytes: size_bytes,
+                    percent: 0.0,
+                    speed_mbps: 0.0,
+                    done: true,
+                    error: Some(msg.clone()),
+                },
+            );
+            return Err(msg);
         }
         !expected.is_empty()
     } else {
         false
     };
+
+    emit_update_progress(
+        app,
+        UpdateDownloadProgressEvent {
+            asset_name: safe_name.clone(),
+            stage: "done".to_string(),
+            downloaded_bytes: size_bytes,
+            total_bytes: size_bytes,
+            percent: 100.0,
+            speed_mbps: 0.0,
+            done: true,
+            error: None,
+        },
+    );
 
     let mut launched = false;
     if launch {
@@ -993,5 +1251,20 @@ mod tests {
         ));
         assert_eq!(sanitize_asset_filename("../evil/CloneBox Setup.exe").unwrap(), "CloneBox_Setup.exe");
         assert!(sanitize_asset_filename("..").is_err());
+    }
+
+    #[test]
+    fn compare_app_versions_and_download_percent_handle_edge_cases() {
+        use crate::models::VersionComparison;
+        assert_eq!(compare_app_versions(Some("13.4.3.0"), Some("13.4.3")), VersionComparison::Same);
+        assert_eq!(compare_app_versions(Some("v2.1.0"), Some("2.0.9")), VersionComparison::Newer);
+        assert_eq!(compare_app_versions(Some("1.0.0-beta.1"), Some("1.0.0")), VersionComparison::Older);
+        assert_eq!(compare_app_versions(Some("2.0"), Some("2.0.0.1")), VersionComparison::Older);
+        assert_eq!(compare_app_versions(Some("latest"), Some("1.0.0")), VersionComparison::Unknown);
+        assert_eq!(compare_app_versions(None, Some("1.0.0")), VersionComparison::Unknown);
+
+        assert_eq!(compute_download_progress_percent(50, 100), 50.0);
+        assert_eq!(compute_download_progress_percent(150, 100), 100.0);
+        assert_eq!(compute_download_progress_percent(1024, 0), -1.0);
     }
 }

@@ -728,6 +728,12 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
                 .as_deref()
                 .map(|r| r.to_ascii_lowercase());
 
+            let pkg_version_opt = app
+                .version
+                .clone()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+
             if is_store {
                 let store_match = store_installed.iter().find(|s| {
                     app_pfn.is_some_and(|p| s.package_family_name.eq_ignore_ascii_case(p))
@@ -737,11 +743,16 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
                 if let Some(s) = store_match {
                     let running = !s.install_location.is_empty()
                         && is_app_running(&s.install_location, "", &running_paths, &running_names);
+                    let inst_ver = Some(s.version.clone()).filter(|v| !v.is_empty());
+                    let version_comparison = crate::updater::compare_app_versions(
+                        pkg_version_opt.as_deref(),
+                        inst_ver.as_deref(),
+                    );
                     return ExistingAppStatus {
                         app_id: app.id.clone(),
                         app_name: app.name.clone(),
                         already_installed: true,
-                        installed_version: Some(s.version.clone()).filter(|v| !v.is_empty()),
+                        installed_version: inst_ver,
                         install_location: None,
                         is_running: running,
                         is_store_app: true,
@@ -751,6 +762,9 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
                             .store_product_id
                             .clone()
                             .or_else(|| s.store_product_id.clone()),
+                        package_version: pkg_version_opt,
+                        version_comparison,
+                        upgrade_safety: crate::models::UpgradeSafetyTier::SystemManagedWarning,
                     };
                 }
                 return ExistingAppStatus {
@@ -764,6 +778,9 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
                     package_family_name: app_pfn.map(|s| s.to_string()),
                     winget_hint: app.winget_hint.clone(),
                     store_product_id: app.store_product_id.clone(),
+                    package_version: pkg_version_opt,
+                    version_comparison: crate::models::VersionComparison::Unknown,
+                    upgrade_safety: crate::models::UpgradeSafetyTier::SystemManagedWarning,
                 };
             }
 
@@ -789,6 +806,28 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
                 } else {
                     Some(inst.install_location.clone())
                 };
+                let version_comparison = crate::updater::compare_app_versions(
+                    pkg_version_opt.as_deref(),
+                    inst.version.as_deref(),
+                );
+                let verdict = crate::safety::is_system_protected_app(
+                    &app.name,
+                    "",
+                    &inst.install_location,
+                    "",
+                    None,
+                    false,
+                    None,
+                );
+                let upgrade_safety = if verdict.protected
+                    || app.recipe_id.as_deref() == Some("visual_studio")
+                    || app.name.to_ascii_lowercase().contains("adobe")
+                    || app.name.to_ascii_lowercase().contains("vmware")
+                {
+                    crate::models::UpgradeSafetyTier::SystemManagedWarning
+                } else {
+                    crate::models::UpgradeSafetyTier::SafePortable
+                };
                 ExistingAppStatus {
                     app_id: app.id.clone(),
                     app_name: app.name.clone(),
@@ -800,6 +839,9 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
                     package_family_name: None,
                     winget_hint: None,
                     store_product_id: None,
+                    package_version: pkg_version_opt,
+                    version_comparison,
+                    upgrade_safety,
                 }
             } else {
                 // Still check if an executable with matching app id/compact name is running
@@ -824,6 +866,9 @@ pub fn detect_existing_apps_for_manifest(manifest: &PackageManifest) -> Vec<Exis
                     package_family_name: None,
                     winget_hint: None,
                     store_product_id: None,
+                    package_version: pkg_version_opt,
+                    version_comparison: crate::models::VersionComparison::Unknown,
+                    upgrade_safety: crate::models::UpgradeSafetyTier::SafePortable,
                 }
             }
         })

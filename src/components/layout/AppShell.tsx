@@ -23,7 +23,8 @@ import { useUIStore, isDarkTheme } from '@/core/store/useUIStore';
 import { getRouteForJobType, isCloneBoxJobBusy, useJobStore } from '@/core/store/useJobStore';
 import { APP_VERSION, getTranslations } from '@/core/i18n/translations';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
-import { Button, Modal } from '@/shared/ui';
+import { Button, Modal, ProgressBar } from '@/shared/ui';
+import { BidiRatio, BidiSpeed } from '@/shared/utils/format';
 import { TourContainer, useTourStore } from '@/features/tour';
 
 interface NavItem {
@@ -62,6 +63,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
   } = useJobStore();
   const [isSwitchingElevation, setIsSwitchingElevation] = useState(false);
   const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
+  const updateDownloadProgress = useJobStore((s) => s.updateDownloadProgress);
   const navigate = useNavigate();
   const openGuideModal = useTourStore((s) => s.openGuideModal);
   const isRtl = language === 'ar';
@@ -435,6 +437,47 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               </span>
             )}
           </div>
+          {isDownloadingUpdate && updateDownloadProgress && !updateDownloadProgress.done && (
+            <div className="w-full basis-full order-last pt-1.5 space-y-1">
+              <div className="flex items-center gap-2">
+                <div className="flex-1 min-w-0">
+                  <ProgressBar
+                    value={updateDownloadProgress.percent >= 0 ? updateDownloadProgress.percent : 40}
+                    label={
+                      updateDownloadProgress.stage === 'verifying'
+                        ? isRtl
+                          ? 'جاري التحقق من SHA-256...'
+                          : 'Verifying SHA-256...'
+                        : updateDownloadProgress.stage === 'connecting'
+                          ? isRtl
+                            ? 'جاري الاتصال بخادم GitHub...'
+                            : 'Connecting to GitHub...'
+                          : isRtl
+                            ? `جاري تحميل ${updateDownloadProgress.assetName}...`
+                            : `Downloading ${updateDownloadProgress.assetName}...`
+                    }
+                    animated
+                  />
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 px-2 text-[11px] text-rose-600 dark:text-rose-400"
+                  onClick={() => void cloneboxApi.cancelUpdateDownload?.()}
+                >
+                  {isRtl ? 'إلغاء' : 'Cancel'}
+                </Button>
+              </div>
+              <div className="flex items-center justify-between text-[10.5px] text-[var(--color-muted,#475E7A)] tabular-nums">
+                <BidiRatio
+                  processed={updateDownloadProgress.downloadedBytes}
+                  total={updateDownloadProgress.totalBytes}
+                  lang={isRtl}
+                />
+                <BidiSpeed mbps={updateDownloadProgress.speedMbps} lang={isRtl} />
+              </div>
+            </div>
+          )}
           <div className="flex items-center gap-1.5 shrink-0">
             <Button
               size="sm"

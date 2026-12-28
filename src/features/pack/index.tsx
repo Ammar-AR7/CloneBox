@@ -28,6 +28,7 @@ import { StepComponents } from './StepComponents';
 import { StepLayers } from './StepLayers';
 import { StepSecurity } from './StepSecurity';
 import { StepProgress } from './StepProgress';
+import { WslDistrosCard } from './components/WslDistrosCard';
 import {
   CATALOG_STALE_TIME_MS,
   DEV_STACKS_QUERY_KEY,
@@ -1019,7 +1020,8 @@ export const PackPage: React.FC = () => {
       )}
 
       {currentStep === 2 && (
-        <StepLayers
+        <div className="space-y-4">
+          <StepLayers
           footprints={footprints}
           isLoadingFootprints={footprintQuery.isPending}
           includeRuntime={includeRuntime}
@@ -1092,6 +1094,14 @@ export const PackPage: React.FC = () => {
             setBrowserPasswordCsvPaths((prev) => ({ ...prev, [profileKey]: csvPath }))
           }
         />
+        {devStacks.some(
+          (s) =>
+            selectedAppIds.includes(s.id) &&
+            (s.recipeId === 'docker' ||
+              s.name.toLowerCase().includes('docker') ||
+              s.name.toLowerCase().includes('wsl'))
+        ) && <WslDistrosCard language={language} mode="export" />}
+        </div>
       )}
 
       {currentStep === 3 && (

@@ -522,6 +522,8 @@ export interface LockingProcessInfo {
   name: string;
   exePath: string;
   lockedPaths: string[];
+  isCritical?: boolean;
+  canTerminate?: boolean;
 }
 
 export interface ConflictItem {
@@ -543,6 +545,9 @@ export interface RuntimeCheck {
   version?: string;
 }
 
+export type VersionComparison = 'newer' | 'same' | 'older' | 'unknown';
+export type UpgradeSafetyTier = 'safe_portable' | 'system_managed_warning';
+
 export interface ExistingAppStatus {
   appId: string;
   appName: string;
@@ -554,6 +559,9 @@ export interface ExistingAppStatus {
   packageFamilyName?: string;
   wingetHint?: string;
   storeProductId?: string;
+  packageVersion?: string;
+  versionComparison?: VersionComparison;
+  upgradeSafety?: UpgradeSafetyTier;
 }
 
 export interface StoreInstallLogEvent {
@@ -944,6 +952,93 @@ export interface UacExplorerResumeState {
   stackFilter: 'all' | 'detected' | 'partial' | 'not_detected';
   sortOption: 'name_asc' | 'name_desc' | 'size_desc' | 'size_asc';
   selectedIds: string[];
+}
+
+export interface UpdateDownloadProgressEvent {
+  assetName: string;
+  stage: 'connecting' | 'downloading' | 'verifying' | 'done' | 'failed' | 'cancelled';
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number; // 0..=100 or -1 when totalBytes == 0
+  speedMbps: number;
+  done: boolean;
+  error?: string;
+}
+
+export interface VsInstallerInstance {
+  installationPath: string;
+  displayName: string;
+  installationVersion: string;
+}
+
+export interface VsInstallerStatus {
+  installed: boolean;
+  installerPath?: string;
+  instances: VsInstallerInstance[];
+}
+
+export interface VsConfigApplyResult {
+  launched: boolean;
+  installerPath: string;
+  vsconfigPath: string;
+  commandPreview: string;
+  error?: string;
+}
+
+export interface WslDistroInfo {
+  name: string;
+  state: string;
+  version: number;
+  isDefault: boolean;
+  isDockerInternal: boolean;
+}
+
+export interface WslStatusResult {
+  available: boolean;
+  distros: WslDistroInfo[];
+  error?: string;
+}
+
+export interface WslOpResult {
+  success: boolean;
+  distroName: string;
+  outputPath?: string;
+  sizeBytes?: number;
+  error?: string;
+}
+
+export interface LanShareStatus {
+  active: boolean;
+  fileName?: string;
+  packageName?: string;
+  sizeBytes: number;
+  sha256?: string;
+  port?: number;
+  pin?: string;
+  localIps: string[];
+  expiresAt?: string;
+  failedAttempts: number;
+  lockedOut: boolean;
+}
+
+export interface LanShareManifest {
+  fileName: string;
+  packageName: string;
+  sizeBytes: number;
+  sha256: string;
+  expiresAt: string;
+}
+
+export interface LanTransferProgressEvent {
+  direction: 'send' | 'receive';
+  fileName: string;
+  transferredBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedMbps: number;
+  stage: 'connecting' | 'transferring' | 'verifying' | 'done' | 'failed' | 'cancelled';
+  done: boolean;
+  error?: string;
 }
 
 export interface UacResumeState {

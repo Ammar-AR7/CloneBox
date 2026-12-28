@@ -311,6 +311,26 @@ const SfxInstallerFrame: React.FC<{ bootstrap: SfxBootstrapInfo }> = ({ bootstra
 function UpdateCheckerBridge({ isSfxInstaller }: { isSfxInstaller: boolean }) {
   useEffect(() => {
     if (isSfxInstaller || !isTauriRuntime()) return;
+    if (typeof cloneboxApi.onUpdateDownloadProgress !== 'function') return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void cloneboxApi
+      .onUpdateDownloadProgress((evt) => {
+        if (!active) return;
+        useJobStore.getState().setUpdateDownloadProgress(evt);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [isSfxInstaller]);
+
+  useEffect(() => {
+    if (isSfxInstaller || !isTauriRuntime()) return;
     if (typeof cloneboxApi.checkForUpdates !== 'function') return;
 
     let cancelled = false;

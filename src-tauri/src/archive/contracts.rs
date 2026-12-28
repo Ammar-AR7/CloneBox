@@ -2877,6 +2877,202 @@ pub fn run_real_smoke_tests(recipe_ids: &[String]) -> Vec<SmokeTestCheckResult> 
 }
 
 // ---------------------------------------------------------------------------
+// Visual Studio `.vsconfig` Detection & Direct Installer Launch (v2.2.0)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VsInstallerInstance {
+    pub installation_path: String,
+    pub display_name: String,
+    pub installation_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VsInstallerStatus {
+    pub installed: bool,
+    pub installer_path: Option<String>,
+    pub instances: Vec<VsInstallerInstance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VsConfigApplyResult {
+    pub launched: bool,
+    pub installer_path: String,
+    pub vsconfig_path: String,
+    pub command_preview: String,
+    pub error: Option<String>,
+}
+
+/// Validates `.vsconfig` JSON size and structure (must contain a non-empty `components` array of strings).
+pub fn validate_vsconfig_json(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(".vsconfig JSON is empty.".to_string());
+    }
+    if trimmed.len() > 512 * 1024 {
+        return Err(".vsconfig JSON exceeds the 512 KB safety limit.".to_string());
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Invalid .vsconfig JSON: {}", e))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| ".vsconfig root must be a JSON object.".to_string())?;
+    let comps = obj
+        .get("components")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| ".vsconfig is missing a 'components' array.".to_string())?;
+    if comps.is_empty() {
+        return Err(".vsconfig contains zero components to install.".to_string());
+    }
+    let valid_count = comps
+        .iter()
+        .filter_map(|c| c.as_str())
+        .filter(|s| {
+            let t = s.trim();
+            !t.is_empty() && !t.chars().any(|ch| ch.is_control())
+        })
+        .count();
+    if valid_count != comps.len() {
+        return Err(".vsconfig contains invalid component entries.".to_string());
+    }
+    Ok(valid_count)
+}
+
+pub fn detect_vs_installer_status() -> VsInstallerStatus {
+    let mut installer_path: Option<PathBuf> = None;
+    let mut vswhere_path: Option<PathBuf> = None;
+
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(base) = std::env::var(env_key) {
+            let dir = PathBuf::from(base)
+                .join("Microsoft Visual Studio")
+                .join("Installer");
+            let inst = dir.join("vs_installer.exe");
+            if installer_path.is_none() && inst.is_file() {
+                installer_path = Some(inst);
+            }
+            let vsw = dir.join("vswhere.exe");
+            if vswhere_path.is_none() && vsw.is_file() {
+                vswhere_path = Some(vsw);
+            }
+        }
+    }
+
+    let mut instances = Vec::new();
+    if let Some(vsw) = vswhere_path {
+        let mut cmd = Command::new(&vsw);
+        cmd.args(["-all", "-format", "json"]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                if let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) {
+                    for item in arr {
+                        let path = item
+                            .get("installationPath")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        if path.is_empty() {
+                            continue;
+                        }
+                        let name = item
+                            .get("displayName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Visual Studio")
+                            .to_string();
+                        let version = item
+                            .get("installationVersion")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        instances.push(VsInstallerInstance {
+                            installation_path: path,
+                            display_name: name,
+                            installation_version: version,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    VsInstallerStatus {
+        installed: installer_path.is_some(),
+        installer_path: installer_path.map(|p| p.to_string_lossy().to_string()),
+        instances,
+    }
+}
+
+pub fn apply_vsconfig_workload(
+    vsconfig_json: &str,
+    install_path: Option<&str>,
+    passive: bool,
+) -> Result<VsConfigApplyResult, String> {
+    let _count = validate_vsconfig_json(vsconfig_json)?;
+    let status = detect_vs_installer_status();
+    let Some(installer_path) = status.installer_path else {
+        return Err(
+            "Visual Studio Installer (vs_installer.exe) was not found on this machine. Install Visual Studio first or export the .vsconfig file."
+                .to_string(),
+        );
+    };
+
+    if let Some(ip) = install_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if ip.chars().any(|c| c.is_control()) || !Path::new(ip).is_dir() {
+            return Err(format!("Selected Visual Studio install path does not exist: '{}'", ip));
+        }
+    }
+
+    let cfg_dir = std::env::temp_dir().join("CloneBoxVsConfig");
+    std::fs::create_dir_all(&cfg_dir)
+        .map_err(|e| format!("Failed creating temp vsconfig folder: {}", e))?;
+    let cfg_path = cfg_dir.join(format!("clonebox-{}.vsconfig", uuid::Uuid::new_v4()));
+    std::fs::write(&cfg_path, vsconfig_json.trim())
+        .map_err(|e| format!("Failed writing .vsconfig temp file: {}", e))?;
+
+    let mut args: Vec<String> = vec!["modify".to_string()];
+    if let Some(ip) = install_path.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--installPath".to_string());
+        args.push(ip.to_string());
+    } else {
+        args.push("--all".to_string());
+    }
+    args.push("--config".to_string());
+    args.push(cfg_path.to_string_lossy().to_string());
+    args.push("--norestart".to_string());
+    if passive {
+        args.push("--passive".to_string());
+    }
+
+    let preview = format!("\"{}\" {}", installer_path, args.join(" "));
+    let spawn_res = Command::new(&installer_path).args(&args).spawn();
+    match spawn_res {
+        Ok(_) => Ok(VsConfigApplyResult {
+            launched: true,
+            installer_path,
+            vsconfig_path: cfg_path.to_string_lossy().to_string(),
+            command_preview: preview,
+            error: None,
+        }),
+        Err(e) => Ok(VsConfigApplyResult {
+            launched: false,
+            installer_path,
+            vsconfig_path: cfg_path.to_string_lossy().to_string(),
+            command_preview: preview,
+            error: Some(format!("Failed launching Visual Studio Installer: {}", e)),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
 
@@ -3153,5 +3349,19 @@ mod tests {
         assert!(!checks[1].passed);
         assert!(checks[1].repairable);
         assert!(!checks[2].passed);
+    }
+
+    #[test]
+    fn validate_vsconfig_json_enforces_structure_and_non_empty_components() {
+        assert_eq!(
+            validate_vsconfig_json(
+                r#"{"version":"1.0","components":["Microsoft.VisualStudio.Workload.NativeDesktop"]}"#
+            )
+            .unwrap(),
+            1
+        );
+        assert!(validate_vsconfig_json("").is_err());
+        assert!(validate_vsconfig_json(r#"{"version":"1.0","components":[]}"#).is_err());
+        assert!(validate_vsconfig_json(r#"{"version":"1.0"}"#).is_err());
     }
 }

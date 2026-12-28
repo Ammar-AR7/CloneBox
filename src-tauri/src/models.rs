@@ -580,6 +580,10 @@ pub struct LockingProcessInfo {
     pub name: String,
     pub exe_path: String,
     pub locked_paths: Vec<String>,
+    #[serde(default)]
+    pub is_critical: bool,
+    #[serde(default = "default_true_val")]
+    pub can_terminate: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -607,6 +611,24 @@ pub struct RuntimeCheck {
     pub version: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionComparison {
+    Newer,
+    Same,
+    Older,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeSafetyTier {
+    #[default]
+    SafePortable,
+    SystemManagedWarning,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExistingAppStatus {
@@ -624,6 +646,12 @@ pub struct ExistingAppStatus {
     pub winget_hint: Option<String>,
     #[serde(default)]
     pub store_product_id: Option<String>,
+    #[serde(default)]
+    pub package_version: Option<String>,
+    #[serde(default)]
+    pub version_comparison: VersionComparison,
+    #[serde(default)]
+    pub upgrade_safety: UpgradeSafetyTier,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
