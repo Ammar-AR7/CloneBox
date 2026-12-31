@@ -10,6 +10,9 @@ import type {
   BrowserDiscoveryResult,
   CatalogScanResult,
   CompressionEstimateReport,
+  CompressionPolicy,
+  ComputeBackend,
+  ComputeBackendStatus,
   ContractApplyReport,
   CustomAppEntry,
   CustomAppProbeResult,
@@ -25,6 +28,7 @@ import type {
   HealthCheckItem,
   HealthCheckResult,
   InstalledApp,
+  JobPriority,
   JobProgressEvent,
   LockingProcessInfo,
   MoveLocalConfig,
@@ -36,6 +40,7 @@ import type {
   PreflightReport,
   PurgeConfig,
   PurgeResult,
+  ResourcePlanReport,
   RestoreConfig,
   RestoreResult,
   SfxBootstrapInfo,
@@ -162,6 +167,13 @@ export const cloneboxApi = {
     level: number;
     encrypted: boolean;
     exportSfx?: boolean;
+    compressionPolicy?: CompressionPolicy;
+    computeBackend?: ComputeBackend;
+    appIds?: string[];
+    extraPaths?: string[];
+    includeRuntime?: boolean;
+    includeCache?: boolean;
+    exclusionGlobs?: string[];
   }): Promise<CompressionEstimateReport> =>
     safeInvoke<CompressionEstimateReport>('estimate_compression_profile', params),
 
@@ -198,6 +210,21 @@ export const cloneboxApi = {
 
   cancelJob: (params: { jobId: string }): Promise<boolean> =>
     safeInvoke<boolean>('cancel_job', params),
+
+  pauseJob: (params: { jobId: string }): Promise<boolean> =>
+    safeInvoke<boolean>('pause_job', params),
+
+  resumeJob: (params: { jobId: string }): Promise<boolean> =>
+    safeInvoke<boolean>('resume_job', params),
+
+  setJobPriority: (params: { jobId: string; priority: JobPriority }): Promise<boolean> =>
+    safeInvoke<boolean>('set_job_priority', params),
+
+  detectComputeBackends: (): Promise<ComputeBackendStatus> =>
+    safeInvoke<ComputeBackendStatus>('detect_compute_backends'),
+
+  getActiveResourcePlan: (): Promise<ResourcePlanReport> =>
+    safeInvoke<ResourcePlanReport>('get_active_resource_plan'),
 
   // Local Drive Mover & Purge
   moveLocalApp: (params: { config: MoveLocalConfig }): Promise<MoveLocalResult> =>

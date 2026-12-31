@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Cpu,
   FolderCheck,
   FolderOpen,
   Gauge,
@@ -15,20 +16,21 @@ import {
   Layers,
   Lock,
   PackagePlus,
+  Pause,
+  Play,
+  Plus,
   RefreshCw,
   Square,
+  X,
   XCircle,
 } from 'lucide-react';
 import { Badge, Button, Card, ProgressBar } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
-import { useJobStore } from '@/core/store/useJobStore';
+import { type PackJobSession, useJobStore } from '@/core/store/useJobStore';
 import { BidiBytes, BidiDuration, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
-import type { JobProgressEvent, PackResult } from '@/types/clonebox';
-import {
-  formatDigitalClock,
-  getPackCopy,
-} from './utils';
+import type { JobPriority, JobProgressEvent, PackResult } from '@/types/clonebox';
+import { formatDigitalClock, getPackCopy } from './utils';
 
 interface StepProgressProps {
   isPacking: boolean;
@@ -37,9 +39,12 @@ interface StepProgressProps {
   packError: string | null;
   packageName?: string;
   outputPath?: string;
+  sessions?: PackJobSession[];
   onRetry: () => void;
   onBackToSettings: () => void;
   onResetWizard: () => void;
+  onStartNewParallelPack?: () => void;
+  onDismissSession?: (jobId: string) => void;
 }
 
 export const StepProgress: React.FC<StepProgressProps> = ({
@@ -49,37 +54,150 @@ export const StepProgress: React.FC<StepProgressProps> = ({
   packError,
   packageName,
   outputPath,
+  sessions,
   onRetry,
   onBackToSettings,
   onResetWizard,
+  onStartNewParallelPack,
+  onDismissSession,
 }) => {
   const language = useUIStore((s) => s.language);
   const addToast = useJobStore((s) => s.addToast);
-  const packSession = useJobStore((s) => s.packSession ?? null);
-  const jobStartedAtMs = useJobStore((s) => s.jobStartedAtMs ?? {});
-  const cancellingJobId = useJobStore((s) => s.cancellingJobId);
-  const setCancellingJobId = useJobStore((s) => s.setCancellingJobId);
   const navigate = useNavigate();
   const copy = getPackCopy(language);
+
+  const sessionList: PackJobSession[] =
+    sessions && sessions.length > 0
+      ? sessions
+      : [
+          {
+            jobId: liveProgress?.jobId ?? 'single',
+            inProgress: isPacking,
+            packageName: packageName ?? '',
+            outputPath: outputPath ?? '',
+            progress: liveProgress,
+            result: packResult,
+            error: packError,
+          },
+        ];
+
+  const activeCount = sessionList.filter((s) => s.inProgress).length;
+
+  return (
+    <div className="space-y-4">
+      {(onStartNewParallelPack || sessionList.length > 1) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div className="flex items-center gap-2 text-xs font-bold text-[var(--color-title,#0E284D)]">
+            <Layers className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />
+            <span>
+              {language === 'ar'
+                ? `قائمة التغليف (${activeCount} نشط من أصل ${sessionList.length})`
+                : `Pack Queue (${activeCount} active / ${sessionList.length} total)`}
+            </span>
+          </div>
+          {onStartNewParallelPack && (
+            <Button
+              variant="primary"
+              size="sm"
+              data-testid="start-new-parallel-pack-btn"
+              onClick={onStartNewParallelPack}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{language === 'ar' ? '+ تغليف حزمة جديدة بالتوازي' : '+ Pack Another Bundle'}</span>
+            </Button>
+          )}
+        </div>
+      )}
+
+      <div
+        data-testid="pack-queue-cards"
+        className={`space-y-4 ${sessionList.length > 1 ? 'max-h-[68vh] overflow-y-auto pe-1' : ''}`}
+      >
+        {sessionList.map((sess, idx) => (
+          <PackJobCard
+            key={sess.jobId ?? `${sess.packageName}-${idx}`}
+            session={sess}
+            isSingle={sessionList.length === 1}
+            language={language}
+            copy={copy}
+            addToast={addToast}
+            onNavigateVault={() => void navigate({ to: '/vault' })}
+            onRetry={onRetry}
+            onBackToSettings={onBackToSettings}
+            onResetWizard={onResetWizard}
+            onDismiss={
+              sess.jobId && onDismissSession && !sess.inProgress
+                ? () => onDismissSession(sess.jobId!)
+                : undefined
+            }
+          />
+        ))}
+      </div>
+    </div>
+  );
+};
+
+interface PackJobCardProps {
+  session: PackJobSession;
+  isSingle: boolean;
+  language: 'ar' | 'en';
+  copy: ReturnType<typeof getPackCopy>;
+  addToast: ReturnType<typeof useJobStore.getState>['addToast'];
+  onNavigateVault: () => void;
+  onRetry: () => void;
+  onBackToSettings: () => void;
+  onResetWizard: () => void;
+  onDismiss?: () => void;
+}
+
+const PackJobCard: React.FC<PackJobCardProps> = ({
+  session,
+  isSingle,
+  language,
+  copy,
+  addToast,
+  onNavigateVault,
+  onRetry,
+  onBackToSettings,
+  onResetWizard,
+  onDismiss,
+}) => {
+  const isAr = language === 'ar';
+  const cancellingJobId = useJobStore((s) => s.cancellingJobId);
+  const setCancellingJobId = useJobStore((s) => s.setCancellingJobId);
+  const patchPackSession = useJobStore((s) => s.patchPackSession);
+  const jobStartedAtMs = useJobStore((s) => s.jobStartedAtMs ?? {});
+  const fallbackSessionStart = useJobStore((s) => s.packSession?.startedAtMs);
+
   const [cancelling, setCancelling] = useState(false);
+  const [togglingPause, setTogglingPause] = useState(false);
+  const [updatingPriority, setUpdatingPriority] = useState(false);
   const [showSkippedFiles, setShowSkippedFiles] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const fallbackStartRef = useRef<number | null>(null);
 
+  const liveProgress = session.progress ?? null;
+  const packResult = session.result;
+  const effectiveError = session.error || liveProgress?.error || null;
   const isCancelled = Boolean(liveProgress?.cancelled);
-  const effectiveError = packError || liveProgress?.error || null;
   const isRunning =
-    isPacking ||
+    session.inProgress ||
     Boolean(
       liveProgress &&
         !liveProgress.done &&
         !liveProgress.cancelled &&
         !liveProgress.error
     );
+  const isPaused = Boolean(session.paused || liveProgress?.paused);
+  const effectivePriority: JobPriority =
+    session.priority ?? liveProgress?.priority ?? 'normal';
+  const allocatedWorkers = session.allocatedWorkers ?? liveProgress?.allocatedWorkers;
+  const jobId = session.jobId && session.jobId !== 'single' ? session.jobId : liveProgress?.jobId;
 
   const storeStartedAtMs =
-    packSession?.startedAtMs ??
-    (liveProgress?.jobId ? jobStartedAtMs[liveProgress.jobId] : undefined);
+    session.startedAtMs ??
+    (jobId ? jobStartedAtMs[jobId] : undefined) ??
+    fallbackSessionStart;
 
   useEffect(() => {
     if (!isRunning) {
@@ -97,11 +215,10 @@ export const StepProgress: React.FC<StepProgressProps> = ({
     }, 1000);
     return () => window.clearInterval(id);
   }, [isRunning, storeStartedAtMs]);
-  const isCancelling =
-    cancelling || Boolean(liveProgress?.jobId && cancellingJobId === liveProgress.jobId);
+
+  const isCancelling = cancelling || Boolean(jobId && cancellingJobId === jobId);
 
   const handleSafeCancel = async () => {
-    const jobId = liveProgress?.jobId;
     if (!jobId) return;
     setCancelling(true);
     setCancellingJobId(jobId);
@@ -110,7 +227,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
     } catch (err) {
       setCancellingJobId(null);
       addToast({
-        title: language === 'ar' ? 'تعذر إرسال أمر الإلغاء' : 'Cancel failed',
+        title: isAr ? 'تعذر إرسال أمر الإلغاء' : 'Cancel failed',
         description: err instanceof Error ? err.message : String(err),
         variant: 'danger',
       });
@@ -119,12 +236,51 @@ export const StepProgress: React.FC<StepProgressProps> = ({
     }
   };
 
+  const handleTogglePause = async () => {
+    if (!jobId) return;
+    setTogglingPause(true);
+    try {
+      if (isPaused) {
+        await cloneboxApi.resumeJob({ jobId });
+        patchPackSession(jobId, { paused: false });
+      } else {
+        await cloneboxApi.pauseJob({ jobId });
+        patchPackSession(jobId, { paused: true });
+      }
+    } catch (err) {
+      addToast({
+        title: isAr ? 'تعذر تغيير حالة الإيقاف المؤقت' : 'Pause/Resume failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setTogglingPause(false);
+    }
+  };
+
+  const handleChangePriority = async (next: JobPriority) => {
+    if (!jobId || next === effectivePriority) return;
+    setUpdatingPriority(true);
+    try {
+      await cloneboxApi.setJobPriority({ jobId, priority: next });
+      patchPackSession(jobId, { priority: next });
+    } catch (err) {
+      addToast({
+        title: isAr ? 'تعذر تغيير الأولوية' : 'Priority update failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setUpdatingPriority(false);
+    }
+  };
+
   const handleOpenInExplorer = async (targetPath: string) => {
     try {
       await cloneboxApi.openInExplorer({ path: targetPath });
     } catch (err) {
       addToast({
-        title: language === 'ar' ? 'تعذر فتح المجلد' : 'Failed to open Explorer',
+        title: isAr ? 'تعذر فتح المجلد' : 'Failed to open Explorer',
         description: err instanceof Error ? err.message : String(err),
         variant: 'danger',
       });
@@ -153,6 +309,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
             <div>
               <h2 className="text-base sm:text-lg font-extrabold text-[var(--color-title,#0E284D)]">
                 {copy.step4.completedTitle}
+                {session.packageName ? ` (${session.packageName})` : ''}
               </h2>
               <p
                 dir="ltr"
@@ -163,27 +320,36 @@ export const StepProgress: React.FC<StepProgressProps> = ({
             </div>
           </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {(packResult.skippedLockedFiles?.length ?? 0) > 0 && (
-                <Badge variant="warning" className="self-start sm:self-center">
-                  <AlertTriangle className="w-3 h-3" />
-                  <span>
-                    {language === 'ar'
-                      ? `${packResult.skippedLockedFiles!.length} ملف متخطى`
-                      : `${packResult.skippedLockedFiles!.length} skipped`}
-                  </span>
-                </Badge>
-              )}
-              {packResult.encrypted && (
-                <Badge variant="primary" className="self-start sm:self-center">
-                  <Lock className="w-3 h-3" />
-                  <span>{copy.step4.encryptedBadge}</span>
-                </Badge>
-              )}
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {(packResult.skippedLockedFiles?.length ?? 0) > 0 && (
+              <Badge variant="warning" className="self-start sm:self-center">
+                <AlertTriangle className="w-3 h-3" />
+                <span>
+                  {isAr
+                    ? `${packResult.skippedLockedFiles!.length} ملف متخطى`
+                    : `${packResult.skippedLockedFiles!.length} skipped`}
+                </span>
+              </Badge>
+            )}
+            {packResult.encrypted && (
+              <Badge variant="primary" className="self-start sm:self-center">
+                <Lock className="w-3 h-3" />
+                <span>{copy.step4.encryptedBadge}</span>
+              </Badge>
+            )}
+            {onDismiss && (
+              <button
+                type="button"
+                aria-label={isAr ? 'إغلاق البطاقة' : 'Dismiss card'}
+                onClick={onDismiss}
+                className="p-1.5 rounded-lg text-[var(--color-muted,#475E7A)] hover:bg-slate-200/60 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Metrics Grid */}
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
           <MetricBox
             icon={<HardDrive className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
@@ -306,14 +472,14 @@ export const StepProgress: React.FC<StepProgressProps> = ({
                 <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
                 <div className="min-w-0 space-y-0.5">
                   <p className="text-xs font-extrabold text-amber-900 dark:text-amber-200">
-                    {language === 'ar'
+                    {isAr
                       ? `تنبيه سلامة الحزمة: تم تخطي ${skippedLockedFiles.length} ملفاً مقفولاً من النظام أثناء التغليف`
                       : `Safety Notice: ${skippedLockedFiles.length} locked/unreadable file(s) were skipped during packing`}
                   </p>
                   <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
-                    {language === 'ar'
+                    {isAr
                       ? 'هذه الملفات كانت مقفولة حصرياً بواسطة النظام أو برنامج شغال (مثل قواعد بيانات SQLite). الحزمة صالحة لباقي الملفات، ولنقل مطابق 100% أغلق البرنامج ثم أعد التغليف.'
-                      : 'These files held exclusive locks by the OS or a running process (such as open SQLite/browser files). The rest of the archive is intact; close the app and re-pack if these files are required.'}
+                      : 'These files held exclusive locks by the OS or a running process. The rest of the archive is intact; close the app and re-pack if required.'}
                   </p>
                 </div>
               </div>
@@ -324,10 +490,10 @@ export const StepProgress: React.FC<StepProgressProps> = ({
               >
                 <span>
                   {showSkippedFiles
-                    ? language === 'ar'
+                    ? isAr
                       ? 'إخفاء المسارات'
                       : 'Hide paths'
-                    : language === 'ar'
+                    : isAr
                       ? 'عرض المسارات'
                       : 'Show paths'}
                 </span>
@@ -354,10 +520,14 @@ export const StepProgress: React.FC<StepProgressProps> = ({
         )}
 
         <div className="pt-2 border-t border-[var(--surface-border,#DDE7F3)] flex flex-wrap items-center justify-between gap-2">
-          <Button variant="ghost" size="sm" onClick={onResetWizard}>
-            <PackagePlus className="w-3.5 h-3.5" />
-            <span>{copy.step4.newPackage}</span>
-          </Button>
+          {isSingle ? (
+            <Button variant="ghost" size="sm" onClick={onResetWizard}>
+              <PackagePlus className="w-3.5 h-3.5" />
+              <span>{copy.step4.newPackage}</span>
+            </Button>
+          ) : (
+            <span />
+          )}
 
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -368,11 +538,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
               <FolderOpen className="w-3.5 h-3.5" />
               <span>{copy.step4.openExplorer}</span>
             </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => void navigate({ to: '/vault' })}
-            >
+            <Button variant="primary" size="sm" onClick={onNavigateVault}>
               <Archive className="w-3.5 h-3.5" />
               <span>{copy.step4.viewVault}</span>
             </Button>
@@ -390,43 +556,60 @@ export const StepProgress: React.FC<StepProgressProps> = ({
           isCancelled ? 'border-amber-500/35' : 'border-rose-500/35'
         }`}
       >
-        <div className="flex items-start gap-3">
-          <div
-            className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
-              isCancelled
-                ? 'bg-amber-500/15 text-amber-500'
-                : 'bg-rose-500/15 text-rose-500'
-            }`}
-          >
-            <XCircle className="w-6 h-6" />
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0 flex-1">
+            <div
+              className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
+                isCancelled
+                  ? 'bg-amber-500/15 text-amber-500'
+                  : 'bg-rose-500/15 text-rose-500'
+              }`}
+            >
+              <XCircle className="w-6 h-6" />
+            </div>
+            <div className="min-w-0 flex-1 space-y-1">
+              <h2 className="text-base font-extrabold text-[var(--color-title,#0E284D)]">
+                {isCancelled ? copy.step4.cancelledTitle : copy.step4.failedTitle}
+                {session.packageName ? ` (${session.packageName})` : ''}
+              </h2>
+              {effectiveError && (
+                <p className="text-xs text-[var(--color-muted,#475E7A)] break-all selectable-text">
+                  {effectiveError}
+                </p>
+              )}
+            </div>
           </div>
-          <div className="min-w-0 flex-1 space-y-1">
-            <h2 className="text-base font-extrabold text-[var(--color-title,#0E284D)]">
-              {isCancelled ? copy.step4.cancelledTitle : copy.step4.failedTitle}
-            </h2>
-            {effectiveError && (
-              <p className="text-xs text-[var(--color-muted,#475E7A)] break-all selectable-text">
-                {effectiveError}
-              </p>
-            )}
-          </div>
+          {onDismiss && (
+            <button
+              type="button"
+              aria-label={isAr ? 'إغلاق البطاقة' : 'Dismiss card'}
+              onClick={onDismiss}
+              className="p-1.5 rounded-lg text-[var(--color-muted,#475E7A)] hover:bg-slate-200/60 dark:hover:bg-slate-800"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[var(--surface-border,#DDE7F3)]">
-          <Button variant="outline" size="sm" onClick={onBackToSettings}>
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>{copy.step4.backToSettings}</span>
-          </Button>
-          <Button variant="primary" size="sm" onClick={onRetry}>
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>{copy.step4.retryBtn}</span>
-          </Button>
+          {isSingle && (
+            <>
+              <Button variant="outline" size="sm" onClick={onBackToSettings}>
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>{copy.step4.backToSettings}</span>
+              </Button>
+              <Button variant="primary" size="sm" onClick={onRetry}>
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>{copy.step4.retryBtn}</span>
+              </Button>
+            </>
+          )}
         </div>
       </Card>
     );
   }
 
-  // Running Live Progress State
+  // Running / Paused Live Progress State
   const percent = liveProgress?.percent ?? 0;
   const clampedPercent = Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0));
   const ratioPct =
@@ -435,47 +618,108 @@ export const StepProgress: React.FC<StepProgressProps> = ({
       : '--';
 
   return (
-    <Card className="p-5 sm:p-6 space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <Card
+      data-testid={`pack-job-card-${jobId ?? 'single'}`}
+      className={`p-5 sm:p-6 space-y-4 ${isPaused ? 'border-amber-500/45' : ''}`}
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2.5">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-9 h-9 rounded-xl bg-[#00A0FF]/12 text-[var(--color-primary,#00A0FF)] flex items-center justify-center shrink-0">
-            <div className="w-4 h-4 rounded-full border-2 border-current border-t-transparent animate-spin" />
+          <div
+            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+              isPaused
+                ? 'bg-amber-500/15 text-amber-500'
+                : 'bg-[#00A0FF]/12 text-[var(--color-primary,#00A0FF)]'
+            }`}
+          >
+            {isPaused ? (
+              <Pause className="w-4 h-4" />
+            ) : (
+              <div className="w-4 h-4 rounded-full border-2 border-current border-t-transparent animate-spin" />
+            )}
           </div>
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <h2 className="text-sm sm:text-base font-extrabold text-[var(--color-title,#0E284D)]">
-                {copy.step4.packingTitle}
-                {packageName ? ` (${packageName})` : ''}
+                {isPaused
+                  ? isAr
+                    ? 'متوقف مؤقتاً'
+                    : 'Paused'
+                  : copy.step4.packingTitle}
+                {session.packageName ? ` (${session.packageName})` : ''}
               </h2>
-              <Badge variant="primary" className="tabular-nums font-extrabold">
+              <Badge variant={isPaused ? 'warning' : 'primary'} className="tabular-nums font-extrabold">
                 <BidiValue>{Math.round(clampedPercent)}%</BidiValue>
               </Badge>
+              {allocatedWorkers !== undefined && allocatedWorkers > 0 && !isPaused && (
+                <Badge variant="neutral" className="text-[10px] tabular-nums">
+                  <Cpu className="w-3 h-3" />
+                  <span>
+                    {allocatedWorkers} {isAr ? 'خيوط' : 'thr'}
+                  </span>
+                </Badge>
+              )}
+              {(session.computeBackend || liveProgress?.computeBackend) && (
+                <Badge variant="neutral" className="text-[10px] uppercase">
+                  {liveProgress?.computeBackend ?? session.computeBackend}
+                </Badge>
+              )}
             </div>
             <p className="text-xs text-[var(--color-muted,#475E7A)]">
-              {liveProgress?.stage ||
-                (language === 'ar' ? 'تهيئة التدفق...' : 'Initializing pipeline...')}
+              {isPaused
+                ? isAr
+                  ? 'تم إيقاف القراءة والضغط مؤقتاً — 0% استهلاك معالج.'
+                  : 'Paused cleanly — zero CPU usage until resumed.'
+                : liveProgress?.stage || (isAr ? 'تهيئة التدفق...' : 'Initializing pipeline...')}
             </p>
-            {outputPath && (
+            {session.outputPath && (
               <p
                 dir="ltr"
                 className="text-[11px] font-mono text-[var(--color-muted,#475E7A)] truncate max-w-md mt-0.5"
               >
-                {outputPath}
+                {session.outputPath}
               </p>
             )}
           </div>
         </div>
 
-        <Button
-          variant="danger"
-          size="sm"
-          disabled={!liveProgress?.jobId || isCancelling}
-          loading={isCancelling}
-          onClick={() => void handleSafeCancel()}
-        >
-          {!isCancelling && <Square className="w-3.5 h-3.5" />}
-          <span>{isCancelling ? copy.step4.cancelling : copy.step4.cancelBtn}</span>
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {jobId && (
+            <select
+              aria-label={isAr ? 'أولوية الحزمة' : 'Job priority'}
+              value={effectivePriority}
+              disabled={updatingPriority}
+              onChange={(e) => void handleChangePriority(e.target.value as JobPriority)}
+              className="h-8 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] px-2 text-[11px] font-bold text-[var(--color-title,#0E284D)]"
+            >
+              <option value="low">{isAr ? 'أولوية منخفضة' : 'Low Priority'}</option>
+              <option value="normal">{isAr ? 'أولوية عادية' : 'Normal Priority'}</option>
+              <option value="high">{isAr ? 'أولوية عالية' : 'High Priority'}</option>
+            </select>
+          )}
+
+          {jobId && (
+            <Button
+              variant={isPaused ? 'primary' : 'outline'}
+              size="sm"
+              loading={togglingPause}
+              onClick={() => void handleTogglePause()}
+            >
+              {!togglingPause && (isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />)}
+              <span>{isPaused ? (isAr ? 'استئناف' : 'Resume') : isAr ? 'إيقاف مؤقت' : 'Pause'}</span>
+            </Button>
+          )}
+
+          <Button
+            variant="danger"
+            size="sm"
+            disabled={!jobId || isCancelling}
+            loading={isCancelling}
+            onClick={() => void handleSafeCancel()}
+          >
+            {!isCancelling && <Square className="w-3.5 h-3.5" />}
+            <span>{isCancelling ? copy.step4.cancelling : copy.step4.cancelBtn}</span>
+          </Button>
+        </div>
       </div>
 
       <ProgressBar
@@ -483,7 +727,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
         label={liveProgress?.currentBlock || liveProgress?.currentItem || copy.step4.stage}
         showPercent
         size="lg"
-        animated={isRunning}
+        animated={isRunning && !isPaused}
       />
 
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
@@ -527,11 +771,11 @@ export const StepProgress: React.FC<StepProgressProps> = ({
         />
         <MetricBox
           icon={<Clock className="w-4 h-4 text-[var(--color-primary,#00A0FF)]" />}
-          label={`${copy.step4.eta} • ${language === 'ar' ? 'المنقضي' : 'Elapsed'}`}
+          label={`${copy.step4.eta} • ${isAr ? 'المنقضي' : 'Elapsed'}`}
           value={
             <span
-              dir={language === 'ar' ? 'rtl' : 'ltr'}
-              style={{ direction: language === 'ar' ? 'rtl' : 'ltr', unicodeBidi: 'isolate' }}
+              dir={isAr ? 'rtl' : 'ltr'}
+              style={{ direction: isAr ? 'rtl' : 'ltr', unicodeBidi: 'isolate' }}
               className="inline-flex items-center gap-1.5 [unicode-bidi:isolate] tabular-nums whitespace-nowrap"
             >
               <span

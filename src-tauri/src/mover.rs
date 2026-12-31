@@ -174,6 +174,12 @@ fn emit_move_progress(
             done,
             cancelled,
             error,
+            paused: false,
+            priority: None,
+            allocated_workers: None,
+            compute_backend: None,
+            compression_policy: None,
+            package_name: None,
         },
     );
 }
@@ -1996,6 +2002,11 @@ fn create_purge_backup_archive(
         sfx_icon_base64: None,
         backup_env_before_pack: false,
         browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
     };
 
     let res = crate::archive::packer::pack_bundle_with_options(

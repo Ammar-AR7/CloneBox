@@ -1,3 +1,4 @@
+pub mod compute;
 pub mod contracts;
 pub mod editor;
 pub mod format;
@@ -9,13 +10,14 @@ pub mod verifier;
 
 use crate::discovery::{inspect_app_footprint_sync, scan_dev_stacks_sync, scan_installed_apps_sync};
 use crate::models::{
-    CompressionEstimateReport, CompressionTierEstimate, EditPackageConfig, EditPackageResult,
-    HealthCheckItem, HealthCheckResult, JobRegistry, PackConfig, PackResult, PackageInspection,
-    PreflightReport, RestoreConfig, RestoreResult, VerifyPackageResult,
+    CompressionEstimateReport, CompressionPolicy, CompressionTierEstimate, ComputeBackend,
+    ComputeBackendStatus, EditPackageConfig, EditPackageResult, HealthCheckItem, HealthCheckResult,
+    JobPriority, JobRegistry, PackConfig, PackResult, PackageInspection, PreflightReport,
+    ResourcePlanReport, RestoreConfig, RestoreResult, VerifyPackageResult,
 };
 use std::collections::HashSet;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use editor::edit_package_bundle_sync;
 pub use packer::{convert_package_to_installer_folder_with_job, pack_bundle_sync};
@@ -70,22 +72,33 @@ pub(crate) fn expand_linked_app_ids(initial_ids: &[String], include_linked: bool
     ordered
 }
 
+fn sanitize_client_job_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.len() < 4 || trimmed.len() > 80 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 pub async fn pack_bundle(
     app: tauri::AppHandle,
     jobs: tauri::State<'_, JobRegistry>,
     config: PackConfig,
 ) -> Result<PackResult, String> {
-    let job_id = format!("pack-{}", uuid::Uuid::new_v4());
-    let cancel_flag = jobs.register(&job_id);
+    let job_id = sanitize_client_job_id(config.job_id.as_deref())
+        .unwrap_or_else(|| format!("pack-{}", uuid::Uuid::new_v4()));
     let jobs_cloned = jobs.inner().clone();
     let job_id_cloned = job_id.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = JobGuard {
-            jobs: jobs_cloned,
-            job_id: job_id_cloned.clone(),
-        };
         let expanded_ids =
             expand_linked_app_ids(&config.app_ids, config.include_linked_components);
         let footprints = if expanded_ids.is_empty() {
@@ -93,12 +106,53 @@ pub async fn pack_bundle(
         } else {
             inspect_app_footprint_sync(&expanded_ids)
         };
-        packer::pack_bundle_with_job(
+        let raw_est: u64 = footprints
+            .iter()
+            .map(|fp| {
+                let mut sum = 0u64;
+                if config.include_runtime {
+                    sum = sum.saturating_add(fp.runtime_size_bytes);
+                }
+                for m in &fp.memory_items {
+                    sum = sum.saturating_add(m.size_bytes);
+                }
+                if config.include_cache {
+                    for c in &fp.cache_paths {
+                        sum = sum.saturating_add(c.size_bytes);
+                    }
+                }
+                sum
+            })
+            .sum::<u64>()
+            .saturating_add(packer::estimate_extra_paths_raw_bytes(&config.extra_paths));
+        let reserved_est = packer::estimate_required_pack_output_bytes(
+            config.effective_output_mode(),
+            config.compression_level,
+            raw_est,
+            8 * 1024 * 1024,
+        );
+        let other_reserved = jobs_cloned
+            .reserved_bytes_for_drive(&config.output_path, Some(&job_id_cloned));
+
+        let ctrl = jobs_cloned.register_with_options(
+            &job_id_cloned,
+            "pack",
+            config.priority,
+            Some(config.output_path.clone()),
+            reserved_est,
+            config.max_workers,
+        )?;
+        let _guard = JobGuard {
+            jobs: jobs_cloned.clone(),
+            job_id: job_id_cloned.clone(),
+        };
+        packer::pack_bundle_with_control(
             &config,
             &footprints,
             Some(&app),
-            Some(&cancel_flag),
+            Some(&ctrl),
             &job_id_cloned,
+            other_reserved,
         )
     })
     .await
@@ -304,6 +358,35 @@ pub fn cancel_job(jobs: tauri::State<'_, JobRegistry>, job_id: String) -> Result
 }
 
 #[tauri::command]
+pub fn pause_job(jobs: tauri::State<'_, JobRegistry>, job_id: String) -> Result<bool, String> {
+    Ok(jobs.pause(&job_id))
+}
+
+#[tauri::command]
+pub fn resume_job(jobs: tauri::State<'_, JobRegistry>, job_id: String) -> Result<bool, String> {
+    Ok(jobs.resume(&job_id))
+}
+
+#[tauri::command]
+pub fn set_job_priority(
+    jobs: tauri::State<'_, JobRegistry>,
+    job_id: String,
+    priority: JobPriority,
+) -> Result<bool, String> {
+    Ok(jobs.set_priority(&job_id, priority))
+}
+
+#[tauri::command]
+pub fn detect_compute_backends() -> ComputeBackendStatus {
+    compute::detect_compute_backends()
+}
+
+#[tauri::command]
+pub fn get_active_resource_plan(jobs: tauri::State<'_, JobRegistry>) -> ResourcePlanReport {
+    jobs.resource_plan()
+}
+
+#[tauri::command]
 pub async fn auto_repair_os_contracts(
     recipe_ids: Vec<String>,
     custom_contracts: Option<Vec<contracts::OsContract>>,
@@ -466,6 +549,366 @@ fn get_or_run_cpu_benchmark() -> &'static CpuCompressionBenchmark {
     })
 }
 
+fn codec_label_for_level(level: u32) -> String {
+    if level <= 9 {
+        "Deflate".to_string()
+    } else {
+        "Brotli".to_string()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SampleBucket {
+    CompressedExt,
+    TextLike,
+    ExecBin,
+    Other,
+}
+
+impl SampleBucket {
+    fn index(self) -> usize {
+        match self {
+            SampleBucket::CompressedExt => 0,
+            SampleBucket::TextLike => 1,
+            SampleBucket::ExecBin => 2,
+            SampleBucket::Other => 3,
+        }
+    }
+
+    fn from_path(path: &std::path::Path) -> Self {
+        let name = path.to_string_lossy();
+        if format::has_incompressible_extension(&name) {
+            return SampleBucket::CompressedExt;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            ext.as_str(),
+            "json"
+                | "xml"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "ini"
+                | "cfg"
+                | "conf"
+                | "txt"
+                | "log"
+                | "md"
+                | "csv"
+                | "html"
+                | "htm"
+                | "css"
+                | "js"
+                | "mjs"
+                | "ts"
+                | "tsx"
+                | "jsx"
+                | "py"
+                | "rs"
+                | "go"
+                | "java"
+                | "kt"
+                | "dart"
+                | "cs"
+                | "cpp"
+                | "c"
+                | "h"
+                | "sql"
+                | "svg"
+                | "reg"
+        ) {
+            SampleBucket::TextLike
+        } else if matches!(
+            ext.as_str(),
+            "exe" | "dll" | "sys" | "pdb" | "so" | "dylib" | "wasm" | "jar" | "class" | "pyc"
+        ) {
+            SampleBucket::ExecBin
+        } else {
+            SampleBucket::Other
+        }
+    }
+}
+
+struct SampledProfileData {
+    basis_sampled: bool,
+    sampled_files: usize,
+    sampled_bytes: u64,
+    bucket_bytes: [u64; 4],
+    bucket_samples: [Vec<(String, Vec<u8>)>; 4],
+}
+
+fn open_sample_file_shared(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2 | 0x4)
+            .open(path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+fn read_representative_slices(path: &std::path::Path, file_len: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const SLICE_LEN: usize = 32 * 1024;
+    let mut file = open_sample_file_shared(path).ok()?;
+    if file_len == 0 {
+        return None;
+    }
+    if file_len <= (SLICE_LEN * 3) as u64 {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        file.take(file_len).read_to_end(&mut buf).ok()?;
+        return if buf.is_empty() { None } else { Some(buf) };
+    }
+    let max_start = file_len.saturating_sub(SLICE_LEN as u64);
+    let offsets = [0u64, max_start / 4, max_start / 2, (max_start * 3) / 4, max_start];
+    let mut combined = Vec::with_capacity(SLICE_LEN * offsets.len());
+    for off in offsets {
+        if file.seek(SeekFrom::Start(off)).is_err() {
+            continue;
+        }
+        let mut chunk = vec![0u8; SLICE_LEN];
+        let mut read_total = 0usize;
+        while read_total < SLICE_LEN {
+            match file.read(&mut chunk[read_total..]) {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(_) => break,
+            }
+        }
+        if read_total > 0 {
+            combined.extend_from_slice(&chunk[..read_total]);
+        }
+    }
+    if combined.is_empty() {
+        None
+    } else {
+        Some(combined)
+    }
+}
+
+fn collect_sampled_profile_data(
+    roots: &[std::path::PathBuf],
+    exclusion_globs: &[String],
+) -> SampledProfileData {
+    const MAX_SCAN_ENTRIES: usize = 6000;
+    const MAX_SCAN_TIME: Duration = Duration::from_millis(650);
+    const MAX_FILES_PER_BUCKET: usize = 10;
+    const MAX_TOTAL_SAMPLE_BYTES: u64 = 4 * 1024 * 1024;
+
+    let compiled: Vec<glob::Pattern> = exclusion_globs
+        .iter()
+        .filter_map(|g| glob::Pattern::new(&g.trim().replace('\\', "/").to_ascii_lowercase()).ok())
+        .collect();
+
+    let mut bucket_bytes = [0u64; 4];
+    let mut bucket_candidates: [Vec<(u64, std::path::PathBuf)>; 4] = Default::default();
+    let started = Instant::now();
+    let mut scanned = 0usize;
+
+    for root in roots {
+        if !root.exists() || started.elapsed() >= MAX_SCAN_TIME || scanned >= MAX_SCAN_ENTRIES {
+            continue;
+        }
+        let push_file = |p: &std::path::Path,
+                         len: u64,
+                         bb: &mut [u64; 4],
+                         bc: &mut [Vec<(u64, std::path::PathBuf)>; 4]| {
+            if len == 0 {
+                return;
+            }
+            let rel_l = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            if compiled.iter().any(|pat| pat.matches(&rel_l)) {
+                return;
+            }
+            let idx = SampleBucket::from_path(p).index();
+            bb[idx] = bb[idx].saturating_add(len);
+            if bc[idx].len() < MAX_FILES_PER_BUCKET * 3 {
+                bc[idx].push((len, p.to_path_buf()));
+            } else if let Some(min_pos) = bc[idx]
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (sz, _))| *sz)
+                .map(|(i, _)| i)
+            {
+                if len > bc[idx][min_pos].0 {
+                    bc[idx][min_pos] = (len, p.to_path_buf());
+                }
+            }
+        };
+
+        if root.is_file() {
+            if let Ok(md) = std::fs::symlink_metadata(root) {
+                scanned += 1;
+                push_file(root, md.len(), &mut bucket_bytes, &mut bucket_candidates);
+            }
+        } else {
+            for entry in walkdir::WalkDir::new(root)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if started.elapsed() >= MAX_SCAN_TIME || scanned >= MAX_SCAN_ENTRIES {
+                    break;
+                }
+                scanned += 1;
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if let Ok(md) = entry.metadata() {
+                    push_file(entry.path(), md.len(), &mut bucket_bytes, &mut bucket_candidates);
+                }
+            }
+        }
+    }
+
+    let mut bucket_samples: [Vec<(String, Vec<u8>)>; 4] = Default::default();
+    let mut sampled_files = 0usize;
+    let mut sampled_bytes = 0u64;
+
+    for idx in 0..4 {
+        let mut cands = std::mem::take(&mut bucket_candidates[idx]);
+        cands.sort_by(|a, b| b.0.cmp(&a.0));
+        // Spread across largest + median + smaller files
+        let pick_count = cands.len().min(MAX_FILES_PER_BUCKET);
+        let step = if pick_count > 1 {
+            (cands.len() - 1) as f64 / (pick_count - 1) as f64
+        } else {
+            0.0
+        };
+        let mut seen_i = HashSet::new();
+        for k in 0..pick_count {
+            if sampled_bytes >= MAX_TOTAL_SAMPLE_BYTES {
+                break;
+            }
+            let pos = (k as f64 * step).round() as usize;
+            let pos = pos.min(cands.len() - 1);
+            if !seen_i.insert(pos) {
+                continue;
+            }
+            let (len, ref p) = cands[pos];
+            if let Some(buf) = read_representative_slices(p, len) {
+                sampled_bytes = sampled_bytes.saturating_add(buf.len() as u64);
+                sampled_files += 1;
+                bucket_samples[idx].push((p.to_string_lossy().to_string(), buf));
+            }
+        }
+    }
+
+    SampledProfileData {
+        basis_sampled: sampled_files > 0 && sampled_bytes > 0,
+        sampled_files,
+        sampled_bytes,
+        bucket_bytes,
+        bucket_samples,
+    }
+}
+
+fn measure_sample_ratio_for_policy(
+    sampled: &SampledProfileData,
+    level: u32,
+    policy: CompressionPolicy,
+    backend: ComputeBackend,
+) -> (f64, f64) {
+    let mut weighted_out = 0.0f64;
+    let mut weighted_in = 0.0f64;
+    let mut incomp_weight = 0.0f64;
+
+    for idx in 0..4 {
+        let b_bytes = sampled.bucket_bytes[idx] as f64;
+        if b_bytes <= 0.0 {
+            continue;
+        }
+        let samples = &sampled.bucket_samples[idx];
+        if samples.is_empty() {
+            let fallback_r = match idx {
+                0 => match policy {
+                    CompressionPolicy::FastSkip => 1.0,
+                    _ => 0.985,
+                },
+                1 => 0.34,
+                2 => 0.66,
+                _ => 0.80,
+            };
+            weighted_in += b_bytes;
+            weighted_out += b_bytes * fallback_r;
+            if idx == 0 {
+                incomp_weight += b_bytes;
+            }
+            continue;
+        }
+
+        let mut s_in = 0u64;
+        let mut s_out = 0u64;
+        let mut s_raw_kept = 0u64;
+
+        for (hint, data) in samples {
+            if data.is_empty() {
+                continue;
+            }
+            let gpu_hint = if policy != CompressionPolicy::ForceCompressAll
+                && backend != ComputeBackend::Cpu
+                && data.len() >= compute::GPU_HISTOGRAM_MIN_BYTES
+            {
+                Some(compute::analyze_entropy_with_backend(data, backend).likely_incompressible)
+            } else {
+                None
+            };
+
+            let compressed = format::compress_payload_with_policy_and_progress(
+                data,
+                Some(hint.as_str()),
+                level as i32,
+                policy,
+                gpu_hint,
+                &|| false,
+                &|| true,
+                |_, _| {},
+            );
+            s_in = s_in.saturating_add(data.len() as u64);
+            match compressed {
+                Ok(out) => {
+                    let is_raw = out.first().copied() == Some(format::CODEC_RAW);
+                    let eff_len = out.len().saturating_sub(1) as u64;
+                    s_out = s_out.saturating_add(eff_len.min(data.len() as u64));
+                    if is_raw || eff_len >= (data.len() as u64 * 98) / 100 {
+                        s_raw_kept = s_raw_kept.saturating_add(data.len() as u64);
+                    }
+                }
+                Err(_) => {
+                    s_out = s_out.saturating_add(data.len() as u64);
+                    s_raw_kept = s_raw_kept.saturating_add(data.len() as u64);
+                }
+            }
+        }
+
+        if s_in > 0 {
+            let ratio = (s_out as f64 / s_in as f64).clamp(0.05, 1.0);
+            let incomp_frac = (s_raw_kept as f64 / s_in as f64).clamp(0.0, 1.0);
+            weighted_in += b_bytes;
+            weighted_out += b_bytes * ratio;
+            incomp_weight += b_bytes * incomp_frac;
+        }
+    }
+
+    if weighted_in <= 0.0 {
+        return (0.78, 0.25);
+    }
+    (
+        (weighted_out / weighted_in).clamp(0.05, 1.0),
+        (incomp_weight / weighted_in).clamp(0.0, 1.0),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn estimate_tier_for_level(
     bench: &CpuCompressionBenchmark,
     total_bytes: u64,
@@ -476,7 +919,10 @@ fn estimate_tier_for_level(
     level: u32,
     encrypted: bool,
     export_sfx: bool,
-) -> CompressionTierEstimate {
+    policy: CompressionPolicy,
+    sampled: Option<&SampledProfileData>,
+    backend: ComputeBackend,
+) -> (CompressionTierEstimate, f64) {
     let lvl = level.clamp(1, 19);
     let tier = if lvl <= 5 {
         "fast"
@@ -487,21 +933,42 @@ fn estimate_tier_for_level(
     }
     .to_string();
 
-    // Realistic layer compressibility scaled monotonically across levels 1..=19
-    let t = ((lvl - 1) as f64 / 18.0).clamp(0.0, 1.0);
-    let runtime_ratio = 0.68 - 0.10 * t; // 0.68 -> 0.58
-    let memory_ratio = 0.42 - 0.07 * t;  // 0.42 -> 0.35
-    let cache_ratio = 0.58 - 0.10 * t;   // 0.58 -> 0.48
-    let rem_ratio = 0.56 - 0.09 * t;     // 0.56 -> 0.47
-
-    let est_out_f = (runtime_bytes as f64 * runtime_ratio)
-        + (memory_bytes as f64 * memory_ratio)
-        + (cache_bytes as f64 * cache_ratio)
-        + (remainder_bytes as f64 * rem_ratio);
-    let estimated_output_bytes = if total_bytes == 0 {
-        0
+    let (estimated_output_bytes, est_min, est_max, incomp_share) = if total_bytes == 0 {
+        (0, 0, 0, 0.0)
+    } else if let Some(s) = sampled.filter(|s| s.basis_sampled) {
+        let (ratio, incomp) = measure_sample_ratio_for_policy(s, lvl, policy, backend);
+        // Add small container/index framing overhead (~0.5%)
+        let est = (((total_bytes as f64) * ratio * 1.005).round() as u64).min(total_bytes);
+        let spread = if incomp > 0.75 { 0.03 } else { 0.09 };
+        let min_b = (((est as f64) * (1.0 - spread)).round() as u64).min(est);
+        let max_b = (((est as f64) * (1.0 + spread)).round() as u64).min(total_bytes);
+        (est, min_b, max_b, incomp)
     } else {
-        (est_out_f.round() as u64).min(total_bytes)
+        // Conservative policy-aware heuristic fallback (never exaggerates savings!)
+        let t = ((lvl - 1) as f64 / 18.0).clamp(0.0, 1.0);
+        let policy_bias = match policy {
+            CompressionPolicy::FastSkip => 0.08,
+            CompressionPolicy::SmartProbeAll => 0.02,
+            CompressionPolicy::ForceCompressAll => -0.02,
+        };
+        let runtime_ratio = (0.80 - 0.12 * t + policy_bias).clamp(0.45, 0.99);
+        let memory_ratio = (0.48 - 0.08 * t + policy_bias * 0.5).clamp(0.25, 0.95);
+        let cache_ratio = (0.72 - 0.10 * t + policy_bias).clamp(0.35, 0.99);
+        let rem_ratio = (0.74 - 0.10 * t + policy_bias).clamp(0.35, 0.99);
+
+        let est_out_f = (runtime_bytes as f64 * runtime_ratio)
+            + (memory_bytes as f64 * memory_ratio)
+            + (cache_bytes as f64 * cache_ratio)
+            + (remainder_bytes as f64 * rem_ratio);
+        let est = (est_out_f.round() as u64).min(total_bytes);
+        let min_b = (((est as f64) * 0.85).round() as u64).min(est);
+        let max_b = (((est as f64) * 1.15).round() as u64).min(total_bytes);
+        let incomp_h = if policy == CompressionPolicy::FastSkip {
+            0.35
+        } else {
+            0.22
+        };
+        (est, min_b, max_b, incomp_h)
     };
 
     let savings_percent = if total_bytes > 0 {
@@ -520,7 +987,6 @@ fn estimate_tier_for_level(
         bench.fast_mbps_1c + (bench.balanced_mbps_1c - bench.fast_mbps_1c) * f
     } else if lvl <= 17 {
         let f = (lvl - 9) as f64 / 8.0;
-        // Geometric interpolation matches exponential Brotli quality cost curve
         let ratio = (bench.ultra_mbps_1c / bench.balanced_mbps_1c.max(0.1)).clamp(0.01, 1.0);
         bench.balanced_mbps_1c * ratio.powf(f)
     } else {
@@ -528,20 +994,24 @@ fn estimate_tier_for_level(
         (bench.ultra_mbps_1c * (1.0 - extra * 0.12)).max(0.3)
     };
 
-    // Parallel streaming scales cleanly across all CPU logical cores with bounded RAM (~24 MB parts)
     let parallel_scale = if bench.logical_cores <= 1 {
         0.9
     } else {
         ((bench.logical_cores as f64) * 0.78).max(1.0)
     };
-    let io_cap_mbps = if lvl <= 5 {
-        420.0
-    } else if lvl <= 12 {
-        300.0
-    } else {
-        160.0
+    let policy_speed_mult = match policy {
+        CompressionPolicy::FastSkip => 1.0 + incomp_share * 1.4,
+        CompressionPolicy::SmartProbeAll => 1.0 + incomp_share * 0.9,
+        CompressionPolicy::ForceCompressAll => 0.72,
     };
-    let mut throughput_mbps = (single_core_mbps * parallel_scale)
+    let io_cap_mbps = if lvl <= 5 {
+        520.0
+    } else if lvl <= 12 {
+        360.0
+    } else {
+        220.0
+    };
+    let mut throughput_mbps = (single_core_mbps * parallel_scale * policy_speed_mult)
         .min(io_cap_mbps)
         .max(0.5);
     if encrypted {
@@ -557,17 +1027,24 @@ fn estimate_tier_for_level(
         (raw_secs + sfx_extra).ceil().max(1.0) as u64
     };
 
-    CompressionTierEstimate {
-        tier,
-        level: lvl,
-        estimated_output_bytes,
-        savings_percent,
-        estimated_seconds,
-        throughput_mbps: (throughput_mbps * 10.0).round() / 10.0,
-    }
+    (
+        CompressionTierEstimate {
+            tier,
+            level: lvl,
+            estimated_output_bytes,
+            estimated_min_bytes: est_min,
+            estimated_max_bytes: est_max,
+            savings_percent,
+            estimated_seconds,
+            throughput_mbps: (throughput_mbps * 10.0).round() / 10.0,
+            codec_label: codec_label_for_level(lvl),
+        },
+        incomp_share,
+    )
 }
 
-pub fn estimate_compression_profile_sync(
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_compression_profile_with_options_sync(
     total_bytes: u64,
     runtime_bytes: Option<u64>,
     memory_bytes: Option<u64>,
@@ -575,9 +1052,20 @@ pub fn estimate_compression_profile_sync(
     level: u32,
     encrypted: bool,
     export_sfx: Option<bool>,
+    compression_policy: CompressionPolicy,
+    compute_backend: ComputeBackend,
+    sample_roots: &[std::path::PathBuf],
+    exclusion_globs: &[String],
 ) -> CompressionEstimateReport {
     let bench = get_or_run_cpu_benchmark();
+    let gpu_status = compute::detect_compute_backends();
     let sfx = export_sfx.unwrap_or(false);
+
+    let sampled = if !sample_roots.is_empty() && total_bytes > 0 {
+        Some(collect_sampled_profile_data(sample_roots, exclusion_globs))
+    } else {
+        None
+    };
 
     let raw_r = runtime_bytes.unwrap_or(0);
     let raw_m = memory_bytes.unwrap_or(0);
@@ -601,7 +1089,7 @@ pub fn estimate_compression_profile_sync(
         (raw_r, raw_m, raw_c, total_bytes.saturating_sub(known))
     };
 
-    let selected = estimate_tier_for_level(
+    let (selected, incomp_share) = estimate_tier_for_level(
         bench,
         total_bytes,
         r_bytes,
@@ -611,6 +1099,9 @@ pub fn estimate_compression_profile_sync(
         level,
         encrypted,
         sfx,
+        compression_policy,
+        sampled.as_ref(),
+        compute_backend,
     );
     let presets = [3u32, 9u32, 17u32]
         .into_iter()
@@ -625,9 +1116,17 @@ pub fn estimate_compression_profile_sync(
                 lvl,
                 encrypted,
                 sfx,
+                compression_policy,
+                sampled.as_ref(),
+                compute_backend,
             )
+            .0
         })
         .collect();
+
+    let basis_sampled = sampled.as_ref().is_some_and(|s| s.basis_sampled);
+    let sampled_files = sampled.as_ref().map(|s| s.sampled_files).unwrap_or(0);
+    let sampled_bytes = sampled.as_ref().map(|s| s.sampled_bytes).unwrap_or(0);
 
     CompressionEstimateReport {
         cpu_name: bench.cpu_name.clone(),
@@ -636,9 +1135,47 @@ pub fn estimate_compression_profile_sync(
         benchmark_ran: bench.benchmark_ran,
         selected,
         presets,
+        compression_policy,
+        compute_backend,
+        basis: if basis_sampled {
+            "sampled".to_string()
+        } else {
+            "heuristic".to_string()
+        },
+        sampled_files,
+        sampled_bytes,
+        incompressible_share: (incomp_share * 1000.0).round() / 1000.0,
+        gpu_available: gpu_status.gpu_available,
+        gpu_adapter_name: gpu_status.adapter_name,
+        gpu_backend_used: compute::effective_backend_label(compute_backend),
     }
 }
 
+pub fn estimate_compression_profile_sync(
+    total_bytes: u64,
+    runtime_bytes: Option<u64>,
+    memory_bytes: Option<u64>,
+    cache_bytes: Option<u64>,
+    level: u32,
+    encrypted: bool,
+    export_sfx: Option<bool>,
+) -> CompressionEstimateReport {
+    estimate_compression_profile_with_options_sync(
+        total_bytes,
+        runtime_bytes,
+        memory_bytes,
+        cache_bytes,
+        level,
+        encrypted,
+        export_sfx,
+        CompressionPolicy::SmartProbeAll,
+        ComputeBackend::Cpu,
+        &[],
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn estimate_compression_profile(
     total_bytes: u64,
@@ -648,9 +1185,55 @@ pub async fn estimate_compression_profile(
     level: u32,
     encrypted: bool,
     export_sfx: Option<bool>,
+    compression_policy: Option<CompressionPolicy>,
+    compute_backend: Option<ComputeBackend>,
+    app_ids: Option<Vec<String>>,
+    extra_paths: Option<Vec<String>>,
+    include_runtime: Option<bool>,
+    include_cache: Option<bool>,
+    exclusion_globs: Option<Vec<String>>,
 ) -> Result<CompressionEstimateReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        estimate_compression_profile_sync(
+        let mut sample_roots: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(ids) = app_ids.filter(|v| !v.is_empty()) {
+            let inc_rt = include_runtime.unwrap_or(true);
+            let inc_cache = include_cache.unwrap_or(true);
+            for fp in inspect_app_footprint_sync(&ids) {
+                if inc_rt {
+                    if let Some(ref loc) = fp.install_location {
+                        let p = std::path::PathBuf::from(loc);
+                        if p.exists() {
+                            sample_roots.push(p);
+                        }
+                    }
+                }
+                for m in &fp.memory_items {
+                    if m.selected_by_default {
+                        let p = std::path::PathBuf::from(&m.path);
+                        if p.exists() {
+                            sample_roots.push(p);
+                        }
+                    }
+                }
+                if inc_cache {
+                    for c in &fp.cache_paths {
+                        let p = std::path::PathBuf::from(&c.path);
+                        if p.exists() {
+                            sample_roots.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(extras) = extra_paths {
+            for e in extras {
+                let p = std::path::PathBuf::from(e.trim());
+                if p.exists() {
+                    sample_roots.push(p);
+                }
+            }
+        }
+        estimate_compression_profile_with_options_sync(
             total_bytes,
             runtime_bytes,
             memory_bytes,
@@ -658,6 +1241,10 @@ pub async fn estimate_compression_profile(
             level,
             encrypted,
             export_sfx,
+            compression_policy.unwrap_or(CompressionPolicy::SmartProbeAll),
+            compute_backend.unwrap_or(ComputeBackend::Hybrid),
+            &sample_roots,
+            &exclusion_globs.unwrap_or_default(),
         )
     })
     .await
@@ -794,6 +1381,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
 
         let pack_res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack succeeds");
@@ -900,6 +1492,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).unwrap();
 
@@ -981,6 +1578,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).unwrap();
 
@@ -1069,6 +1671,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[], None, None).unwrap();
 
@@ -1124,6 +1731,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[], None, None).unwrap();
 
@@ -1302,6 +1914,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
 
         let res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("exe-only pack succeeds");
@@ -1411,6 +2028,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack reloc bundle");
 
@@ -1551,6 +2173,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack fdm bundle");
 
@@ -1721,6 +2348,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
 
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack game with overrides");
@@ -2073,6 +2705,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack sg/docs bundle");
 
@@ -2429,6 +3066,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[fp1, fp2], None, None).expect("pack mixed bundle");
 
@@ -2657,6 +3299,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
 
         let res = packer::pack_bundle_with_options(
@@ -2844,6 +3491,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
 
         let err = packer::pack_bundle_with_options(
@@ -2934,6 +3586,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
 
         let pack_res = packer::pack_bundle_with_options(
@@ -3087,6 +3744,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack >16 MiB file");
 
@@ -3195,6 +3857,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack internal junction");
 
@@ -3341,6 +4008,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[fp_a, fp_b], None, None).expect("initial pack");
         let before_insp =
@@ -3586,6 +4258,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         pack_bundle_sync(&pack_cfg, &[fp_full.clone()], None, None).expect("initial pack");
 
@@ -3709,5 +4386,53 @@ mod tests {
         assert_eq!(fs::read(restore_rt.join("app.exe")).unwrap(), b"RUNTIME_BYTES_UNTOUCHED");
         assert_eq!(fs::read(restore_mem.join("cfg.json")).unwrap(), b"{\"theme\":\"light\"}");
         assert_eq!(fs::read(restore_cache.join("shader.bin")).unwrap(), b"NEWLY_ADDED_CACHE_BYTES");
+    }
+
+    #[test]
+    fn sampled_size_estimator_distinguishes_compressible_pak_across_policies() {
+        let g = TempDirGuard::new("sampled_estimator");
+        let pak_path = g.0.join("fake_compressible.pak");
+        let data = vec![b'X'; 200 * 1024];
+        fs::write(&pak_path, &data).unwrap();
+
+        let roots = vec![g.0.clone()];
+        let fast = estimate_compression_profile_with_options_sync(
+            data.len() as u64,
+            Some(data.len() as u64),
+            Some(0),
+            Some(0),
+            6,
+            false,
+            Some(false),
+            CompressionPolicy::FastSkip,
+            ComputeBackend::Cpu,
+            &roots,
+            &[],
+        );
+        let force = estimate_compression_profile_with_options_sync(
+            data.len() as u64,
+            Some(data.len() as u64),
+            Some(0),
+            Some(0),
+            6,
+            false,
+            Some(false),
+            CompressionPolicy::ForceCompressAll,
+            ComputeBackend::Cpu,
+            &roots,
+            &[],
+        );
+
+        assert_eq!(fast.basis, "sampled");
+        assert_eq!(force.basis, "sampled");
+        assert!(fast.sampled_files >= 1);
+        assert!(
+            force.selected.estimated_output_bytes < fast.selected.estimated_output_bytes,
+            "force={} should be smaller than fast={}",
+            force.selected.estimated_output_bytes,
+            fast.selected.estimated_output_bytes
+        );
+        assert!(force.selected.estimated_min_bytes <= force.selected.estimated_output_bytes);
+        assert!(force.selected.estimated_max_bytes >= force.selected.estimated_output_bytes);
     }
 }

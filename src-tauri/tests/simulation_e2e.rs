@@ -221,6 +221,11 @@ fn build_default_pack_config(
             sfx_icon_base64: None,
         backup_env_before_pack: false,
         browser_password_csv_paths: HashMap::new(),
+        compression_policy: clonebox_lib::models::CompressionPolicy::FastSkip,
+        compute_backend: clonebox_lib::models::ComputeBackend::Cpu,
+        priority: clonebox_lib::models::JobPriority::Normal,
+        max_workers: None,
+        job_id: None,
     }
 }
 

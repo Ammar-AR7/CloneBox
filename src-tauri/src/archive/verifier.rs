@@ -179,7 +179,7 @@ pub fn verify_package_integrity_with_job(
                         eta_seconds: None,
                         done: true,
                         cancelled: true,
-                        error: Some("Verification cancelled by user".to_string()),
+                        error: Some("Verification cancelled by user".to_string()), paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
                     },
                 );
             }
@@ -211,7 +211,7 @@ pub fn verify_package_integrity_with_job(
                     eta_seconds: None,
                     done: false,
                     cancelled: false,
-                    error: None,
+                    error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
                 },
             );
         }
@@ -279,6 +279,12 @@ pub fn verify_package_integrity_with_job(
                 } else {
                     Some(format!("{} block(s) failed integrity check", failed_blocks.len()))
                 },
+                paused: false,
+                priority: None,
+                allocated_workers: None,
+                compute_backend: None,
+                compression_policy: None,
+                package_name: None,
             },
         );
     }

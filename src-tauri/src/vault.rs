@@ -680,6 +680,9 @@ mod tests {
             update_check_interval_minutes: 30,
             last_update_check_at: None,
             skipped_update_version: None,
+            default_compression_policy: crate::models::CompressionPolicy::SmartProbeAll,
+            default_compute_backend: crate::models::ComputeBackend::Cpu,
+            max_workers: None,
         };
 
         let saved = save_settings_to_path(&updated, &settings_path).expect("save settings");
@@ -791,6 +794,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
 
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
@@ -873,6 +881,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
 
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
@@ -973,6 +986,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
             .expect("pack inside subfolder");

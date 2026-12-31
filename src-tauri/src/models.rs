@@ -1,8 +1,137 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use tauri::Emitter;
+
+/// Controls how CloneBox handles already-compressed or high-entropy files during packing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CompressionPolicy {
+    /// Skips known compressed extensions (>= 4 KiB) and runs a fast 3-slice probe.
+    #[default]
+    FastSkip,
+    /// Removes the fixed extension skip list and probes every file via 5-slice / GPU entropy scoring.
+    SmartProbeAll,
+    /// Attempts real lossless compression on every file, keeping raw storage only if output >= input.
+    ForceCompressAll,
+}
+
+impl CompressionPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CompressionPolicy::FastSkip => "fast_skip",
+            CompressionPolicy::SmartProbeAll => "smart_probe_all",
+            CompressionPolicy::ForceCompressAll => "force_compress_all",
+        }
+    }
+}
+
+/// Selects which compute hardware assists compressibility scanning and parallel packing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeBackend {
+    Cpu,
+    Gpu,
+    #[default]
+    Hybrid,
+}
+
+impl ComputeBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ComputeBackend::Cpu => "cpu",
+            ComputeBackend::Gpu => "gpu",
+            ComputeBackend::Hybrid => "hybrid",
+        }
+    }
+}
+
+/// Scheduling priority for concurrent pack jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum JobPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl JobPriority {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            JobPriority::Low => 0,
+            JobPriority::Normal => 1,
+            JobPriority::High => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => JobPriority::Low,
+            2 => JobPriority::High,
+            _ => JobPriority::Normal,
+        }
+    }
+
+    pub fn weight(self) -> usize {
+        match self {
+            JobPriority::Low => 1,
+            JobPriority::Normal => 2,
+            JobPriority::High => 4,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobPriority::Low => "low",
+            JobPriority::Normal => "normal",
+            JobPriority::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeBackendStatus {
+    pub gpu_available: bool,
+    pub adapter_name: Option<String>,
+    pub backend_name: String,
+    pub vram_mb: u64,
+    pub fallback_reason: Option<String>,
+    pub logical_cores: u32,
+    pub supported_backends: Vec<ComputeBackend>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveReservationSnapshot {
+    pub drive: String,
+    pub reserved_bytes: u64,
+    pub active_jobs: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobResourceSnapshot {
+    pub job_id: String,
+    pub job_type: String,
+    pub priority: JobPriority,
+    pub paused: bool,
+    pub allocated_workers: usize,
+    pub output_drive: Option<String>,
+    pub reserved_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourcePlanReport {
+    pub total_threads: usize,
+    pub active_jobs: usize,
+    pub paused_jobs: usize,
+    pub drive_reservations: Vec<DriveReservationSnapshot>,
+    pub jobs: Vec<JobResourceSnapshot>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -430,6 +559,16 @@ pub struct PackConfig {
     pub backup_env_before_pack: bool,
     #[serde(default)]
     pub browser_password_csv_paths: HashMap<String, String>,
+    #[serde(default)]
+    pub compression_policy: CompressionPolicy,
+    #[serde(default)]
+    pub compute_backend: ComputeBackend,
+    #[serde(default)]
+    pub priority: JobPriority,
+    #[serde(default)]
+    pub max_workers: Option<usize>,
+    #[serde(default)]
+    pub job_id: Option<String>,
 }
 
 impl PackConfig {
@@ -473,9 +612,15 @@ pub struct CompressionTierEstimate {
     pub tier: String, // "fast" | "balanced" | "ultra"
     pub level: u32,
     pub estimated_output_bytes: u64,
+    #[serde(default)]
+    pub estimated_min_bytes: u64,
+    #[serde(default)]
+    pub estimated_max_bytes: u64,
     pub savings_percent: u32,
     pub estimated_seconds: u64,
     pub throughput_mbps: f64,
+    #[serde(default)]
+    pub codec_label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -487,6 +632,24 @@ pub struct CompressionEstimateReport {
     pub benchmark_ran: bool,
     pub selected: CompressionTierEstimate,
     pub presets: Vec<CompressionTierEstimate>, // Fast L3, Balanced L9, Ultra L17
+    #[serde(default)]
+    pub compression_policy: CompressionPolicy,
+    #[serde(default)]
+    pub compute_backend: ComputeBackend,
+    #[serde(default)]
+    pub basis: String, // "sampled" | "heuristic"
+    #[serde(default)]
+    pub sampled_files: usize,
+    #[serde(default)]
+    pub sampled_bytes: u64,
+    #[serde(default)]
+    pub incompressible_share: f64,
+    #[serde(default)]
+    pub gpu_available: bool,
+    #[serde(default)]
+    pub gpu_adapter_name: Option<String>,
+    #[serde(default)]
+    pub gpu_backend_used: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1011,6 +1174,14 @@ fn default_update_check_interval_minutes() -> u32 {
     30
 }
 
+fn default_settings_compression_policy() -> CompressionPolicy {
+    CompressionPolicy::SmartProbeAll
+}
+
+fn default_settings_compute_backend() -> ComputeBackend {
+    ComputeBackend::Hybrid
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -1034,6 +1205,12 @@ pub struct AppSettings {
     pub last_update_check_at: Option<String>,
     #[serde(default)]
     pub skipped_update_version: Option<String>,
+    #[serde(default = "default_settings_compression_policy")]
+    pub default_compression_policy: CompressionPolicy,
+    #[serde(default = "default_settings_compute_backend")]
+    pub default_compute_backend: ComputeBackend,
+    #[serde(default)]
+    pub max_workers: Option<usize>,
 }
 
 impl Default for AppSettings {
@@ -1065,6 +1242,9 @@ impl Default for AppSettings {
             update_check_interval_minutes: 30,
             last_update_check_at: None,
             skipped_update_version: None,
+            default_compression_policy: CompressionPolicy::SmartProbeAll,
+            default_compute_backend: ComputeBackend::Hybrid,
+            max_workers: None,
         }
     }
 }
@@ -1088,6 +1268,18 @@ pub struct JobProgressEvent {
     pub done: bool,
     pub cancelled: bool,
     pub error: Option<String>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub priority: Option<JobPriority>,
+    #[serde(default)]
+    pub allocated_workers: Option<usize>,
+    #[serde(default)]
+    pub compute_backend: Option<String>,
+    #[serde(default)]
+    pub compression_policy: Option<String>,
+    #[serde(default)]
+    pub package_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1104,10 +1296,101 @@ pub struct FileAssociationStatus {
     pub registered_command: Option<String>,
 }
 
-/// Shared cancellation registry for long-running pack/restore/move/verify jobs.
+/// Normalizes a Windows path prefix to `C:` for drive-level resource accounting.
+pub fn extract_drive_prefix(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+fn normalize_output_conflict_key(path: &str) -> String {
+    let cleaned = path
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    cleaned
+        .strip_suffix(".clonebox")
+        .or_else(|| cleaned.strip_suffix(".exe"))
+        .unwrap_or(&cleaned)
+        .to_string()
+}
+
+/// Live control handle for a single running CloneBox job (supports cancel, zero-spin pause, priority & dynamic threads).
+#[derive(Clone)]
+pub struct JobControl {
+    pub job_id: String,
+    pub job_type: String,
+    pub cancel: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+    pause_state: Arc<(Mutex<bool>, Condvar)>,
+    pub priority: Arc<AtomicU8>,
+    pub allocated_workers: Arc<AtomicUsize>,
+    pub max_workers_cap: Option<usize>,
+    pub output_path: Option<String>,
+    pub output_drive: Option<String>,
+    pub reserved_bytes: u64,
+}
+
+impl JobControl {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn priority(&self) -> JobPriority {
+        JobPriority::from_u8(self.priority.load(Ordering::SeqCst))
+    }
+
+    pub fn allocated_workers(&self) -> usize {
+        self.allocated_workers.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Blocks with zero CPU usage while the job is paused; returns `false` if cancelled.
+    pub fn wait_if_paused(&self) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        if !self.is_paused() {
+            return true;
+        }
+        let (lock, cv) = &*self.pause_state;
+        let mut paused = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while *paused && !self.cancel.load(Ordering::SeqCst) {
+            paused = cv.wait(paused).unwrap_or_else(|p| p.into_inner());
+        }
+        !self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub fn set_paused(&self, next_paused: bool) {
+        let (lock, cv) = &*self.pause_state;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = next_paused;
+        self.paused.store(next_paused, Ordering::SeqCst);
+        cv.notify_all();
+    }
+
+    pub fn trigger_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let (lock, cv) = &*self.pause_state;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = false;
+        self.paused.store(false, Ordering::SeqCst);
+        cv.notify_all();
+    }
+}
+
+/// Shared registry & dynamic ResourceScheduler for concurrent pack/restore/move/verify jobs.
 #[derive(Clone, Default)]
 pub struct JobRegistry {
-    jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    jobs: Arc<Mutex<HashMap<String, JobControl>>>,
 }
 
 impl JobRegistry {
@@ -1117,23 +1400,180 @@ impl JobRegistry {
         }
     }
 
-    pub fn register(&self, job_id: &str) -> Arc<AtomicBool> {
-        let flag = Arc::new(AtomicBool::new(false));
-        let mut guard = match self.jobs.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
+    fn total_scheduler_threads(jobs: &HashMap<String, JobControl>) -> usize {
+        let hw = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 32);
+        let explicit_cap = jobs
+            .values()
+            .filter_map(|j| j.max_workers_cap)
+            .filter(|&c| c > 0)
+            .min();
+        explicit_cap.map(|c| c.min(hw).max(1)).unwrap_or(hw)
+    }
+
+    fn rebalance_locked(jobs: &mut HashMap<String, JobControl>) {
+        let total = Self::total_scheduler_threads(jobs);
+        let active_pack_ids: Vec<(String, usize)> = jobs
+            .iter()
+            .filter(|(_, j)| j.job_type == "pack" && !j.is_paused() && !j.is_cancelled())
+            .map(|(id, j)| (id.clone(), j.priority().weight()))
+            .collect();
+
+        let weight_sum: usize = active_pack_ids.iter().map(|(_, w)| *w).sum();
+        if weight_sum == 0 {
+            for j in jobs.values() {
+                if j.job_type == "pack" {
+                    j.allocated_workers.store(1, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
+
+        let mut assigned_total = 0usize;
+        let mut allocations: Vec<(String, usize, usize)> = active_pack_ids
+            .iter()
+            .map(|(id, w)| {
+                let exact = total.saturating_mul(*w);
+                let share = (exact / weight_sum).max(1);
+                let rem = exact % weight_sum;
+                assigned_total += share;
+                (id.clone(), share, rem)
+            })
+            .collect();
+
+        // Distribute leftover threads to highest-weight / largest-remainder jobs
+        if assigned_total < total {
+            let mut leftover = total - assigned_total;
+            allocations.sort_by(|a, b| b.2.cmp(&a.2));
+            let alloc_len = allocations.len();
+            let mut idx = 0usize;
+            while leftover > 0 && alloc_len > 0 {
+                allocations[idx % alloc_len].1 += 1;
+                leftover -= 1;
+                idx += 1;
+            }
+        } else if assigned_total > total {
+            // Only happens if active_pack_ids.len() > total; clamp gently to 1 min each
+            for item in &mut allocations {
+                item.1 = item.1.max(1);
+            }
+        }
+
+        for (id, share, _) in allocations {
+            if let Some(j) = jobs.get(&id) {
+                let capped = j
+                    .max_workers_cap
+                    .filter(|&c| c > 0)
+                    .map(|c| share.min(c).max(1))
+                    .unwrap_or(share);
+                j.allocated_workers.store(capped.max(1), Ordering::Relaxed);
+            }
+        }
+
+        for j in jobs.values() {
+            if j.job_type == "pack" && (j.is_paused() || j.is_cancelled()) {
+                j.allocated_workers.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn register_with_options(
+        &self,
+        job_id: &str,
+        job_type: &str,
+        priority: JobPriority,
+        output_path: Option<String>,
+        reserved_bytes: u64,
+        max_workers_cap: Option<usize>,
+    ) -> Result<JobControl, String> {
+        let mut guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref out) = output_path {
+            let norm = normalize_output_conflict_key(out);
+            if !norm.is_empty() {
+                for existing in guard.values() {
+                    if let Some(ref ex_out) = existing.output_path {
+                        if normalize_output_conflict_key(ex_out) == norm {
+                            return Err(format!(
+                                "Output path conflict: another active job ('{}') is already writing to '{}'",
+                                existing.job_id, out
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let ctrl = JobControl {
+            job_id: job_id.to_string(),
+            job_type: job_type.to_string(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            pause_state: Arc::new((Mutex::new(false), Condvar::new())),
+            priority: Arc::new(AtomicU8::new(priority.as_u8())),
+            allocated_workers: Arc::new(AtomicUsize::new(1)),
+            max_workers_cap: max_workers_cap.filter(|&c| c > 0),
+            output_drive: output_path.as_deref().and_then(extract_drive_prefix),
+            output_path,
+            reserved_bytes,
         };
-        guard.insert(job_id.to_string(), flag.clone());
-        flag
+        guard.insert(job_id.to_string(), ctrl.clone());
+        Self::rebalance_locked(&mut guard);
+        Ok(ctrl)
+    }
+
+    pub fn register(&self, job_id: &str) -> Arc<AtomicBool> {
+        let job_type = job_id.split('-').next().unwrap_or("job");
+        let ctrl = self
+            .register_with_options(job_id, job_type, JobPriority::Normal, None, 0, None)
+            .expect("register without output path cannot conflict");
+        ctrl.cancel
     }
 
     pub fn cancel(&self, job_id: &str) -> bool {
-        let guard = match self.jobs.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if let Some(flag) = guard.get(job_id) {
-            flag.store(true, Ordering::SeqCst);
+        let mut guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctrl) = guard.get(job_id) {
+            ctrl.trigger_cancel();
+            Self::rebalance_locked(&mut guard);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pause(&self, job_id: &str) -> bool {
+        let mut guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctrl) = guard.get(job_id) {
+            ctrl.set_paused(true);
+            Self::rebalance_locked(&mut guard);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn resume(&self, job_id: &str) -> bool {
+        let mut guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctrl) = guard.get(job_id) {
+            ctrl.set_paused(false);
+            Self::rebalance_locked(&mut guard);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_paused(&self, job_id: &str) -> bool {
+        let guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        guard.get(job_id).map(|c| c.is_paused()).unwrap_or(false)
+    }
+
+    pub fn set_priority(&self, job_id: &str, priority: JobPriority) -> bool {
+        let mut guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctrl) = guard.get(job_id) {
+            ctrl.priority.store(priority.as_u8(), Ordering::SeqCst);
+            Self::rebalance_locked(&mut guard);
             true
         } else {
             false
@@ -1141,29 +1581,93 @@ impl JobRegistry {
     }
 
     pub fn is_cancelled(&self, job_id: &str) -> bool {
-        let guard = match self.jobs.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         guard
             .get(job_id)
-            .map(|f| f.load(Ordering::SeqCst))
+            .map(|c| c.is_cancelled())
             .unwrap_or(false)
     }
 
     pub fn finish(&self, job_id: &str) {
-        let mut guard = match self.jobs.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.remove(job_id);
+        let mut guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctrl) = guard.remove(job_id) {
+            // Wake anything still blocked on pause condvar
+            ctrl.set_paused(false);
+        }
+        Self::rebalance_locked(&mut guard);
+    }
+
+    pub fn reserved_bytes_for_drive(&self, drive_prefix: &str, exclude_job_id: Option<&str>) -> u64 {
+        let target = extract_drive_prefix(drive_prefix)
+            .unwrap_or_else(|| drive_prefix.trim().to_ascii_uppercase());
+        let guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .values()
+            .filter(|j| exclude_job_id != Some(j.job_id.as_str()))
+            .filter(|j| j.output_drive.as_deref() == Some(target.as_str()))
+            .map(|j| j.reserved_bytes)
+            .fold(0u64, |acc, v| acc.saturating_add(v))
+    }
+
+    pub fn active_drive_job_count(&self, drive_prefix: &str) -> usize {
+        let target = extract_drive_prefix(drive_prefix)
+            .unwrap_or_else(|| drive_prefix.trim().to_ascii_uppercase());
+        let guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .values()
+            .filter(|j| j.output_drive.as_deref() == Some(target.as_str()) && !j.is_paused())
+            .count()
+    }
+
+    pub fn resource_plan(&self) -> ResourcePlanReport {
+        let guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let total_threads = Self::total_scheduler_threads(&guard);
+        let mut drive_map: HashMap<String, (u64, usize)> = HashMap::new();
+        let mut paused_jobs = 0usize;
+        let mut jobs: Vec<JobResourceSnapshot> = guard
+            .values()
+            .map(|j| {
+                let is_p = j.is_paused();
+                if is_p {
+                    paused_jobs += 1;
+                }
+                if let Some(ref drv) = j.output_drive {
+                    let entry = drive_map.entry(drv.clone()).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(j.reserved_bytes);
+                    entry.1 += 1;
+                }
+                JobResourceSnapshot {
+                    job_id: j.job_id.clone(),
+                    job_type: j.job_type.clone(),
+                    priority: j.priority(),
+                    paused: is_p,
+                    allocated_workers: j.allocated_workers.load(Ordering::Relaxed),
+                    output_drive: j.output_drive.clone(),
+                    reserved_bytes: j.reserved_bytes,
+                }
+            })
+            .collect();
+        jobs.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        let mut drive_reservations: Vec<DriveReservationSnapshot> = drive_map
+            .into_iter()
+            .map(|(drive, (reserved_bytes, active_jobs))| DriveReservationSnapshot {
+                drive,
+                reserved_bytes,
+                active_jobs,
+            })
+            .collect();
+        drive_reservations.sort_by(|a, b| a.drive.cmp(&b.drive));
+        ResourcePlanReport {
+            total_threads,
+            active_jobs: jobs.len().saturating_sub(paused_jobs),
+            paused_jobs,
+            drive_reservations,
+            jobs,
+        }
     }
 
     pub fn active_count(&self) -> usize {
-        let guard = match self.jobs.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         guard.len()
     }
 
@@ -1185,4 +1689,69 @@ pub fn emit_job_progress(app: &tauri::AppHandle, event: JobProgressEvent) {
         crate::desktop::update_taskbar_progress_for_app(app, Some(pct), false);
     }
     let _ = app.emit("clonebox://progress", event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_registry_supports_pause_resume_cancel_while_paused_and_conflicts() {
+        let reg = JobRegistry::new();
+        let c1 = reg
+            .register_with_options(
+                "pack-1",
+                "pack",
+                JobPriority::High,
+                Some("D:\\Vault\\Alpha.clonebox".to_string()),
+                1000,
+                Some(8),
+            )
+            .expect("register pack-1");
+        let c2 = reg
+            .register_with_options(
+                "pack-2",
+                "pack",
+                JobPriority::Low,
+                Some("D:\\Vault\\Beta.clonebox".to_string()),
+                500,
+                Some(8),
+            )
+            .expect("register pack-2");
+
+        // Same output path conflict (even with .exe suffix) must be rejected
+        assert!(reg
+            .register_with_options(
+                "pack-conflict",
+                "pack",
+                JobPriority::Normal,
+                Some("d:/vault/alpha.exe".to_string()),
+                200,
+                None,
+            )
+            .is_err());
+
+        // Shared drive reservation sums active jobs
+        assert_eq!(reg.reserved_bytes_for_drive("D:\\", None), 1500);
+        assert_eq!(reg.reserved_bytes_for_drive("D:", Some("pack-2")), 1000);
+        assert_eq!(reg.active_drive_job_count("D:\\"), 2);
+
+        // High priority gets >= Low priority threads
+        assert!(c1.allocated_workers() >= c2.allocated_workers());
+
+        // Pausing pack-1 gives pack-1 0 workers and unblocks on cancel-while-paused
+        assert!(reg.pause("pack-1"));
+        assert!(reg.is_paused("pack-1"));
+        assert_eq!(reg.active_drive_job_count("D:\\"), 1);
+
+        let c1_thread = c1.clone();
+        let waiter = std::thread::spawn(move || c1_thread.wait_if_paused());
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert!(reg.cancel("pack-1"));
+        assert!(!waiter.join().expect("waiter joined"));
+
+        reg.finish("pack-1");
+        reg.finish("pack-2");
+        assert_eq!(reg.active_count(), 0);
+    }
 }

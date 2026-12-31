@@ -403,6 +403,44 @@ export type PackOutputMode =
   | 'both'
   | 'installer_folder';
 
+export type CompressionPolicy = 'fast_skip' | 'smart_probe_all' | 'force_compress_all';
+export type ComputeBackend = 'cpu' | 'gpu' | 'hybrid';
+export type JobPriority = 'low' | 'normal' | 'high';
+
+export interface ComputeBackendStatus {
+  gpuAvailable: boolean;
+  adapterName?: string;
+  backendName: string;
+  vramMb: number;
+  fallbackReason?: string;
+  logicalCores: number;
+  supportedBackends: ComputeBackend[];
+}
+
+export interface DriveReservationSnapshot {
+  drive: string;
+  reservedBytes: number;
+  activeJobs: number;
+}
+
+export interface JobResourceSnapshot {
+  jobId: string;
+  jobType: string;
+  priority: JobPriority;
+  paused: boolean;
+  allocatedWorkers: number;
+  outputDrive?: string;
+  reservedBytes: number;
+}
+
+export interface ResourcePlanReport {
+  totalThreads: number;
+  activeJobs: number;
+  pausedJobs: number;
+  driveReservations: DriveReservationSnapshot[];
+  jobs: JobResourceSnapshot[];
+}
+
 export interface PackConfig {
   packageName: string;
   outputPath: string;
@@ -427,6 +465,11 @@ export interface PackConfig {
   backupEnvBeforePack?: boolean;
   browserPasswordCsvPaths?: Record<string, string>;
   sfxIconBase64?: string;
+  compressionPolicy?: CompressionPolicy;
+  computeBackend?: ComputeBackend;
+  priority?: JobPriority;
+  maxWorkers?: number;
+  jobId?: string;
 }
 
 export interface PackResult {
@@ -841,6 +884,9 @@ export interface AppSettings {
   updateCheckIntervalMinutes?: number;
   lastUpdateCheckAt?: string;
   skippedUpdateVersion?: string;
+  defaultCompressionPolicy?: CompressionPolicy;
+  defaultComputeBackend?: ComputeBackend;
+  maxWorkers?: number;
 }
 
 export interface UpdateAssetInfo {
@@ -889,6 +935,12 @@ export interface JobProgressEvent {
   done: boolean;
   cancelled: boolean;
   error?: string;
+  paused?: boolean;
+  priority?: JobPriority;
+  allocatedWorkers?: number;
+  computeBackend?: string;
+  compressionPolicy?: string;
+  packageName?: string;
 }
 
 export interface SfxBootstrapInfo {
@@ -942,6 +994,9 @@ export interface UacPackWizardResumeState {
   backupEnvBeforePack: boolean;
   browserPasswordCsvPaths: Record<string, string>;
   outputMode: PackOutputMode;
+  compressionPolicy?: CompressionPolicy;
+  computeBackend?: ComputeBackend;
+  priority?: JobPriority;
 }
 
 export interface UacExplorerResumeState {
@@ -1063,9 +1118,12 @@ export interface CompressionTierEstimate {
   tier: 'fast' | 'balanced' | 'ultra';
   level: number;
   estimatedOutputBytes: number;
+  estimatedMinBytes?: number;
+  estimatedMaxBytes?: number;
   savingsPercent: number;
   estimatedSeconds: number;
   throughputMbps: number;
+  codecLabel?: string;
 }
 
 export interface CompressionEstimateReport {
@@ -1075,4 +1133,13 @@ export interface CompressionEstimateReport {
   benchmarkRan: boolean;
   selected: CompressionTierEstimate;
   presets: CompressionTierEstimate[];
+  compressionPolicy?: CompressionPolicy;
+  computeBackend?: ComputeBackend;
+  basis?: 'sampled' | 'heuristic';
+  sampledFiles?: number;
+  sampledBytes?: number;
+  incompressibleShare?: number;
+  gpuAvailable?: boolean;
+  gpuAdapterName?: string;
+  gpuBackendUsed?: string;
 }

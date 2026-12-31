@@ -505,11 +505,13 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
     useUIStore.getState().setLanguage('en');
     useJobStore.setState({
       activeJob: null,
+      activeJobs: {},
       recentJobs: [],
       toasts: [],
       pendingPackagePath: null,
       isAdmin: false,
       packSession: null,
+      packSessions: {},
       restoreSession: null,
       cancellingJobId: null,
       pendingElevationArgs: null,
@@ -1425,6 +1427,7 @@ describe('CloneBox E2E & Integration UI Flow Simulations', () => {
         done: false,
         cancelled: false,
       },
+      packSessions: {},
       packSession: {
         inProgress: true,
         packageName: 'live-bundle',

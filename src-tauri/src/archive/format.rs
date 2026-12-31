@@ -1,4 +1,4 @@
-use crate::models::PackageBlockInfo;
+use crate::models::{CompressionPolicy, PackageBlockInfo};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -292,43 +292,91 @@ fn is_likely_incompressible(data: &[u8]) -> bool {
     probe_out.len() >= (combined.len() * 98) / 100
 }
 
+/// Improved 5-offset probe (0%, 25%, 50%, 75%, end — 16 KiB each) used by `smart_probe_all`.
+/// Requires at least 4 of 5 slices to fail to reach 97% so mixed `.pak`/game containers aren't falsely skipped.
+pub fn is_likely_incompressible_smart(data: &[u8]) -> bool {
+    const PROBE_THRESHOLD: usize = 256 * 1024;
+    const SLICE_LEN: usize = 16 * 1024;
+    if data.len() < PROBE_THRESHOLD {
+        return false;
+    }
+    let max_start = data.len().saturating_sub(SLICE_LEN);
+    let offsets = [0, max_start / 4, max_start / 2, (max_start * 3) / 4, max_start];
+    let mut incompressible_slices = 0usize;
+    for start in offsets {
+        let end = (start + SLICE_LEN).min(data.len());
+        let slice = &data[start..end];
+        let mut slice_out = Vec::with_capacity(slice.len() + 64);
+        let mut enc = flate2::write::DeflateEncoder::new(&mut slice_out, flate2::Compression::fast());
+        if enc.write_all(slice).is_ok()
+            && enc.finish().is_ok()
+            && slice_out.len() >= (slice.len() * 97) / 100
+        {
+            incompressible_slices += 1;
+        }
+    }
+    incompressible_slices >= 4
+}
+
 pub fn compress_payload_for_path_with_progress<F>(
     data: &[u8],
     path_hint: Option<&str>,
     level: i32,
     cancel_check: &dyn Fn() -> bool,
+    on_chunk: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(usize, usize),
+{
+    compress_payload_with_policy_and_progress(
+        data,
+        path_hint,
+        level,
+        CompressionPolicy::FastSkip,
+        None,
+        cancel_check,
+        &|| true,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compress_payload_with_policy_and_progress<F>(
+    data: &[u8],
+    path_hint: Option<&str>,
+    level: i32,
+    policy: CompressionPolicy,
+    gpu_incompressible_hint: Option<bool>,
+    cancel_check: &dyn Fn() -> bool,
+    wait_if_paused: &dyn Fn() -> bool,
     mut on_chunk: F,
 ) -> Result<Vec<u8>, String>
 where
     F: FnMut(usize, usize),
 {
     const FAST_SKIP_MIN_BYTES: usize = 4 * 1024;
-    if let Some(hint) = path_hint {
-        if data.len() >= FAST_SKIP_MIN_BYTES && has_incompressible_extension(hint) {
-            if cancel_check() {
-                return Err("Job cancelled by user".to_string());
-            }
-            let out = raw_payload_block(data);
-            on_chunk(data.len(), out.len());
-            return Ok(out);
-        }
-    }
-    compress_payload_with_progress(data, level, cancel_check, on_chunk)
-}
-
-pub fn compress_payload_with_progress<F>(
-    data: &[u8],
-    level: i32,
-    cancel_check: &dyn Fn() -> bool,
-    mut on_chunk: F,
-) -> Result<Vec<u8>, String>
-where
-    F: FnMut(usize, usize),
-{
     const CHUNK_SIZE: usize = 512 * 1024;
     let lvl = level.clamp(1, 19);
 
-    if is_likely_incompressible(data) {
+    if !wait_if_paused() || cancel_check() {
+        return Err("Job cancelled by user".to_string());
+    }
+
+    let should_skip_raw = match policy {
+        CompressionPolicy::FastSkip => {
+            let ext_skip = path_hint
+                .map(|hint| data.len() >= FAST_SKIP_MIN_BYTES && has_incompressible_extension(hint))
+                .unwrap_or(false);
+            ext_skip || gpu_incompressible_hint.unwrap_or_else(|| is_likely_incompressible(data))
+        }
+        CompressionPolicy::SmartProbeAll => {
+            // No extension blacklist — only skip if GPU entropy or 5-slice probe confirms incompressible
+            gpu_incompressible_hint.unwrap_or_else(|| is_likely_incompressible_smart(data))
+        }
+        CompressionPolicy::ForceCompressAll => false,
+    };
+
+    if should_skip_raw {
         if cancel_check() {
             return Err("Job cancelled by user".to_string());
         }
@@ -349,7 +397,7 @@ where
             let mut encoder =
                 flate2::write::ZlibEncoder::new(tracked, flate2::Compression::new(lvl as u32));
             for chunk in data.chunks(CHUNK_SIZE) {
-                if cancel_check() {
+                if !wait_if_paused() || cancel_check() {
                     return Err("Job cancelled by user".to_string());
                 }
                 encoder
@@ -387,7 +435,7 @@ where
             };
             let mut writer = brotli::CompressorWriter::new(tracked, 65536, quality, 22);
             for chunk in data.chunks(CHUNK_SIZE) {
-                if cancel_check() {
+                if !wait_if_paused() || cancel_check() {
                     return Err("Job cancelled by user".to_string());
                 }
                 writer
@@ -407,6 +455,27 @@ where
         }
         Ok(out)
     }
+}
+
+pub fn compress_payload_with_progress<F>(
+    data: &[u8],
+    level: i32,
+    cancel_check: &dyn Fn() -> bool,
+    on_chunk: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(usize, usize),
+{
+    compress_payload_with_policy_and_progress(
+        data,
+        None,
+        level,
+        CompressionPolicy::FastSkip,
+        None,
+        cancel_check,
+        &|| true,
+        on_chunk,
+    )
 }
 
 pub fn compress_payload(data: &[u8], level: i32) -> Result<Vec<u8>, String> {
@@ -1638,5 +1707,60 @@ mod tests {
         );
         // Overflow guard
         assert_eq!(align_sparse_hole_inner(u64::MAX - 10, 100), None);
+    }
+
+    #[test]
+    fn compression_policies_smart_probe_and_force_compress_all() {
+        // Compressible payload disguised with a .pak extension
+        let repeated_pak = vec![b'P'; 32 * 1024];
+
+        let fast = compress_payload_with_policy_and_progress(
+            &repeated_pak,
+            Some("game/data.pak"),
+            6,
+            CompressionPolicy::FastSkip,
+            None,
+            &|| false,
+            &|| true,
+            |_, _| {},
+        )
+        .expect("fast skip");
+        assert_eq!(fast[0], CODEC_RAW);
+
+        let smart = compress_payload_with_policy_and_progress(
+            &repeated_pak,
+            Some("game/data.pak"),
+            6,
+            CompressionPolicy::SmartProbeAll,
+            None,
+            &|| false,
+            &|| true,
+            |_, _| {},
+        )
+        .expect("smart probe");
+        assert_eq!(smart[0], CODEC_FLATE2);
+        assert!(smart.len() < repeated_pak.len() / 4);
+        assert_eq!(decompress_payload(&smart).unwrap(), repeated_pak);
+
+        // Truly random data under ForceCompressAll must still fall back to CODEC_RAW rather than bloat
+        let mut rng = Vec::with_capacity(64 * 1024);
+        let mut s: u64 = 0x1234_5678_9ABC_DEF0;
+        for _ in 0..(64 * 1024) {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng.push((s >> 32) as u8);
+        }
+        let forced_raw = compress_payload_with_policy_and_progress(
+            &rng,
+            Some("game/encrypted.pak"),
+            6,
+            CompressionPolicy::ForceCompressAll,
+            None,
+            &|| false,
+            &|| true,
+            |_, _| {},
+        )
+        .expect("force compress random");
+        assert_eq!(forced_raw[0], CODEC_RAW);
+        assert_eq!(decompress_payload(&forced_raw).unwrap(), rng);
     }
 }

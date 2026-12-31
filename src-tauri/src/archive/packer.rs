@@ -1,3 +1,4 @@
+use crate::archive::compute;
 use crate::archive::format::{
     self, ArchiveEntry, BlockRootMeta, EmaSpeedEstimator, ParallelBudgetPermit, ParallelByteBudget,
     ParallelWorkQueue, PreparedBlock, StreamingArchiveWriter, ENTRY_TYPE_DIR, ENTRY_TYPE_FILE,
@@ -12,8 +13,9 @@ use crate::discovery::footprint::apply_footprint_override;
 use crate::discovery::recipes::{collect_runtime_snapshot, resolve_dependency_order};
 use crate::discovery::registry::{export_registry_subtree, read_env_vars, RegistryKeyDump};
 use crate::models::{
-    emit_job_progress, AppFootprint, EnvVarEntry, HeavyDirInfo, JobProgressEvent, MemorySubItem,
-    PackConfig, PackOutputMode, PackResult, PackageAppSummary, PackageManifest, ShortcutEntry,
+    emit_job_progress, AppFootprint, CompressionPolicy, ComputeBackend, EnvVarEntry, HeavyDirInfo,
+    JobControl, JobProgressEvent, MemorySubItem, PackConfig, PackOutputMode, PackResult,
+    PackageAppSummary, PackageManifest, ShortcutEntry,
 };
 use glob::Pattern;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -218,6 +220,10 @@ pub(crate) struct StreamingProgressCtx<'a> {
     collected_files: AtomicU64,
     last_emit_ms: AtomicU64,
     speed_ema: Mutex<EmaSpeedEstimator>,
+    job_ctrl: Option<&'a JobControl>,
+    package_name: Option<String>,
+    compression_policy: Option<String>,
+    compute_backend: Option<String>,
 }
 
 impl<'a> StreamingProgressCtx<'a> {
@@ -238,7 +244,25 @@ impl<'a> StreamingProgressCtx<'a> {
             collected_files: AtomicU64::new(0),
             last_emit_ms: AtomicU64::new(0),
             speed_ema: Mutex::new(EmaSpeedEstimator::new(10.0)),
+            job_ctrl: None,
+            package_name: None,
+            compression_policy: None,
+            compute_backend: None,
         }
+    }
+
+    pub(crate) fn with_pack_metadata(
+        mut self,
+        job_ctrl: Option<&'a JobControl>,
+        package_name: String,
+        compression_policy: CompressionPolicy,
+        compute_backend_label: String,
+    ) -> Self {
+        self.job_ctrl = job_ctrl;
+        self.package_name = Some(package_name);
+        self.compression_policy = Some(compression_policy.as_str().to_string());
+        self.compute_backend = Some(compute_backend_label);
+        self
     }
 
     fn emit_throttled(
@@ -320,6 +344,12 @@ impl<'a> StreamingProgressCtx<'a> {
                 done: false,
                 cancelled: false,
                 error: None,
+                paused: self.job_ctrl.map(|c| c.is_paused()).unwrap_or(false),
+                priority: self.job_ctrl.map(|c| c.priority()),
+                allocated_workers: self.job_ctrl.map(|c| c.allocated_workers()),
+                compute_backend: self.compute_backend.clone(),
+                compression_policy: self.compression_policy.clone(),
+                package_name: self.package_name.clone(),
             },
         );
     }
@@ -410,6 +440,7 @@ pub(crate) struct StreamingPackSink<'a> {
     initial_nonce_id: u64,
     encrypted: bool,
     cancel_flag: Option<&'a Arc<AtomicBool>>,
+    job_ctrl: Option<&'a JobControl>,
     progress: &'a StreamingProgressCtx<'a>,
     budget: Arc<ParallelByteBudget>,
     task_queue: Arc<ParallelWorkQueue<PackTask>>,
@@ -419,6 +450,11 @@ pub(crate) struct StreamingPackSink<'a> {
 
 impl<'a> StreamingPackSink<'a> {
     fn check_abort_or_err(&self) -> Result<(), String> {
+        if let Some(ctrl) = self.job_ctrl {
+            if !ctrl.wait_if_paused() {
+                return Err("Pack operation cancelled by user".to_string());
+            }
+        }
         if let Some(err) = self
             .first_error
             .lock()
@@ -531,7 +567,50 @@ where
     W: Write + Seek + Send,
     F: FnOnce(&mut StreamingPackSink<'a>) -> Result<(), String>,
 {
-    let worker_count = format::resolve_parallel_workers(turbo_mode);
+    run_parallel_pack_scope_with_control(
+        archive_writer,
+        compression_level,
+        turbo_mode,
+        CompressionPolicy::FastSkip,
+        ComputeBackend::Cpu,
+        None,
+        encrypted,
+        initial_nonce_id,
+        derived_key,
+        base_nonce,
+        cancel_flag,
+        None,
+        progress,
+        produce,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_parallel_pack_scope_with_control<'a, W, F>(
+    archive_writer: StreamingArchiveWriter<W>,
+    compression_level: i32,
+    turbo_mode: bool,
+    compression_policy: CompressionPolicy,
+    compute_backend: ComputeBackend,
+    max_workers_override: Option<usize>,
+    encrypted: bool,
+    initial_nonce_id: u64,
+    derived_key: Option<&'a [u8; 32]>,
+    base_nonce: Option<&'a [u8; format::NONCE_LEN]>,
+    cancel_flag: Option<&'a Arc<AtomicBool>>,
+    job_ctrl: Option<&'a JobControl>,
+    progress: &'a StreamingProgressCtx<'a>,
+    produce: F,
+) -> Result<(W, format::ArchiveIndex, u64, u64, usize), String>
+where
+    W: Write + Seek + Send,
+    F: FnOnce(&mut StreamingPackSink<'a>) -> Result<(), String>,
+{
+    let base_workers = format::resolve_parallel_workers(turbo_mode);
+    let worker_count = max_workers_override
+        .filter(|&c| c > 0)
+        .map(|c| c.clamp(1, 32))
+        .unwrap_or(base_workers);
     let budget = ParallelByteBudget::new(worker_count);
     let task_queue = ParallelWorkQueue::<PackTask>::new();
     let done_queue = ParallelWorkQueue::<CompletedPackBlock>::new();
@@ -541,7 +620,7 @@ where
 
     std::thread::scope(|scope| {
         let mut worker_handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
+        for worker_idx in 0..worker_count {
             let tq = Arc::clone(&task_queue);
             let dq = Arc::clone(&done_queue);
             let bg = Arc::clone(&budget);
@@ -558,7 +637,30 @@ where
                     dq.abort();
                 };
 
-                while let Some(task) = tq.pop() {
+                loop {
+                    if let Some(ctrl) = job_ctrl {
+                        if !ctrl.wait_if_paused() {
+                            fail_all("Pack operation cancelled by user".to_string());
+                            break;
+                        }
+                        // Yield smoothly when ResourceScheduler prioritizes another concurrent pack job.
+                        // worker_idx == 0 always runs so deadlock is impossible.
+                        while worker_idx > 0
+                            && !af.load(Ordering::SeqCst)
+                            && !ctrl.is_cancelled()
+                            && worker_idx >= ctrl.allocated_workers()
+                        {
+                            if !ctrl.wait_if_paused() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                    }
+
+                    let Some(task) = tq.pop() else {
+                        break;
+                    };
+
                     if af.load(Ordering::SeqCst)
                         || cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false)
                     {
@@ -570,16 +672,36 @@ where
                     let sha_hex = format::sha256_hex(&task.raw_payload);
                     let mut reported_comp: usize = 0;
 
-                    let comp_res = format::compress_payload_for_path_with_progress(
+                    let gpu_hint = if compression_policy != CompressionPolicy::ForceCompressAll
+                        && compute_backend != ComputeBackend::Cpu
+                        && task.raw_payload.len() >= compute::GPU_HISTOGRAM_MIN_BYTES
+                    {
+                        let ent = compute::analyze_entropy_with_backend(
+                            &task.raw_payload,
+                            compute_backend,
+                        );
+                        if ent.likely_incompressible {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let comp_res = format::compress_payload_with_policy_and_progress(
                         &task.raw_payload,
                         task.path_hint.as_deref(),
                         compression_level,
+                        compression_policy,
+                        gpu_hint,
                         &|| {
                             af.load(Ordering::SeqCst)
                                 || cancel_flag
                                     .map(|f| f.load(Ordering::SeqCst))
                                     .unwrap_or(false)
                         },
+                        &|| job_ctrl.map(|c| c.wait_if_paused()).unwrap_or(true),
                         |chunk_raw_len, comp_so_far| {
                             let delta = comp_so_far.saturating_sub(reported_comp);
                             reported_comp = comp_so_far;
@@ -740,6 +862,7 @@ where
             initial_nonce_id,
             encrypted,
             cancel_flag,
+            job_ctrl,
             progress,
             budget: Arc::clone(&budget),
             task_queue: Arc::clone(&task_queue),
@@ -2395,6 +2518,30 @@ pub(crate) fn pack_extra_items_into_sink(
     Ok(())
 }
 
+pub fn pack_bundle_with_control(
+    config: &PackConfig,
+    footprints: &[AppFootprint],
+    app: Option<&tauri::AppHandle>,
+    job_ctrl: Option<&JobControl>,
+    job_id: &str,
+    reserved_bytes_other_jobs: u64,
+) -> Result<PackResult, String> {
+    let cancel_ref = job_ctrl.map(|c| &c.cancel);
+    pack_bundle_with_control_and_limits(
+        config,
+        footprints,
+        app,
+        cancel_ref,
+        job_ctrl,
+        job_id,
+        DEFAULT_STREAMING_PART_RAW_LIMIT,
+        None,
+        sfx::MAX_EMBEDDED_SFX_BYTES,
+        None,
+        reserved_bytes_other_jobs,
+    )
+}
+
 pub fn pack_bundle_with_job(
     config: &PackConfig,
     footprints: &[AppFootprint],
@@ -2446,6 +2593,35 @@ pub(crate) fn pack_bundle_with_limits(
     free_space_override: Option<(&str, u64)>,
     sfx_limit_bytes: u64,
     stub_override: Option<&Path>,
+) -> Result<PackResult, String> {
+    pack_bundle_with_control_and_limits(
+        config,
+        footprints,
+        app,
+        cancel_flag,
+        None,
+        job_id,
+        part_raw_limit,
+        free_space_override,
+        sfx_limit_bytes,
+        stub_override,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_bundle_with_control_and_limits(
+    config: &PackConfig,
+    footprints: &[AppFootprint],
+    app: Option<&tauri::AppHandle>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+    job_ctrl: Option<&JobControl>,
+    job_id: &str,
+    part_raw_limit: u64,
+    free_space_override: Option<(&str, u64)>,
+    sfx_limit_bytes: u64,
+    stub_override: Option<&Path>,
+    reserved_bytes_other_jobs: u64,
 ) -> Result<PackResult, String> {
     let start = Instant::now();
 
@@ -2562,7 +2738,9 @@ pub(crate) fn pack_bundle_with_limits(
         config.compression_level,
         estimated_collect_bytes,
         stub_bytes_hint,
-    );
+    )
+    .saturating_add(reserved_bytes_other_jobs);
+    let backend_label = compute::effective_backend_label(config.compute_backend);
     if let Err(err) =
         check_target_drive_free_space(&primary_out, required_disk_bytes, free_space_override)
     {
@@ -2585,6 +2763,12 @@ pub(crate) fn pack_bundle_with_limits(
                     done: true,
                     cancelled: false,
                     error: Some(err.clone()),
+                    paused: false,
+                    priority: job_ctrl.map(|c| c.priority()),
+                    allocated_workers: job_ctrl.map(|c| c.allocated_workers()),
+                    compute_backend: Some(backend_label.clone()),
+                    compression_policy: Some(config.compression_policy.as_str().to_string()),
+                    package_name: Some(config.package_name.clone()),
                 },
             );
         }
@@ -2593,7 +2777,13 @@ pub(crate) fn pack_bundle_with_limits(
 
     let globs = compile_globs(&config.exclusion_globs);
     let ctx = TokenContext::from_current_env(&effective_footprints, &HashMap::new(), &HashMap::new());
-    let progress = StreamingProgressCtx::new(app, job_id, start, estimated_collect_bytes);
+    let progress = StreamingProgressCtx::new(app, job_id, start, estimated_collect_bytes)
+        .with_pack_metadata(
+            job_ctrl,
+            config.package_name.clone(),
+            config.compression_policy,
+            backend_label.clone(),
+        );
 
     if config.backup_env_before_pack {
         let _ = crate::safety::backup_env_vars(&format!("Before pack: {}", config.package_name));
@@ -2629,6 +2819,12 @@ pub(crate) fn pack_bundle_with_limits(
                 done: false,
                 cancelled: false,
                 error: None,
+                paused: job_ctrl.map(|c| c.is_paused()).unwrap_or(false),
+                priority: job_ctrl.map(|c| c.priority()),
+                allocated_workers: job_ctrl.map(|c| c.allocated_workers()),
+                compute_backend: Some(backend_label.clone()),
+                compression_policy: Some(config.compression_policy.as_str().to_string()),
+                package_name: Some(config.package_name.clone()),
             },
         );
     }
@@ -2723,17 +2919,22 @@ pub(crate) fn pack_bundle_with_limits(
         let archive_writer =
             StreamingArchiveWriter::begin(buf_writer, base_offset, encrypted, salt_nonce)?;
 
-        let (mut writer, _index, total_uncomp, total_comp, block_count) = run_parallel_pack_scope(
-            archive_writer,
-            config.compression_level,
-            config.turbo_mode,
-            encrypted,
-            0,
-            key_ref,
-            nonce_ref,
-            cancel_flag,
-            &progress,
-            |sink| -> Result<(), String> {
+        let (mut writer, _index, total_uncomp, total_comp, block_count) =
+            run_parallel_pack_scope_with_control(
+                archive_writer,
+                config.compression_level,
+                config.turbo_mode,
+                config.compression_policy,
+                config.compute_backend,
+                config.max_workers,
+                encrypted,
+                0,
+                key_ref,
+                nonce_ref,
+                cancel_flag,
+                job_ctrl,
+                &progress,
+                |sink| -> Result<(), String> {
                 let mut app_summaries: Vec<PackageAppSummary> = Vec::new();
                 let mut all_heavy_dirs: Vec<HeavyDirInfo> = Vec::new();
                 let mut seen_heavy_ids: HashSet<String> = HashSet::new();
@@ -3048,6 +3249,12 @@ pub(crate) fn pack_bundle_with_limits(
                         done: true,
                         cancelled,
                         error: Some(err.clone()),
+                        paused: false,
+                        priority: job_ctrl.map(|c| c.priority()),
+                        allocated_workers: job_ctrl.map(|c| c.allocated_workers()),
+                        compute_backend: Some(backend_label.clone()),
+                        compression_policy: Some(config.compression_policy.as_str().to_string()),
+                        package_name: Some(config.package_name.clone()),
                     },
                 );
             }
@@ -3132,7 +3339,7 @@ pub(crate) fn pack_bundle_with_limits(
                             eta_seconds: Some(1),
                             done: false,
                             cancelled: false,
-                            error: None,
+                            error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
                         },
                     );
                 }
@@ -3227,7 +3434,7 @@ pub(crate) fn pack_bundle_with_limits(
                                 eta_seconds: Some(1),
                                 done: false,
                                 cancelled: false,
-                                error: None,
+                                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
                             },
                         );
                     }
@@ -3275,7 +3482,7 @@ pub(crate) fn pack_bundle_with_limits(
                 eta_seconds: Some(0),
                 done: true,
                 cancelled: false,
-                error: None,
+                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
             },
         );
     }
@@ -3494,7 +3701,7 @@ pub(crate) fn convert_package_to_installer_folder_with_stub(
                             eta_seconds,
                             done: false,
                             cancelled: false,
-                            error: None,
+                            error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
                         },
                     );
                 }
@@ -3558,7 +3765,7 @@ pub(crate) fn convert_package_to_installer_folder_with_stub(
                 eta_seconds: Some(0),
                 done: true,
                 cancelled: false,
-                error: None,
+                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
             },
         );
     }
@@ -3764,6 +3971,11 @@ mod tests {
             sfx_icon_base64: None,
             backup_env_before_pack: false,
             browser_password_csv_paths: HashMap::new(),
+            compression_policy: CompressionPolicy::FastSkip,
+            compute_backend: ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
         };
 
         let res = pack_bundle_with_limits(

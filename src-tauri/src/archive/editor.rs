@@ -119,6 +119,12 @@ fn emit_edit_progress(
             done,
             cancelled,
             error,
+            paused: false,
+            priority: None,
+            allocated_workers: None,
+            compute_backend: None,
+            compression_policy: None,
+            package_name: None,
         },
     );
 }

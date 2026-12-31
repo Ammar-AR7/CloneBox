@@ -3,7 +3,9 @@ import type {
   AppFootprint,
   AppFootprintOverride,
   CompressionEstimateReport,
+  CompressionPolicy,
   CompressionTierEstimate,
+  ComputeBackend,
   DriveInfo,
   HeavyDirInfo,
   MemorySubItem,
@@ -110,6 +112,8 @@ export function buildFallbackCompressionEstimate(params: {
   level: number;
   encrypted: boolean;
   exportSfx?: boolean;
+  compressionPolicy?: CompressionPolicy;
+  computeBackend?: ComputeBackend;
 }): CompressionEstimateReport {
   const totalBytes = Math.max(0, params.totalBytes || 0);
   const memoryBytes = Math.max(0, params.memoryBytes || 0);
@@ -118,6 +122,10 @@ export function buildFallbackCompressionEstimate(params: {
     params.runtimeBytes !== undefined
       ? Math.max(0, params.runtimeBytes)
       : Math.max(0, totalBytes - memoryBytes - cacheBytes);
+  const policy: CompressionPolicy = params.compressionPolicy ?? 'smart_probe_all';
+  const backend: ComputeBackend = params.computeBackend ?? 'hybrid';
+  const policyBias =
+    policy === 'fast_skip' ? 0.08 : policy === 'force_compress_all' ? -0.02 : 0.02;
 
   const cores =
     typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
@@ -131,17 +139,22 @@ export function buildFallbackCompressionEstimate(params: {
       clampedLevel <= 5 ? 'fast' : clampedLevel <= 12 ? 'balanced' : 'ultra';
 
     const t = (clampedLevel - 1) / 18;
-    const memRatio = 0.42 - t * 0.07;
-    const cacheRatio = 0.58 - t * 0.1;
-    const runRatio = 0.68 - t * 0.1;
+    const memRatio = Math.max(0.25, Math.min(0.95, 0.48 - t * 0.08 + policyBias * 0.5));
+    const cacheRatio = Math.max(0.35, Math.min(0.99, 0.72 - t * 0.1 + policyBias));
+    const runRatio = Math.max(0.45, Math.min(0.99, 0.80 - t * 0.12 + policyBias));
 
     const estimatedOutputBytes =
       totalBytes > 0
-        ? Math.max(
-            1,
-            Math.round(memoryBytes * memRatio + cacheBytes * cacheRatio + runtimeBytes * runRatio)
+        ? Math.min(
+            totalBytes,
+            Math.max(
+              1,
+              Math.round(memoryBytes * memRatio + cacheBytes * cacheRatio + runtimeBytes * runRatio)
+            )
           )
         : 0;
+    const estimatedMinBytes = Math.round(estimatedOutputBytes * 0.85);
+    const estimatedMaxBytes = Math.min(totalBytes, Math.round(estimatedOutputBytes * 1.15));
     const savingsPercent =
       totalBytes > 0
         ? Math.max(0, Math.min(99, Math.round((1 - estimatedOutputBytes / totalBytes) * 100)))
@@ -153,7 +166,9 @@ export function buildFallbackCompressionEstimate(params: {
         : clampedLevel <= 12
           ? 105 - (clampedLevel - 5) * 6.5
           : 55 - (clampedLevel - 12) * 4.5;
-    const effectiveMbps = Math.max(12, Math.min(480, baseSingleCoreMbps * scale));
+    const policySpeedMult =
+      policy === 'fast_skip' ? 1.3 : policy === 'force_compress_all' ? 0.72 : 1.05;
+    const effectiveMbps = Math.max(12, Math.min(520, baseSingleCoreMbps * scale * policySpeedMult));
     const encFactor = params.encrypted ? 1.15 : 1.0;
     const sfxSeconds = params.exportSfx ? 1 : 0;
     const totalMb = totalBytes / (1024 * 1024);
@@ -166,9 +181,12 @@ export function buildFallbackCompressionEstimate(params: {
       tier,
       level: clampedLevel,
       estimatedOutputBytes,
+      estimatedMinBytes,
+      estimatedMaxBytes,
       savingsPercent,
       estimatedSeconds,
       throughputMbps: Number(effectiveMbps.toFixed(1)),
+      codecLabel: clampedLevel <= 9 ? 'Deflate' : 'Brotli',
     };
   };
 
@@ -179,6 +197,14 @@ export function buildFallbackCompressionEstimate(params: {
     benchmarkRan: false,
     selected: estimateTier(params.level),
     presets: [estimateTier(3), estimateTier(9), estimateTier(17)],
+    compressionPolicy: policy,
+    computeBackend: backend,
+    basis: 'heuristic',
+    sampledFiles: 0,
+    sampledBytes: 0,
+    incompressibleShare: policy === 'fast_skip' ? 0.35 : 0.22,
+    gpuAvailable: false,
+    gpuBackendUsed: backend === 'cpu' ? 'cpu' : 'cpu (fallback)',
   };
 }
 
@@ -601,7 +627,7 @@ export function getPackCopy(lang: SupportedLanguage) {
       packageName: isAr ? 'اسم الحزمة' : 'Package Name',
       outputPath: isAr ? 'مسار حفظ الحزمة' : 'Output File Path',
       browseSave: isAr ? 'اختيار المسار' : 'Choose Path',
-      compressionTitle: isAr ? 'ضغط Zstd ومستوى الأداء' : 'Zstd Compression Level',
+      compressionTitle: isAr ? 'محرك الضغط (Deflate / Brotli) والسياسة' : 'Compression Engine (Deflate / Brotli) & Policy',
       securityTitle: isAr ? 'التشفير والحماية (AES-256-GCM + Argon2id)' : 'Encryption (AES-256-GCM + Argon2id)',
       enableEncryption: isAr ? 'تشفير الحزمة بكلمة مرور' : 'Encrypt package with password',
       enableEncryptionDesc: isAr

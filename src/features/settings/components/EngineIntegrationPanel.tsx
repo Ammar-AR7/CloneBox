@@ -36,7 +36,13 @@ import { useUIStore } from '@/core/store/useUIStore';
 import { APP_VERSION } from '@/core/i18n/translations';
 import { useJobStore, isCloneBoxJobBusy } from '@/core/store/useJobStore';
 import { useTourStore } from '@/features/tour';
-import type { AppSettings, EnvDiffEntry, UpdateCheckResult } from '@/types/clonebox';
+import type {
+  AppSettings,
+  CompressionPolicy,
+  ComputeBackend,
+  EnvDiffEntry,
+  UpdateCheckResult,
+} from '@/types/clonebox';
 
 const DEFAULT_FALLBACK_SETTINGS: AppSettings = {
   vaultDir: 'C:\\CloneBoxVault',
@@ -52,6 +58,8 @@ const DEFAULT_FALLBACK_SETTINGS: AppSettings = {
     '**/Code Cache/**',
     '**/GPUCache/**',
   ],
+  defaultCompressionPolicy: 'smart_probe_all',
+  defaultComputeBackend: 'hybrid',
 };
 
 const SUGGESTED_EXCLUSION_GLOBS = [
@@ -326,6 +334,21 @@ export const EngineIntegrationPanel: React.FC = () => {
     retry: 1,
   });
 
+  // Compute Backend Status (D3D11 GPU / CPU)
+  const { data: computeStatus } = useQuery({
+    queryKey: ['compute-backends'],
+    queryFn: async () => {
+      if (typeof cloneboxApi.detectComputeBackends !== 'function') return null;
+      try {
+        return await cloneboxApi.detectComputeBackends();
+      } catch {
+        return null;
+      }
+    },
+    staleTime: 60_000,
+    retry: false,
+  });
+
   useEffect(() => {
     if (uacStatus) {
       setIsAdmin(Boolean(uacStatus.isAdmin));
@@ -487,12 +510,12 @@ export const EngineIntegrationPanel: React.FC = () => {
             </div>
             <div className="min-w-0">
               <h2 className="text-sm sm:text-base font-bold text-[var(--color-title,#0E284D)] truncate">
-                {isRtl ? 'خزنة الحزم ومحرك الضغط (Vault & Engine)' : 'Box Vault & Zstd Engine'}
+                {isRtl ? 'خزنة الحزم ومحرك الضغط (Vault & Engine)' : 'Box Vault & Compression Engine'}
               </h2>
               <p className="text-xs text-[var(--color-muted,#475E7A)] truncate">
                 {isRtl
-                  ? 'تحكم بمسار حفظ حزم .clonebox ومستوى ضغط Zstd وسلوك النظام.'
-                  : 'Configure .clonebox storage locations, Zstd compression level, and desktop behavior.'}
+                  ? 'تحكم بمسار حفظ حزم .clonebox ومستوى ضغط Deflate/Brotli وسياسة الضغط وكرت الشاشة.'
+                  : 'Configure .clonebox storage locations, Deflate/Brotli compression policy, and CPU/GPU compute.'}
               </p>
             </div>
           </div>
@@ -620,16 +643,20 @@ export const EngineIntegrationPanel: React.FC = () => {
           )}
         </div>
 
-        {/* Zstd Compression Slider */}
-        <div className="space-y-2 pt-3 border-t border-[var(--surface-border,#DDE7F3)]">
+        {/* Deflate/Brotli Compression Slider */}
+        <div className="space-y-3 pt-3 border-t border-[var(--surface-border,#DDE7F3)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="text-xs font-bold text-[var(--color-title,#0E284D)] flex items-center gap-1.5">
               <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--color-primary,#00A0FF)]" />
-              <span>{isRtl ? 'مستوى ضغط Zstd الافتراضي (1 – 19)' : 'Default Zstd Compression Level (1 – 19)'}</span>
+              <span>
+                {isRtl
+                  ? 'مستوى الضغط الافتراضي: Deflate (1–9) / Brotli (10–19)'
+                  : 'Default Compression Level: Deflate (1–9) / Brotli (10–19)'}
+              </span>
             </label>
             <div className="flex items-center gap-2">
               <Badge variant="primary" className="tabular-nums">
-                Level {draft.defaultCompressionLevel}
+                {draft.defaultCompressionLevel <= 9 ? 'Deflate' : 'Brotli'} L{draft.defaultCompressionLevel}
               </Badge>
               <Badge variant="neutral">{compressionHint}</Badge>
             </div>
@@ -643,13 +670,116 @@ export const EngineIntegrationPanel: React.FC = () => {
             onChange={(e) =>
               updateDraft({ defaultCompressionLevel: Number(e.target.value) })
             }
-            aria-label="Zstd compression level"
+            aria-label="Compression level"
             className="w-full accent-[var(--color-primary,#00A0FF)] cursor-pointer"
           />
           <div className="flex justify-between text-[10px] text-[var(--color-muted,#475E7A)] tabular-nums">
             <span>1 ({isRtl ? 'أسرع' : 'Fastest'})</span>
             <span>9 ({isRtl ? 'متوازن' : 'Balanced'})</span>
             <span>19 ({isRtl ? 'أقصى ضغط' : 'Ultra'})</span>
+          </div>
+
+          {/* Default Compression Policy */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold text-[var(--color-title,#0E284D)] block">
+                {isRtl ? 'سياسة التعامل مع الملفات المضغوطة افتراضياً' : 'Default Compression Policy'}
+              </label>
+              <select
+                aria-label="Default compression policy"
+                value={draft.defaultCompressionPolicy ?? 'smart_probe_all'}
+                onChange={(e) =>
+                  updateDraft({ defaultCompressionPolicy: e.target.value as CompressionPolicy })
+                }
+                className="w-full h-10 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] px-3 text-xs font-semibold text-[var(--color-title,#0E284D)]"
+              >
+                <option value="smart_probe_all">
+                  {isRtl
+                    ? 'فحص ذكي لكل الملفات (بدون تخطي الامتدادات — موصى به)'
+                    : 'Smart Probe All (No extension skip — Recommended)'}
+                </option>
+                <option value="force_compress_all">
+                  {isRtl
+                    ? 'ضغط حقيقي لكل أنواع الملفات (الأقوى — أبطأ)'
+                    : 'Force Compress All Files (Strongest — Slower)'}
+                </option>
+                <option value="fast_skip">
+                  {isRtl
+                    ? 'تخطي سريع للملفات المضغوطة مسبقاً (الأسرع)'
+                    : 'Fast Skip Known Compressed (Fastest)'}
+                </option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+                  {isRtl ? 'وحدة المعالجة الافتراضية (CPU / GPU)' : 'Default Compute Backend'}
+                </label>
+                {computeStatus && (
+                  <Badge
+                    variant={computeStatus.gpuAvailable ? 'success' : 'warning'}
+                    className="text-[10px]"
+                  >
+                    <Cpu className="w-3 h-3" />
+                    <span>
+                      {computeStatus.gpuAvailable
+                        ? computeStatus.adapterName || 'GPU Ready'
+                        : isRtl
+                          ? 'CPU فقط (لا يوجد GPU مدعوم)'
+                          : 'CPU Fallback'}
+                    </span>
+                  </Badge>
+                )}
+              </div>
+              <select
+                aria-label="Default compute backend"
+                value={draft.defaultComputeBackend ?? 'hybrid'}
+                onChange={(e) =>
+                  updateDraft({ defaultComputeBackend: e.target.value as ComputeBackend })
+                }
+                className="w-full h-10 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] px-3 text-xs font-semibold text-[var(--color-title,#0E284D)]"
+              >
+                <option value="hybrid">
+                  {isRtl
+                    ? 'مدمج (CPU + GPU Direct3D 11 معاً — موصى به)'
+                    : 'Hybrid (CPU + D3D11 GPU Together — Recommended)'}
+                </option>
+                <option value="gpu">
+                  {isRtl
+                    ? 'كرت الشاشة للتحليل المتوازي + المعالج للضغط (GPU)'
+                    : 'GPU-Assisted Analysis + CPU Codec (GPU)'}
+                </option>
+                <option value="cpu">
+                  {isRtl ? 'المعالج فقط (CPU)' : 'CPU Only'}
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <label className="text-[11px] text-[var(--color-muted,#475E7A)]">
+              {isRtl
+                ? 'حد أقصى لخيوط المعالجة المشتركة بين الحزم المتزامنة (اتركه فارغاً للتلقائي)'
+                : 'Max shared worker threads across concurrent packs (blank = auto)'}
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={32}
+              value={draft.maxWorkers ?? ''}
+              placeholder={isRtl ? 'تلقائي' : 'Auto'}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                if (!raw) {
+                  updateDraft({ maxWorkers: undefined });
+                } else {
+                  const n = Math.max(1, Math.min(32, Math.floor(Number(raw) || 1)));
+                  updateDraft({ maxWorkers: n });
+                }
+              }}
+              className="w-24 h-8 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] px-2.5 text-xs font-mono text-[var(--color-title,#0E284D)]"
+            />
           </div>
         </div>
 

@@ -15,17 +15,28 @@ import {
   HardDrive,
   Layers,
   Lock,
+  PauseCircle,
   ShieldAlert,
   ShieldCheck,
   Skull,
+  Sparkles,
   TerminalSquare,
+  Zap,
 } from 'lucide-react';
 import { Badge, Button, Card, Input, PlainTechHint, Switch } from '@/shared/ui';
 import { cloneboxApi, isTauriRuntime } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { useJobStore } from '@/core/store/useJobStore';
 import { BidiBytes, BidiDuration, BidiSpeed, BidiValue } from '@/shared/utils/format';
-import type { DriveInfo, InstalledApp, LockingProcessInfo, PackOutputMode } from '@/types/clonebox';
+import type {
+  CompressionPolicy,
+  ComputeBackend,
+  DriveInfo,
+  InstalledApp,
+  JobPriority,
+  LockingProcessInfo,
+  PackOutputMode,
+} from '@/types/clonebox';
 import {
   buildFallbackCompressionEstimate,
   computePackRequiredOutputBytes,
@@ -67,6 +78,19 @@ interface StepSecurityProps {
   drives?: DriveInfo[];
   turboMode?: boolean;
   onToggleTurboMode?: (enabled: boolean) => void;
+  compressionPolicy?: CompressionPolicy;
+  onChangeCompressionPolicy?: (policy: CompressionPolicy) => void;
+  computeBackend?: ComputeBackend;
+  onChangeComputeBackend?: (backend: ComputeBackend) => void;
+  jobPriority?: JobPriority;
+  onChangeJobPriority?: (priority: JobPriority) => void;
+  sampleAppIds?: string[];
+  sampleExtraPaths?: string[];
+  includeRuntime?: boolean;
+  includeCache?: boolean;
+  exclusionGlobs?: string[];
+  reservedBytesOnDrive?: number;
+  activeJobsOnSameDrive?: number;
   runningSelectedApps?: InstalledApp[];
   createSystemRestorePoint?: boolean;
   onToggleCreateSystemRestorePoint?: (enabled: boolean) => void;
@@ -95,6 +119,19 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   drives: drivesProp,
   turboMode = true,
   onToggleTurboMode,
+  compressionPolicy = 'smart_probe_all',
+  onChangeCompressionPolicy,
+  computeBackend = 'hybrid',
+  onChangeComputeBackend,
+  jobPriority = 'normal',
+  onChangeJobPriority,
+  sampleAppIds = [],
+  sampleExtraPaths = [],
+  includeRuntime = true,
+  includeCache = true,
+  exclusionGlobs = [],
+  reservedBytesOnDrive = 0,
+  activeJobsOnSameDrive = 0,
   runningSelectedApps = [],
   createSystemRestorePoint = false,
   onToggleCreateSystemRestorePoint,
@@ -133,9 +170,37 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
         level: compressionLevel,
         encrypted: encryptWithPassword,
         exportSfx: exportSfxExe,
+        compressionPolicy,
+        computeBackend,
       }),
-    [totalBytes, runtimeBytes, memoryBytes, cacheBytes, compressionLevel, encryptWithPassword, exportSfxExe]
+    [
+      totalBytes,
+      runtimeBytes,
+      memoryBytes,
+      cacheBytes,
+      compressionLevel,
+      encryptWithPassword,
+      exportSfxExe,
+      compressionPolicy,
+      computeBackend,
+    ]
   );
+
+  const computeStatusQuery = useQuery({
+    queryKey: ['compute-backends'],
+    queryFn: async () => {
+      if (typeof cloneboxApi.detectComputeBackends !== 'function') return null;
+      try {
+        return await cloneboxApi.detectComputeBackends();
+      } catch {
+        return null;
+      }
+    },
+    enabled: isTauriRuntime(),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const computeStatus = computeStatusQuery.data ?? null;
 
   const estimateQuery = useQuery({
     queryKey: [
@@ -148,6 +213,12 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
       compressionLevel,
       encryptWithPassword,
       exportSfxExe,
+      compressionPolicy,
+      computeBackend,
+      sampleAppIds.join(','),
+      sampleExtraPaths.join('|'),
+      includeRuntime,
+      includeCache,
     ],
     queryFn: () =>
       cloneboxApi.estimateCompressionProfile({
@@ -158,6 +229,13 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
         level: compressionLevel,
         encrypted: encryptWithPassword,
         exportSfx: exportSfxExe,
+        compressionPolicy,
+        computeBackend,
+        ...(sampleAppIds.length > 0 ? { appIds: sampleAppIds } : {}),
+        ...(sampleExtraPaths.length > 0 ? { extraPaths: sampleExtraPaths } : {}),
+        includeRuntime,
+        includeCache,
+        exclusionGlobs,
       }),
     enabled: isTauriRuntime(),
     placeholderData: fallbackEstimate,
@@ -194,10 +272,13 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
       }),
     [estimate.selected.estimatedOutputBytes, outputMode]
   );
+  const effectiveFreeBytes = matchedDrive
+    ? Math.max(0, matchedDrive.freeBytes - reservedBytesOnDrive)
+    : 0;
   const hasInsufficientDriveSpace = Boolean(
     matchedDrive &&
       Number.isFinite(matchedDrive.freeBytes) &&
-      matchedDrive.freeBytes < requiredOutputBytes
+      effectiveFreeBytes < requiredOutputBytes
   );
   const targetDriveLabel = matchedDrive
     ? matchedDrive.letter.replace(/\\+$/, '')
@@ -398,6 +479,24 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                       <span>{language === 'ar' ? 'المطلوب التقديري:' : 'Est. Required:'}</span>
                       <BidiBytes bytes={requiredOutputBytes} lang={language} />
                     </span>
+                    {reservedBytesOnDrive > 0 && (
+                      <>
+                        <span>•</span>
+                        <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-semibold">
+                          <span>
+                            {language === 'ar' ? 'محجوز لحزم نشطة أخرى:' : 'Reserved by active packs:'}
+                          </span>
+                          <BidiBytes bytes={reservedBytesOnDrive} lang={language} />
+                        </span>
+                      </>
+                    )}
+                    {activeJobsOnSameDrive > 0 && (
+                      <span className="block w-full text-amber-700 dark:text-amber-300 font-semibold pt-0.5">
+                        {language === 'ar'
+                          ? `⚠ توجد ${activeJobsOnSameDrive} حزمة نشطة تكتب حالياً على نفس القرص (${targetDriveLabel}) — قد تتقاسم سرعة القراءة/الكتابة.`
+                          : `⚠ ${activeJobsOnSameDrive} active pack(s) are already writing to ${targetDriveLabel} — disk I/O throughput will be shared.`}
+                      </span>
+                    )}
                   </p>
                 )}
               </div>
@@ -416,7 +515,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
         )}
       </Card>
 
-      {/* Zstd Compression & SFX */}
+      {/* Deflate/Brotli Compression, Policy, GPU & SFX */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card className="p-4 sm:p-5 space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -427,7 +526,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
               </h3>
             </div>
             <Badge variant="primary" className="tabular-nums">
-              Zstd L{compressionLevel} • {compressionMeta.label}
+              {compressionLevel <= 9 ? 'Deflate' : 'Brotli'} L{compressionLevel} • {compressionMeta.label}
             </Badge>
           </div>
 
@@ -502,57 +601,250 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
             </Button>
           </div>
 
-          {/* Highlighted Live Forecast Card */}
-          <div className="rounded-xl border border-[#00A0FF]/30 bg-[#00A0FF]/[0.05] p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <div className="flex items-start gap-2 min-w-0">
-              <HardDrive className="w-4 h-4 text-[var(--color-primary,#00A0FF)] mt-0.5 shrink-0" />
-              <div className="min-w-0">
-                <p className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
-                  {language === 'ar' ? 'الحجم المتوقع بعد الضغط' : 'Est. Output Size'}
-                </p>
-                <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)] flex flex-wrap items-center gap-1.5">
-                  <BidiBytes bytes={estimate.selected.estimatedOutputBytes} lang={language} />
-                  {totalBytes > 0 && (
-                    <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)] inline-flex items-center gap-1">
-                      <span>{language === 'ar' ? 'من أصل' : 'of'}</span>
-                      <BidiBytes bytes={totalBytes} lang={language} />
-                      <BidiValue className="text-emerald-600 dark:text-emerald-400">
-                        {`(~${estimate.selected.savingsPercent}%)`}
-                      </BidiValue>
-                    </span>
-                  )}
-                  {hasCompanionStub && (
-                    <span className="text-[10px] font-semibold text-[var(--color-primary,#00A0FF)] inline-flex items-center gap-1">
-                      <span>+</span>
-                      <BidiBytes bytes={Math.round(6.5 * 1024 * 1024)} prefix="~" lang={language} />
-                      <span>{language === 'ar' ? 'واجهة SFX' : 'SFX GUI'}</span>
-                    </span>
-                  )}
-                </p>
-              </div>
+          {/* Highlighted Live Forecast Card (Sample-Backed) */}
+          <div
+            data-testid="compression-estimate-card"
+            className="rounded-xl border border-[#00A0FF]/30 bg-[#00A0FF]/[0.05] p-3 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+              <Badge
+                variant={estimate.basis === 'sampled' ? 'success' : 'warning'}
+                className="text-[10px]"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>
+                  {estimate.basis === 'sampled'
+                    ? language === 'ar'
+                      ? `فحص حقيقي (${estimate.sampledFiles ?? 0} عينة)`
+                      : `Real file sample (${estimate.sampledFiles ?? 0} files)`
+                    : language === 'ar'
+                      ? 'تقدير تقريبي احتياطي'
+                      : 'Heuristic estimate'}
+                </span>
+              </Badge>
+              {estimate.incompressibleShare !== undefined && estimate.incompressibleShare > 0 && (
+                <span className="text-[var(--color-muted,#475E7A)] font-semibold tabular-nums">
+                  {language === 'ar'
+                    ? `نسبة الملفات غير القابلة للضغط: ${Math.round(estimate.incompressibleShare * 100)}%`
+                    : `Incompressible share: ${Math.round(estimate.incompressibleShare * 100)}%`}
+                </span>
+              )}
             </div>
 
-            <div className="flex items-start gap-2 min-w-0">
-              <Clock className="w-4 h-4 text-[var(--color-primary,#00A0FF)] mt-0.5 shrink-0" />
-              <div className="min-w-0">
-                <p className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
-                  {language === 'ar' ? 'الوقت التقريبي المتوقع' : 'Est. Duration'}
-                </p>
-                <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)] flex flex-wrap items-center gap-1.5">
-                  <BidiDuration
-                    seconds={estimate.selected.estimatedSeconds}
-                    prefix="~"
-                    lang={language}
-                  />
-                  <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)] inline-flex items-center gap-0.5">
-                    <span>(</span>
-                    <BidiSpeed mbps={estimate.selected.throughputMbps} lang={language} />
-                    <span>)</span>
-                  </span>
-                </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="flex items-start gap-2 min-w-0">
+                <HardDrive className="w-4 h-4 text-[var(--color-primary,#00A0FF)] mt-0.5 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
+                    {language === 'ar' ? 'الحجم المتوقع بعد الضغط' : 'Est. Output Size'}
+                  </p>
+                  <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)] flex flex-wrap items-center gap-1.5">
+                    <BidiBytes bytes={estimate.selected.estimatedOutputBytes} lang={language} />
+                    {totalBytes > 0 && (
+                      <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)] inline-flex items-center gap-1">
+                        <BidiValue className="text-emerald-600 dark:text-emerald-400">
+                          {`(~${estimate.selected.savingsPercent}%)`}
+                        </BidiValue>
+                      </span>
+                    )}
+                    {hasCompanionStub && (
+                      <span className="text-[10px] font-semibold text-[var(--color-primary,#00A0FF)] inline-flex items-center gap-1">
+                        <span>+</span>
+                        <BidiBytes bytes={Math.round(6.5 * 1024 * 1024)} prefix="~" lang={language} />
+                        <span>{language === 'ar' ? 'واجهة SFX' : 'SFX GUI'}</span>
+                      </span>
+                    )}
+                  </p>
+                  {totalBytes > 0 &&
+                    estimate.selected.estimatedMinBytes !== undefined &&
+                    estimate.selected.estimatedMaxBytes !== undefined && (
+                      <p className="text-[10px] text-[var(--color-muted,#475E7A)] tabular-nums mt-0.5 flex flex-wrap items-center gap-1">
+                        <span>{language === 'ar' ? 'النطاق الواقعي:' : 'Range:'}</span>
+                        <BidiBytes bytes={estimate.selected.estimatedMinBytes} lang={language} />
+                        <span>–</span>
+                        <BidiBytes bytes={estimate.selected.estimatedMaxBytes} lang={language} />
+                      </p>
+                    )}
+                </div>
+              </div>
+
+              <div className="flex items-start gap-2 min-w-0">
+                <Clock className="w-4 h-4 text-[var(--color-primary,#00A0FF)] mt-0.5 shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)]">
+                    {language === 'ar' ? 'الوقت التقريبي المتوقع' : 'Est. Duration'}
+                  </p>
+                  <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)] flex flex-wrap items-center gap-1.5">
+                    <BidiDuration
+                      seconds={estimate.selected.estimatedSeconds}
+                      prefix="~"
+                      lang={language}
+                    />
+                    <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)] inline-flex items-center gap-0.5">
+                      <span>(</span>
+                      <BidiSpeed mbps={estimate.selected.throughputMbps} lang={language} />
+                      <span>)</span>
+                    </span>
+                  </p>
+                </div>
               </div>
             </div>
           </div>
+
+          {/* Compression Policy Selector + Force All Checkbox */}
+          {onChangeCompressionPolicy && (
+            <div className="space-y-2 pt-2 border-t border-[var(--surface-border,#DDE7F3)]">
+              <label className="text-xs font-bold text-[var(--color-title,#0E284D)] block">
+                {language === 'ar' ? 'سياسة الضغط للملفات' : 'Compression Policy'}
+              </label>
+              <label className="flex items-start gap-2.5 p-2.5 rounded-xl border border-[#00A0FF]/35 bg-[#00A0FF]/[0.04] cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="force-compress-all-checkbox"
+                  checked={compressionPolicy === 'force_compress_all'}
+                  onChange={(e) =>
+                    onChangeCompressionPolicy(
+                      e.target.checked ? 'force_compress_all' : 'smart_probe_all'
+                    )
+                  }
+                  className="mt-0.5 h-4 w-4 accent-[#00A0FF] shrink-0"
+                />
+                <div className="min-w-0">
+                  <span className="block text-xs font-bold text-[var(--color-title,#0E284D)]">
+                    {language === 'ar'
+                      ? 'ضغط حقيقي لكل أنواع الملفات (بما فيها .pak وملفات الألعاب)'
+                      : 'Force real compression for all file types (incl. .pak & game assets)'}
+                  </span>
+                  <span className="block text-[10px] text-[var(--color-muted,#475E7A)] leading-snug">
+                    {language === 'ar'
+                      ? 'يُلغي تخطي الامتدادات تماماً ويختبر كل ملف فعلياً؛ الملفات المشفّرة أو المضغوطة مسبقاً تُحفظ خاماً تلقائياً فقط إذا كان الضغط سيزيد حجمها.'
+                      : 'Disables skipping completely and tries real compression on every file; keeps raw bytes only if compressed output >= input.'}
+                  </span>
+                </div>
+              </label>
+              <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="Compression policy">
+                {(
+                  [
+                    {
+                      id: 'smart_probe_all' as CompressionPolicy,
+                      label: language === 'ar' ? 'فحص ذكي' : 'Smart Probe',
+                    },
+                    {
+                      id: 'force_compress_all' as CompressionPolicy,
+                      label: language === 'ar' ? 'ضغط الكل' : 'Force All',
+                    },
+                    {
+                      id: 'fast_skip' as CompressionPolicy,
+                      label: language === 'ar' ? 'تخطي سريع' : 'Fast Skip',
+                    },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={compressionPolicy === item.id}
+                    onClick={() => onChangeCompressionPolicy(item.id)}
+                    className={`rounded-lg border px-2 py-1.5 text-[11px] font-bold transition-all ${
+                      compressionPolicy === item.id
+                        ? 'border-[#00A0FF] bg-[#00A0FF]/12 text-[var(--color-title,#0E284D)]'
+                        : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-[#00A0FF]/40'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Compute Backend (CPU / GPU / Hybrid) & Job Priority */}
+          {(onChangeComputeBackend || onChangeJobPriority) && (
+            <div className="space-y-2.5 pt-2 border-t border-[var(--surface-border,#DDE7F3)]">
+              {onChangeComputeBackend && (
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <label className="text-xs font-bold text-[var(--color-title,#0E284D)] flex items-center gap-1.5">
+                      <Zap className="w-3.5 h-3.5 text-[var(--color-primary,#00A0FF)]" />
+                      <span>{language === 'ar' ? 'عتاد المعالجة (CPU / GPU)' : 'Compute Backend'}</span>
+                    </label>
+                    <Badge
+                      variant={computeStatus?.gpuAvailable ? 'success' : 'neutral'}
+                      className="text-[10px]"
+                    >
+                      {computeStatus?.gpuAvailable
+                        ? `${computeStatus.adapterName ?? 'GPU'}${computeStatus.vramMb ? ` • ${computeStatus.vramMb} MB` : ''}`
+                        : language === 'ar'
+                          ? 'تحويل تلقائي لـ CPU'
+                          : 'Auto CPU fallback'}
+                    </Badge>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="Compute backend">
+                    {(
+                      [
+                        { id: 'hybrid' as ComputeBackend, label: language === 'ar' ? 'مدمج (CPU+GPU)' : 'Hybrid' },
+                        { id: 'gpu' as ComputeBackend, label: language === 'ar' ? 'كرت الشاشة (GPU)' : 'GPU Assist' },
+                        { id: 'cpu' as ComputeBackend, label: language === 'ar' ? 'المعالج (CPU)' : 'CPU Only' },
+                      ] as const
+                    ).map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={computeBackend === b.id}
+                        onClick={() => onChangeComputeBackend(b.id)}
+                        className={`rounded-lg border px-2 py-1.5 text-[11px] font-bold transition-all ${
+                          computeBackend === b.id
+                            ? 'border-[#00A0FF] bg-[#00A0FF]/12 text-[var(--color-title,#0E284D)]'
+                            : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-[#00A0FF]/40'
+                        }`}
+                      >
+                        {b.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[10px] text-[var(--color-muted,#475E7A)] leading-snug">
+                    {language === 'ar'
+                      ? 'يسرّع Direct3D 11 Compute فحص العشوائية وقابلية الضغط بالتوازي على كروت NVIDIA/AMD/Intel، بينما يعمل ترميز Deflate/Brotli والتشفير على أنوية CPU.'
+                      : 'Direct3D 11 Compute accelerates parallel entropy/compressibility scanning across NVIDIA/AMD/Intel GPUs while lossless Deflate/Brotli & encryption run on CPU cores.'}
+                  </p>
+                </div>
+              )}
+
+              {onChangeJobPriority && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-[var(--color-title,#0E284D)] flex items-center gap-1.5">
+                    <PauseCircle className="w-3.5 h-3.5 text-[var(--color-primary,#00A0FF)]" />
+                    <span>{language === 'ar' ? 'أولوية الحزمة عند التغليف المتعدد' : 'Queue Priority'}</span>
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="Pack priority">
+                    {(
+                      [
+                        { id: 'low' as JobPriority, label: language === 'ar' ? 'منخفضة' : 'Low' },
+                        { id: 'normal' as JobPriority, label: language === 'ar' ? 'عادية' : 'Normal' },
+                        { id: 'high' as JobPriority, label: language === 'ar' ? 'عالية' : 'High' },
+                      ] as const
+                    ).map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={jobPriority === p.id}
+                        onClick={() => onChangeJobPriority(p.id)}
+                        className={`rounded-lg border px-2 py-1.5 text-[11px] font-bold transition-all ${
+                          jobPriority === p.id
+                            ? 'border-[#00A0FF] bg-[#00A0FF]/12 text-[var(--color-title,#0E284D)]'
+                            : 'border-[var(--surface-border,#DDE7F3)] text-[var(--color-muted,#475E7A)] hover:border-[#00A0FF]/40'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="pt-1 border-t border-[var(--surface-border,#DDE7F3)]">
             <Switch

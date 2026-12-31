@@ -17,8 +17,11 @@ import { getTranslations } from '@/core/i18n/translations';
 import type {
   AppFootprintOverride,
   AppLayerSelection,
+  CompressionPolicy,
+  ComputeBackend,
   CustomAppEntry,
   CustomLayerPath,
+  JobPriority,
   JobProgressEvent,
   PackConfig,
   PackOutputMode,
@@ -62,7 +65,10 @@ export const PackPage: React.FC = () => {
   const globalActiveJob = useJobStore((s) => s.activeJob);
   const recentJobs = useJobStore((s) => s.recentJobs);
   const packSession = useJobStore((s) => s.packSession ?? null);
+  const packSessions = useJobStore((s) => s.packSessions ?? {});
   const setPackSession = useJobStore((s) => s.setPackSession);
+  const upsertPackSession = useJobStore((s) => s.upsertPackSession);
+  const removePackSession = useJobStore((s) => s.removePackSession);
 
   const pendingUacResume = useJobStore((s) => s.pendingUacResume);
   const setPendingUacResume = useJobStore((s) => s.setPendingUacResume);
@@ -107,6 +113,9 @@ export const PackPage: React.FC = () => {
     setOutputPath(resume.outputPath);
     setCompressionLevel(resume.compressionLevel);
     setTurboMode(resume.turboMode);
+    if (resume.compressionPolicy) setCompressionPolicy(resume.compressionPolicy);
+    if (resume.computeBackend) setComputeBackend(resume.computeBackend);
+    if (resume.priority) setJobPriority(resume.priority);
     setCreateSystemRestorePoint(resume.createSystemRestorePoint);
     setBackupEnvBeforePack(resume.backupEnvBeforePack);
     setBrowserPasswordCsvPaths(resume.browserPasswordCsvPaths ?? {});
@@ -157,6 +166,9 @@ export const PackPage: React.FC = () => {
   const [outputPath, setOutputPath] = useState<string>('clonebox-bundle.clonebox');
   const [compressionLevel, setCompressionLevel] = useState<number>(9);
   const [turboMode, setTurboMode] = useState<boolean>(true);
+  const [compressionPolicy, setCompressionPolicy] = useState<CompressionPolicy>('smart_probe_all');
+  const [computeBackend, setComputeBackend] = useState<ComputeBackend>('hybrid');
+  const [jobPriority, setJobPriority] = useState<JobPriority>('normal');
   const [createSystemRestorePoint, setCreateSystemRestorePoint] = useState<boolean>(false);
   const [backupEnvBeforePack, setBackupEnvBeforePack] = useState<boolean>(false);
   const [browserPasswordCsvPaths, setBrowserPasswordCsvPaths] = useState<Record<string, string>>(
@@ -193,6 +205,9 @@ export const PackPage: React.FC = () => {
         outputPath,
         compressionLevel,
         turboMode,
+        compressionPolicy,
+        computeBackend,
+        priority: jobPriority,
         createSystemRestorePoint,
         backupEnvBeforePack,
         browserPasswordCsvPaths,
@@ -217,6 +232,9 @@ export const PackPage: React.FC = () => {
     outputPath,
     compressionLevel,
     turboMode,
+    compressionPolicy,
+    computeBackend,
+    jobPriority,
     createSystemRestorePoint,
     backupEnvBeforePack,
     browserPasswordCsvPaths,
@@ -292,6 +310,12 @@ export const PackPage: React.FC = () => {
       settings.defaultCompressionLevel <= 19
     ) {
       setCompressionLevel(settings.defaultCompressionLevel);
+    }
+    if (settings.defaultCompressionPolicy) {
+      setCompressionPolicy(settings.defaultCompressionPolicy);
+    }
+    if (settings.defaultComputeBackend) {
+      setComputeBackend(settings.defaultComputeBackend);
     }
     if (Array.isArray(settings.customExclusionGlobs) && settings.customExclusionGlobs.length > 0) {
       setExclusionGlobs(
@@ -659,12 +683,33 @@ export const PackPage: React.FC = () => {
     return { totalBytes, runtimeBytes, memoryBytes, cacheBytes };
   }, [footprints, includeRuntime, selectedMemorySubkeys, includeCache, appLayerSelections]);
 
-  const isPackRunning = Boolean(packSession?.inProgress) || globalActiveJob?.jobType === 'pack';
+  const effectiveLiveProgress =
+    localProgress ??
+    (globalActiveJob?.jobType === 'pack' ? globalActiveJob : null) ??
+    (packSession && !packSession.inProgress && packSession.error
+      ? recentJobs.find((j) => j.jobType === 'pack') ?? null
+      : null);
+
+  const allPackSessions = useMemo(() => {
+    const vals = Object.values(packSessions);
+    if (vals.length > 0) {
+      return [...vals].sort((a, b) => (b.startedAtMs ?? 0) - (a.startedAtMs ?? 0));
+    }
+    return packSession
+      ? [{ ...packSession, progress: packSession.progress ?? effectiveLiveProgress }]
+      : [];
+  }, [packSessions, packSession, effectiveLiveProgress]);
+  const runningPackCount = allPackSessions.filter((s) => s.inProgress).length;
+  const isPackRunning =
+    runningPackCount > 0 ||
+    Boolean(packSession?.inProgress) ||
+    globalActiveJob?.jobType === 'pack';
   const packResult: PackResult | null = packSession?.result ?? null;
   const packError: string | null = packSession?.error ?? null;
 
+  const userStartedNewParallelWizardRef = useRef(false);
   useEffect(() => {
-    if (isPackRunning) {
+    if (isPackRunning && !userStartedNewParallelWizardRef.current) {
       setCurrentStep(4);
     }
   }, [isPackRunning]);
@@ -703,8 +748,18 @@ export const PackPage: React.FC = () => {
         level: compressionLevel,
         encrypted: encryptWithPassword,
         exportSfx: exportSfxExe || outputMode === 'installer_folder',
+        compressionPolicy,
+        computeBackend,
       }).selected.estimatedOutputBytes,
-    [uncompressedBreakdown, compressionLevel, encryptWithPassword, exportSfxExe, outputMode]
+    [
+      uncompressedBreakdown,
+      compressionLevel,
+      encryptWithPassword,
+      exportSfxExe,
+      outputMode,
+      compressionPolicy,
+      computeBackend,
+    ]
   );
 
   // Guard: auto-switch exe_only / both -> installer_folder when compressed output exceeds 3.5 GiB
@@ -735,10 +790,29 @@ export const PackPage: React.FC = () => {
     [outputPath, drives]
   );
 
+  const matchedDrivePrefix = matchedOutputDrive
+    ? matchedOutputDrive.letter.trim().slice(0, 2).toUpperCase()
+    : '';
+  const activeDriveStats = useMemo(() => {
+    if (!matchedDrivePrefix) return { reservedBytes: 0, activeCount: 0 };
+    let activeCount = 0;
+    let reservedBytes = 0;
+    for (const s of allPackSessions) {
+      if (!s.inProgress) continue;
+      const prefix = s.outputPath?.trim().slice(0, 2).toUpperCase();
+      if (prefix === matchedDrivePrefix) {
+        activeCount += 1;
+        reservedBytes += Math.max(0, (s.progress?.totalBytes ?? 0) - (s.progress?.compressedBytes ?? 0));
+      }
+    }
+    return { reservedBytes, activeCount };
+  }, [allPackSessions, matchedDrivePrefix]);
+
   const hasInsufficientDriveSpace = Boolean(
     matchedOutputDrive &&
       Number.isFinite(matchedOutputDrive.freeBytes) &&
-      matchedOutputDrive.freeBytes < estimatedRequiredOutputBytes
+      Math.max(0, matchedOutputDrive.freeBytes - activeDriveStats.reservedBytes) <
+        estimatedRequiredOutputBytes
   );
 
   const canStartPack =
@@ -799,6 +873,12 @@ export const PackPage: React.FC = () => {
       };
     }
 
+    const generatedJobId = `pack-${
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    }`;
+
     const config: PackConfig = {
       packageName: packageName.trim(),
       outputPath: outputPath.trim(),
@@ -823,6 +903,11 @@ export const PackPage: React.FC = () => {
         ? { appLayerSelections: resolvedAppLayerSelections }
         : {}),
       turboMode,
+      compressionPolicy,
+      computeBackend,
+      priority: jobPriority,
+      ...(settingsQuery.data?.maxWorkers ? { maxWorkers: settingsQuery.data.maxWorkers } : {}),
+      jobId: generatedJobId,
       createSystemRestorePoint,
       backupEnvBeforePack,
       ...(Object.values(browserPasswordCsvPaths).some((v) => v.trim())
@@ -834,15 +919,27 @@ export const PackPage: React.FC = () => {
         : {}),
     };
 
+    userStartedNewParallelWizardRef.current = false;
     setLocalProgress(null);
     setCurrentStep(4);
-    setPackSession?.({
+    const sessionInit = {
+      jobId: generatedJobId,
       inProgress: true,
+      paused: false,
+      priority: jobPriority,
+      compressionPolicy,
+      computeBackend,
       packageName: config.packageName,
       outputPath: config.outputPath,
       result: null,
       error: null,
-    });
+      startedAtMs: Date.now(),
+    };
+    if (typeof upsertPackSession === 'function') {
+      upsertPackSession(generatedJobId, sessionInit);
+    } else {
+      setPackSession?.(sessionInit);
+    }
 
     const hasAppIcon = installedApps.some(
       (a) => selectedAppIds.includes(a.id) && Boolean(a.iconBase64?.trim())
@@ -866,13 +963,23 @@ export const PackPage: React.FC = () => {
     void invokePack()
       .then((res) => {
         const store = useJobStore.getState();
-        store.setPackSession?.({
+        const donePayload = {
+          jobId: generatedJobId,
           inProgress: false,
+          paused: false,
+          priority: jobPriority,
+          compressionPolicy,
+          computeBackend,
           packageName: config.packageName,
           outputPath: res.packagePath || config.outputPath,
           result: res,
           error: null,
-        });
+        };
+        if (typeof store.upsertPackSession === 'function') {
+          store.upsertPackSession(generatedJobId, donePayload);
+        } else {
+          store.setPackSession?.(donePayload);
+        }
         store.addToast({
           title: copy.step4.completedTitle,
           description: res.packagePath,
@@ -888,13 +995,23 @@ export const PackPage: React.FC = () => {
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         const store = useJobStore.getState();
-        store.setPackSession?.({
+        const errPayload = {
+          jobId: generatedJobId,
           inProgress: false,
+          paused: false,
+          priority: jobPriority,
+          compressionPolicy,
+          computeBackend,
           packageName: config.packageName,
           outputPath: config.outputPath,
           result: null,
           error: msg,
-        });
+        };
+        if (typeof store.upsertPackSession === 'function') {
+          store.upsertPackSession(generatedJobId, errPayload);
+        } else {
+          store.setPackSession?.(errPayload);
+        }
         store.addToast({
           title: copy.step4.failedTitle,
           description: msg,
@@ -909,19 +1026,33 @@ export const PackPage: React.FC = () => {
       });
   };
 
+  const handleStartNewParallelPack = () => {
+    // Keep existing running packs alive in packSessions while resetting the wizard form
+    userStartedNewParallelWizardRef.current = true;
+    userEditedNameRef.current = false;
+    userEditedPathRef.current = false;
+    setSelectedAppIds([]);
+    setExtraPaths([]);
+    setExtraRegistryKeys([]);
+    setExtraEnvVars([]);
+    setSelectedMemorySubkeys({});
+    setAppLayerSelections({});
+    setLocalProgress(null);
+    setPackageName('clonebox-bundle');
+    setOutputPath(
+      vaultDir ? joinWindowsPath(vaultDir, 'clonebox-bundle.clonebox') : 'clonebox-bundle.clonebox'
+    );
+    setCurrentStep(1);
+    setHandoffMode('full');
+  };
+
   const handleResetWizard = () => {
+    userStartedNewParallelWizardRef.current = false;
     setPackSession?.(null);
     setLocalProgress(null);
     setCurrentStep(1);
     setHandoffMode('full');
   };
-
-  const effectiveLiveProgress =
-    localProgress ??
-    (globalActiveJob?.jobType === 'pack' ? globalActiveJob : null) ??
-    (packSession && !packSession.inProgress && packSession.error
-      ? recentJobs.find((j) => j.jobType === 'pack') ?? null
-      : null);
 
   return (
     <div className="space-y-4 pb-8 min-w-0">
@@ -950,6 +1081,27 @@ export const PackPage: React.FC = () => {
           )}
         </Badge>
       </div>
+
+      {/* Active background packs strip when creating another bundle */}
+      {currentStep < 4 && runningPackCount > 0 && (
+        <Card className="p-3 border-[#00A0FF]/40 bg-[#00A0FF]/[0.06] flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-bold text-[var(--color-title,#0E284D)]">
+            {isRtl
+              ? `تعمل حالياً ${runningPackCount} حزمة تغليف في الخلفية`
+              : `${runningPackCount} pack job(s) running in the background`}
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              userStartedNewParallelWizardRef.current = false;
+              setCurrentStep(4);
+            }}
+          >
+            <span>{isRtl ? 'عرض شاشة التقدم' : 'View Queue'}</span>
+          </Button>
+        </Card>
+      )}
 
       {/* 4-Step Stepper */}
       <Card className="p-3 sm:p-4" data-tour="pack-stepper">
@@ -1126,6 +1278,19 @@ export const PackPage: React.FC = () => {
           drives={drives}
           turboMode={turboMode}
           onToggleTurboMode={setTurboMode}
+          compressionPolicy={compressionPolicy}
+          onChangeCompressionPolicy={setCompressionPolicy}
+          computeBackend={computeBackend}
+          onChangeComputeBackend={setComputeBackend}
+          jobPriority={jobPriority}
+          onChangeJobPriority={setJobPriority}
+          sampleAppIds={effectiveAppIds}
+          sampleExtraPaths={extraPaths}
+          includeRuntime={includeRuntime}
+          includeCache={includeCache}
+          exclusionGlobs={exclusionGlobs}
+          reservedBytesOnDrive={activeDriveStats.reservedBytes}
+          activeJobsOnSameDrive={activeDriveStats.activeCount}
           runningSelectedApps={runningSelectedApps}
           createSystemRestorePoint={createSystemRestorePoint}
           onToggleCreateSystemRestorePoint={setCreateSystemRestorePoint}
@@ -1142,6 +1307,7 @@ export const PackPage: React.FC = () => {
           packError={packError}
           packageName={packSession?.packageName}
           outputPath={packSession?.outputPath}
+          sessions={allPackSessions}
           onRetry={startPacking}
           onBackToSettings={() => {
             setPackSession?.(null);
@@ -1149,6 +1315,8 @@ export const PackPage: React.FC = () => {
             setCurrentStep(canGoStep2 ? 3 : 1);
           }}
           onResetWizard={handleResetWizard}
+          onStartNewParallelPack={handleStartNewParallelPack}
+          onDismissSession={(jobId) => removePackSession?.(jobId)}
         />
       )}
 

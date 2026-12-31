@@ -1,5 +1,8 @@
 import { create } from 'zustand';
 import type {
+  CompressionPolicy,
+  ComputeBackend,
+  JobPriority,
   JobProgressEvent,
   PackResult,
   RestoreResult,
@@ -32,7 +35,14 @@ export interface ToastItem {
 }
 
 export interface PackJobSession {
+  jobId?: string;
   inProgress: boolean;
+  paused?: boolean;
+  priority?: JobPriority;
+  allocatedWorkers?: number;
+  compressionPolicy?: CompressionPolicy;
+  computeBackend?: ComputeBackend;
+  progress?: JobProgressEvent | null;
   packageName: string;
   outputPath: string;
   result: PackResult | null;
@@ -56,16 +66,27 @@ export function getRouteForJobType(jobType: string): '/pack' | '/restore' | '/mo
 
 export function isCloneBoxJobBusy(state: {
   activeJob: JobProgressEvent | null;
+  activeJobs?: Record<string, JobProgressEvent>;
   packSession: PackJobSession | null;
+  packSessions?: Record<string, PackJobSession>;
   restoreSession: RestoreJobSession | null;
 }): boolean {
   if (state.packSession?.inProgress) return true;
+  if (state.packSessions && Object.values(state.packSessions).some((s) => s.inProgress)) {
+    return true;
+  }
   if (state.restoreSession?.inProgress) return true;
   if (
     state.activeJob &&
     !state.activeJob.done &&
     !state.activeJob.cancelled &&
     !state.activeJob.error
+  ) {
+    return true;
+  }
+  if (
+    state.activeJobs &&
+    Object.values(state.activeJobs).some((j) => !j.done && !j.cancelled && !j.error)
   ) {
     return true;
   }
@@ -76,12 +97,14 @@ let activeUacResumeProvider: (() => Partial<UacResumeState>) | null = null;
 
 interface JobState {
   activeJob: JobProgressEvent | null;
+  activeJobs: Record<string, JobProgressEvent>;
   recentJobs: JobProgressEvent[];
   jobStartedAtMs: Record<string, number>;
   toasts: ToastItem[];
   pendingPackagePath: string | null;
   isAdmin: boolean;
   packSession: PackJobSession | null;
+  packSessions: Record<string, PackJobSession>;
   restoreSession: RestoreJobSession | null;
   cancellingJobId: string | null;
   pendingElevationArgs: string[] | null;
@@ -100,6 +123,9 @@ interface JobState {
   setPendingPackagePath: (path: string | null) => void;
   setIsAdmin: (isAdmin: boolean) => void;
   setPackSession: (session: PackJobSession | null) => void;
+  upsertPackSession: (jobId: string, session: PackJobSession) => void;
+  patchPackSession: (jobId: string, patch: Partial<PackJobSession>) => void;
+  removePackSession: (jobId: string) => void;
   setRestoreSession: (session: RestoreJobSession | null) => void;
   setCancellingJobId: (jobId: string | null) => void;
   setPendingUacResume: (resume: UacResumeState | null) => void;
@@ -117,12 +143,14 @@ interface JobState {
 
 export const useJobStore = create<JobState>((set) => ({
   activeJob: null,
+  activeJobs: {},
   recentJobs: [],
   jobStartedAtMs: {},
   toasts: [],
   pendingPackagePath: null,
   isAdmin: false,
   packSession: null,
+  packSessions: {},
   restoreSession: null,
   cancellingJobId: null,
   pendingElevationArgs: null,
@@ -139,6 +167,12 @@ export const useJobStore = create<JobState>((set) => ({
       const nextRecent = isFinished
         ? [event, ...state.recentJobs.filter((j) => j.jobId !== event.jobId)].slice(0, 15)
         : state.recentJobs;
+      const nextActiveJobs = { ...state.activeJobs };
+      if (isFinished) {
+        delete nextActiveJobs[event.jobId];
+      } else {
+        nextActiveJobs[event.jobId] = event;
+      }
       const nextJobStartedAtMs = { ...state.jobStartedAtMs };
       if (isFinished) {
         delete nextJobStartedAtMs[event.jobId];
@@ -149,9 +183,9 @@ export const useJobStore = create<JobState>((set) => ({
         const parentStart =
           (baseJobId ? nextJobStartedAtMs[baseJobId] : undefined) ??
           (event.jobType === 'pack' || event.jobType === 'sfx'
-            ? state.packSession?.inProgress
-              ? state.packSession.startedAtMs
-              : undefined
+            ? (state.packSessions[event.jobId]?.startedAtMs ??
+              (baseJobId ? state.packSessions[baseJobId]?.startedAtMs : undefined) ??
+              (state.packSession?.inProgress ? state.packSession.startedAtMs : undefined))
             : event.jobType === 'restore' || event.jobType === 'cache_merge'
               ? state.restoreSession?.inProgress
                 ? state.restoreSession.startedAtMs
@@ -159,16 +193,52 @@ export const useJobStore = create<JobState>((set) => ({
               : undefined);
         nextJobStartedAtMs[event.jobId] = parentStart ?? Date.now();
       }
+
+      const nextPackSessions = { ...state.packSessions };
+      const targetPackId = event.jobId.endsWith('-sfx')
+        ? event.jobId.slice(0, -4)
+        : event.jobId;
+      if (event.jobType === 'pack' || event.jobType === 'sfx') {
+        const existing = nextPackSessions[targetPackId];
+        if (existing) {
+          nextPackSessions[targetPackId] = {
+            ...existing,
+            progress: event,
+            ...(event.paused !== undefined ? { paused: event.paused } : {}),
+            ...(event.priority ? { priority: event.priority } : {}),
+            ...(event.allocatedWorkers !== undefined
+              ? { allocatedWorkers: event.allocatedWorkers }
+              : {}),
+            ...(event.cancelled && !existing.result
+              ? { inProgress: false, paused: false }
+              : {}),
+          };
+        }
+      }
+
+      const remainingActiveList = Object.values(nextActiveJobs);
+      const nextPrimaryActive = isFinished
+        ? remainingActiveList[0] ?? null
+        : event;
+
+      const nextPrimaryPack =
+        state.packSession?.jobId && nextPackSessions[state.packSession.jobId]
+          ? nextPackSessions[state.packSession.jobId]
+          : state.packSession;
+
       return {
-        activeJob: isFinished ? null : event,
+        activeJob: nextPrimaryActive,
+        activeJobs: nextActiveJobs,
         recentJobs: nextRecent,
         jobStartedAtMs: nextJobStartedAtMs,
+        packSessions: nextPackSessions,
+        packSession: nextPrimaryPack,
         cancellingJobId:
           isFinished && state.cancellingJobId === event.jobId ? null : state.cancellingJobId,
       };
     }),
 
-  clearActiveJob: () => set({ activeJob: null, cancellingJobId: null }),
+  clearActiveJob: () => set({ activeJob: null, activeJobs: {}, cancellingJobId: null }),
 
   addToast: (toast) => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -200,11 +270,66 @@ export const useJobStore = create<JobState>((set) => ({
       const startedAtMs = packSession.inProgress
         ? packSession.startedAtMs ?? state.packSession?.startedAtMs ?? Date.now()
         : packSession.startedAtMs ?? state.packSession?.startedAtMs;
+      const normalized: PackJobSession = {
+        ...packSession,
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+      };
+      const nextPackSessions = { ...state.packSessions };
+      if (normalized.jobId) {
+        nextPackSessions[normalized.jobId] = {
+          ...(nextPackSessions[normalized.jobId] ?? {}),
+          ...normalized,
+        };
+      }
       return {
-        packSession: {
-          ...packSession,
-          ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+        packSession: normalized,
+        packSessions: nextPackSessions,
+      };
+    }),
+
+  upsertPackSession: (jobId, session) =>
+    set((state) => {
+      const existing = state.packSessions[jobId];
+      const startedAtMs = session.inProgress
+        ? session.startedAtMs ?? existing?.startedAtMs ?? Date.now()
+        : session.startedAtMs ?? existing?.startedAtMs;
+      const normalized: PackJobSession = {
+        ...existing,
+        ...session,
+        jobId,
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+      };
+      return {
+        packSessions: {
+          ...state.packSessions,
+          [jobId]: normalized,
         },
+        packSession: normalized,
+      };
+    }),
+
+  patchPackSession: (jobId, patch) =>
+    set((state) => {
+      const existing = state.packSessions[jobId];
+      if (!existing) return state;
+      const updated: PackJobSession = { ...existing, ...patch, jobId };
+      return {
+        packSessions: { ...state.packSessions, [jobId]: updated },
+        packSession: state.packSession?.jobId === jobId ? updated : state.packSession,
+      };
+    }),
+
+  removePackSession: (jobId) =>
+    set((state) => {
+      const next = { ...state.packSessions };
+      delete next[jobId];
+      const remaining = Object.values(next);
+      return {
+        packSessions: next,
+        packSession:
+          state.packSession?.jobId === jobId
+            ? remaining.find((s) => s.inProgress) ?? remaining[remaining.length - 1] ?? null
+            : state.packSession,
       };
     }),
 
