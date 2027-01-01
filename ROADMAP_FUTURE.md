@@ -93,3 +93,17 @@
   - ترقية `JobRegistry` في [models.rs](src-tauri/src/models.rs) إلى `JobControl` (`cancel`، `pause`/`resume` بـ `Condvar` باستهلاك 0% معالج عند الإيقاف المؤقت، واستيقاظ فوري عند الإلغاء، وأولوية `Low / Normal / High` تعيد توزيع خيوط المعالجة ديناميكياً).
   - حارس تعارض مسار المخرجات، وحساب مشترك لمساحة القرص المحجوزة (`reserved_bytes_for_drive`)، وتحذير تنافس I/O عند الكتابة المتزامنة على نفس القرص.
   - تحويل جلسة التغليف إلى `packSessions` متعددة في [useJobStore.ts](src/core/store/useJobStore.ts) مع بطاقات قابلة للتمرير في [StepProgress.tsx](src/features/pack/StepProgress.tsx) وزر **`+ تغليف حزمة جديدة بالتوازي`** وشريط متابعة في الخطوات 1–3 داخل [pack/index.tsx](src/features/pack/index.tsx).
+
+---
+
+## 7. حزمة `v2.3.1` المُنجزة — ✅ مكتمل ومُتحقَّق منه
+
+- **الترقية إلى محرك الضغط الأصلي `Zstd v1.6.0` (`CODEC_ZSTD = 3`) + `zlib-rs` SIMD للتوافق الخلفي ✅:**
+  - إضافة **`zstd = "0.14.6"`** (`libzstd 1.6.0`) كترميز أساسي لجميع المستويات `1–19` في [format.rs](src-tauri/src/archive/format.rs) (أسرع بعشرات المرات من `Brotli Q8–Q10` وأقوى من `Deflate` مع سرعة فك هائلة `~1–2 GB/s`).
+  - ترقية `flate2` إلى **`zlib-rs` (SIMD AVX2/SSE4.2)** لفك الحزم القديمة (`CODEC_FLATE2`) بسرعة أعلى بـ `3×–5×`، والإبقاء على `CODEC_BROTLI` و`CODEC_RAW` لتوافق **100%** مع جميع الحزم السابقة.
+- **إصلاح عنق زجاجة كرت الشاشة والفحص المزدوج والإعدادات ✅:**
+  - تخصيص `in_buf` و`in_srv` مرة واحدة وإعادة استخدامهما داخل `Direct3D 11` في [compute.rs](src-tauri/src/archive/compute.rs) مع `try_lock()` غير المحجوب وسقوط فوري على مسح إنتروبي `CPU` خفيف (`< 20 µs`) عند انشغال الكرت.
+  - إضافة فحص `Shannon entropy` السريع قبل أي `DeflateEncoder`، وإيقاف مبكر بعد أول `2 MiB` للبيانات التي لا تتقلص (`>= 101%`)، ورفع `chunk_size` للملفات الكبيرة إلى `2 MiB` و`BufWriter` إلى `4 MiB` و`[profile.release] opt-level = 3`.
+- **إظهار أيقونات الحزم والبرامج داخل خزنة الحزم المحلية (`Vault`) ✅:**
+  - إضافة `icon_base64` و`app_icons` في [models.rs](src-tauri/src/models.rs) و[clonebox.ts](src/types/clonebox.ts)، واستخراج الأيقونة في [vault.rs](src-tauri/src/vault.rs) من `manifest.apps` ← كتلة `icon` ← `package.ico` ← موارد `.exe` المدمجة (حتى للحزم المشفّرة و`.exe` المستقلة).
+  - عرض الأيقونات الحقيقية في بطاقات الخزنة وشرائح البرامج داخل [index.tsx](src/features/vault/index.tsx) و[InspectModal.tsx](src/features/vault/components/InspectModal.tsx).

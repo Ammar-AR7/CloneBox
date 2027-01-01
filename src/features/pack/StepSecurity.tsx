@@ -526,7 +526,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
               </h3>
             </div>
             <Badge variant="primary" className="tabular-nums">
-              {compressionLevel <= 9 ? 'Deflate' : 'Brotli'} L{compressionLevel} • {compressionMeta.label}
+              Zstd L{compressionLevel} • {compressionMeta.label}
             </Badge>
           </div>
 
@@ -805,8 +805,8 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                   </div>
                   <p className="text-[10px] text-[var(--color-muted,#475E7A)] leading-snug">
                     {language === 'ar'
-                      ? 'يسرّع Direct3D 11 Compute فحص العشوائية وقابلية الضغط بالتوازي على كروت NVIDIA/AMD/Intel، بينما يعمل ترميز Deflate/Brotli والتشفير على أنوية CPU.'
-                      : 'Direct3D 11 Compute accelerates parallel entropy/compressibility scanning across NVIDIA/AMD/Intel GPUs while lossless Deflate/Brotli & encryption run on CPU cores.'}
+                      ? 'يستخدم Zstd (v1.6) للضغط والفك الفائق بسرعة وقوة أعلى، مع توافق كامل لفك الحزم القديمة (Deflate SIMD / Brotli). ويسرّع Direct3D 11 Compute فحص العشوائية.'
+                      : 'Powered by Zstd (v1.6) for fast, high-ratio compression with full backward compatibility for older Deflate/Brotli archives. Direct3D 11 Compute assists entropy pre-scanning.'}
                   </p>
                 </div>
               )}

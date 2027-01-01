@@ -305,6 +305,67 @@ pub fn list_vault_packages_in_dir(dir: &Path) -> Vec<VaultPackageSummary> {
     list_vault_packages_in_dirs(&[dir.to_path_buf()])
 }
 
+fn resolve_non_empty_icon(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn read_first_icon_block_unencrypted(path: &Path) -> Option<String> {
+    let (mut reader, _, _) = crate::archive::sfx::open_package_reader(path).ok()?;
+    let (header, index) = crate::archive::format::read_archive_metadata(&mut reader).ok()?;
+    if header.is_encrypted() {
+        return None;
+    }
+    let (idx, blk) = index
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.layer == "icon" || b.key.starts_with("icon."))?;
+    let bytes =
+        crate::archive::format::read_block_verified(&mut reader, &header, idx, blk, None).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    resolve_non_empty_icon(Some(text))
+}
+
+fn resolve_vault_fallback_icon(
+    path: &Path,
+    has_sfx_sibling: bool,
+    is_standalone_sfx: bool,
+    is_installer_folder: bool,
+) -> Option<String> {
+    if is_installer_folder {
+        let ico_path = path.parent().unwrap_or_else(|| Path::new(".")).join("package.ico");
+        if ico_path.is_file() {
+            if let Some(uri) = crate::discovery::icons::extract_icon_base64(
+                &ico_path.to_string_lossy(),
+                "",
+            ) {
+                return Some(uri);
+            }
+        }
+    }
+
+    if is_standalone_sfx {
+        let exe_str = path.to_string_lossy();
+        if let Some(uri) = crate::discovery::icons::extract_icon_base64(&exe_str, "") {
+            return Some(uri);
+        }
+    } else if has_sfx_sibling || is_installer_folder {
+        let (paired_exes, _) = check_companion_setup_exe(path);
+        for candidate in paired_exes {
+            if candidate.is_file() {
+                if let Some(uri) = crate::discovery::icons::extract_icon_base64(
+                    &candidate.to_string_lossy(),
+                    "",
+                ) {
+                    return Some(uri);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn inspect_vault_package_entry(
     path: &Path,
     has_sfx_sibling: bool,
@@ -323,19 +384,25 @@ fn inspect_vault_package_entry(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| file_name.clone());
 
-    let (package_name, created_at, app_count, app_names) = match inspection.manifest {
+    let (package_name, created_at, app_count, app_names, app_icons) = match inspection.manifest {
         Some(manifest) => {
             let count = if manifest.apps.is_empty() {
                 manifest.app_ids.len()
             } else {
                 manifest.apps.len()
             };
-            let names = if manifest.apps.is_empty() {
-                manifest.app_ids
+            let (names, icons) = if manifest.apps.is_empty() {
+                (manifest.app_ids, Vec::new())
             } else {
-                manifest.apps.into_iter().map(|a| a.name).collect()
+                let mut n = Vec::with_capacity(manifest.apps.len());
+                let mut ic = Vec::with_capacity(manifest.apps.len());
+                for a in manifest.apps {
+                    n.push(a.name);
+                    ic.push(resolve_non_empty_icon(a.icon_base64));
+                }
+                (n, ic)
             };
-            (manifest.package_name, manifest.created_at, count, names)
+            (manifest.package_name, manifest.created_at, count, names, icons)
         }
         None => {
             let distinct_apps: HashSet<&str> = inspection
@@ -349,9 +416,23 @@ fn inspect_vault_package_entry(
                 file_mtime_rfc3339(path),
                 distinct_apps.len(),
                 Vec::new(),
+                Vec::new(),
             )
         }
     };
+
+    let mut icon_base64 = app_icons.iter().find_map(|o| o.clone());
+    if icon_base64.is_none() && !inspection.encrypted {
+        icon_base64 = read_first_icon_block_unencrypted(path);
+    }
+    if icon_base64.is_none() {
+        icon_base64 = resolve_vault_fallback_icon(
+            path,
+            has_sfx_sibling,
+            is_standalone_sfx,
+            is_installer_folder,
+        );
+    }
 
     Some(VaultPackageSummary {
         path: path_str,
@@ -367,6 +448,8 @@ fn inspect_vault_package_entry(
         is_standalone_sfx,
         oversize_sfx: inspection.oversize_sfx,
         is_installer_folder,
+        icon_base64,
+        app_icons,
     })
 }
 
@@ -756,7 +839,7 @@ mod tests {
             app_id: "demo_app".to_string(),
             app_name: "Demo App".to_string(),
             version: Some("1.0.0".to_string()),
-            icon_base64: None,
+            icon_base64: Some("data:image/png;base64,iVBORw0KGgo=".to_string()),
             install_location: Some(payload_dir.to_string_lossy().to_string()),
             runtime_size_bytes: 27,
             memory_items: Vec::new(),
@@ -815,6 +898,14 @@ mod tests {
         assert!(summaries[0].has_sfx_sibling);
         assert!(!summaries[0].is_standalone_sfx);
         assert!(!summaries[0].encrypted);
+        assert_eq!(
+            summaries[0].icon_base64.as_deref(),
+            Some("data:image/png;base64,iVBORw0KGgo=")
+        );
+        assert_eq!(
+            summaries[0].app_icons,
+            vec![Some("data:image/png;base64,iVBORw0KGgo=".to_string())]
+        );
 
         let deleted = delete_vault_package_sync(&summaries[0].path).expect("delete package");
         assert!(deleted);

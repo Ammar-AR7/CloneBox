@@ -22,6 +22,7 @@ pub const PBKDF2_ITERATIONS: u32 = 100_000;
 pub const CODEC_RAW: u8 = 0;
 pub const CODEC_FLATE2: u8 = 1;
 pub const CODEC_BROTLI: u8 = 2;
+pub const CODEC_ZSTD: u8 = 3;
 
 pub const ENTRY_MAGIC: &[u8; 4] = b"CBXE";
 pub const ENTRY_TYPE_FILE: u8 = 0;
@@ -251,8 +252,29 @@ pub fn has_incompressible_extension(rel_path: &str) -> bool {
     )
 }
 
-/// Fast 3-offset probe (start/middle/end, 16 KiB each) to detect already-compressed
-/// payloads (e.g. `.pak`, `.mp4`, `.zip`, `.png`) so we don't burn CPU cycles on incompressible assets.
+fn slice_shannon_entropy(slice: &[u8]) -> (f64, u32) {
+    if slice.is_empty() {
+        return (0.0, 0);
+    }
+    let mut hist = [0u32; 256];
+    for &b in slice {
+        hist[b as usize] = hist[b as usize].wrapping_add(1);
+    }
+    let total_f = slice.len() as f64;
+    let mut entropy = 0.0f64;
+    let mut unique = 0u32;
+    for &c in &hist {
+        if c > 0 {
+            unique += 1;
+            let p = c as f64 / total_f;
+            entropy -= p * p.log2();
+        }
+    }
+    (entropy.clamp(0.0, 8.0), unique)
+}
+
+/// Fast 3-offset probe (start/middle/end, 16 KiB each) using zero-alloc Shannon entropy first,
+/// falling back to a single SIMD Deflate probe only for borderline entropy (`6.60..7.90`).
 fn is_likely_incompressible(data: &[u8]) -> bool {
     const PROBE_THRESHOLD: usize = 256 * 1024;
     const SLICE_LEN: usize = 16 * 1024;
@@ -267,33 +289,49 @@ fn is_likely_incompressible(data: &[u8]) -> bool {
         &data[end_start..],
     ];
 
-    let mut incompressible_slices = 0usize;
-    let mut combined = Vec::with_capacity(SLICE_LEN * 3);
-    for slice in slices {
-        combined.extend_from_slice(slice);
+    let mut high_entropy_slices = 0usize;
+    let mut low_entropy_slices = 0usize;
+    let mut borderline_indices = [false; 3];
+    for (idx, slice) in slices.iter().enumerate() {
+        let (ent, unique) = slice_shannon_entropy(slice);
+        if ent >= 7.88 && unique >= 245 {
+            high_entropy_slices += 1;
+        } else if ent < 6.60 {
+            low_entropy_slices += 1;
+        } else {
+            borderline_indices[idx] = true;
+        }
+    }
+    if high_entropy_slices >= 2 {
+        return true;
+    }
+    if low_entropy_slices >= 2 {
+        return false;
+    }
+
+    let mut incompressible_slices = high_entropy_slices;
+    for (idx, slice) in slices.iter().enumerate() {
+        if !borderline_indices[idx] {
+            continue;
+        }
         let mut slice_out = Vec::with_capacity(slice.len() + 64);
-        let mut enc = flate2::write::DeflateEncoder::new(&mut slice_out, flate2::Compression::fast());
+        let mut enc =
+            flate2::write::DeflateEncoder::new(&mut slice_out, flate2::Compression::fast());
         if enc.write_all(slice).is_ok()
             && enc.finish().is_ok()
             && slice_out.len() >= (slice.len() * 98) / 100
         {
             incompressible_slices += 1;
+            if incompressible_slices >= 2 {
+                return true;
+            }
         }
     }
-    if incompressible_slices >= 2 {
-        return true;
-    }
-
-    let mut probe_out = Vec::with_capacity(combined.len() + 128);
-    let mut encoder = flate2::write::DeflateEncoder::new(&mut probe_out, flate2::Compression::fast());
-    if encoder.write_all(&combined).is_err() || encoder.finish().is_err() {
-        return false;
-    }
-    probe_out.len() >= (combined.len() * 98) / 100
+    false
 }
 
 /// Improved 5-offset probe (0%, 25%, 50%, 75%, end — 16 KiB each) used by `smart_probe_all`.
-/// Requires at least 4 of 5 slices to fail to reach 97% so mixed `.pak`/game containers aren't falsely skipped.
+/// Uses zero-alloc Shannon entropy first and only invokes Deflate on borderline slices.
 pub fn is_likely_incompressible_smart(data: &[u8]) -> bool {
     const PROBE_THRESHOLD: usize = 256 * 1024;
     const SLICE_LEN: usize = 16 * 1024;
@@ -302,20 +340,50 @@ pub fn is_likely_incompressible_smart(data: &[u8]) -> bool {
     }
     let max_start = data.len().saturating_sub(SLICE_LEN);
     let offsets = [0, max_start / 4, max_start / 2, (max_start * 3) / 4, max_start];
-    let mut incompressible_slices = 0usize;
+
+    let mut high_entropy_slices = 0usize;
+    let mut compressible_slices = 0usize;
+    let mut borderline_starts = [0usize; 5];
+    let mut borderline_len = 0usize;
+
     for start in offsets {
         let end = (start + SLICE_LEN).min(data.len());
         let slice = &data[start..end];
+        let (ent, unique) = slice_shannon_entropy(slice);
+        if ent >= 7.90 && unique >= 248 {
+            high_entropy_slices += 1;
+        } else if ent < 6.60 {
+            compressible_slices += 1;
+        } else {
+            borderline_starts[borderline_len] = start;
+            borderline_len += 1;
+        }
+    }
+    if high_entropy_slices >= 4 {
+        return true;
+    }
+    if compressible_slices >= 2 {
+        return false;
+    }
+
+    let mut incompressible_slices = high_entropy_slices;
+    for &start in &borderline_starts[..borderline_len] {
+        let end = (start + SLICE_LEN).min(data.len());
+        let slice = &data[start..end];
         let mut slice_out = Vec::with_capacity(slice.len() + 64);
-        let mut enc = flate2::write::DeflateEncoder::new(&mut slice_out, flate2::Compression::fast());
+        let mut enc =
+            flate2::write::DeflateEncoder::new(&mut slice_out, flate2::Compression::fast());
         if enc.write_all(slice).is_ok()
             && enc.finish().is_ok()
             && slice_out.len() >= (slice.len() * 97) / 100
         {
             incompressible_slices += 1;
+            if incompressible_slices >= 4 {
+                return true;
+            }
         }
     }
-    incompressible_slices >= 4
+    false
 }
 
 pub fn compress_payload_for_path_with_progress<F>(
@@ -355,7 +423,13 @@ where
     F: FnMut(usize, usize),
 {
     const FAST_SKIP_MIN_BYTES: usize = 4 * 1024;
-    const CHUNK_SIZE: usize = 512 * 1024;
+    const EARLY_ABORT_MIN_BYTES: usize = 4 * 1024 * 1024;
+    const EARLY_ABORT_CHECK_BYTES: usize = 2 * 1024 * 1024;
+    let chunk_size: usize = if data.len() >= EARLY_ABORT_MIN_BYTES {
+        2 * 1024 * 1024
+    } else {
+        512 * 1024
+    };
     let lvl = level.clamp(1, 19);
 
     if !wait_if_paused() || cancel_check() {
@@ -387,74 +461,47 @@ where
 
     let written = std::sync::atomic::AtomicUsize::new(1);
 
-    if lvl <= 9 {
-        let mut out = vec![CODEC_FLATE2];
-        {
-            let tracked = TrackedVecWriter {
-                buf: &mut out,
-                written: &written,
-            };
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(tracked, flate2::Compression::new(lvl as u32));
-            for chunk in data.chunks(CHUNK_SIZE) {
-                if !wait_if_paused() || cancel_check() {
-                    return Err("Job cancelled by user".to_string());
-                }
-                encoder
-                    .write_all(chunk)
-                    .map_err(|e| format!("Flate2 compression write failed: {}", e))?;
-                on_chunk(
-                    chunk.len(),
-                    written.load(std::sync::atomic::Ordering::Relaxed),
-                );
+    // All new packing uses libzstd (CODEC_ZSTD = 3): vastly faster AND stronger ratio than
+    // Deflate/Brotli, with ~1-2 GB/s decompression. Older CODEC_FLATE2 / CODEC_BROTLI archives
+    // remain 100% readable via `decompress_payload`.
+    let zstd_lvl = lvl.clamp(1, 19);
+    let mut out = Vec::with_capacity(1 + (data.len() / 2).max(64));
+    out.push(CODEC_ZSTD);
+    let mut consumed = 0usize;
+    {
+        let tracked = TrackedVecWriter {
+            buf: &mut out,
+            written: &written,
+        };
+        let mut encoder = zstd::stream::Encoder::new(tracked, zstd_lvl)
+            .map_err(|e| format!("Zstd encoder initialization failed: {}", e))?;
+        for chunk in data.chunks(chunk_size) {
+            if !wait_if_paused() || cancel_check() {
+                return Err("Job cancelled by user".to_string());
             }
             encoder
-                .finish()
-                .map_err(|e| format!("Flate2 compression finish failed: {}", e))?;
-        }
-        if out.len() >= data.len() + 1 {
-            return Ok(raw_payload_block(data));
-        }
-        Ok(out)
-    } else {
-        // Balanced high-density Brotli quality mapping: L17 -> Q8 (high ratio & multi-core scalable), L18 -> Q9, L19 -> Q10
-        let quality: u32 = match lvl {
-            10 | 11 => 4,
-            12 | 13 => 5,
-            14 => 6,
-            15 | 16 => 7,
-            17 => 8,
-            18 => 9,
-            _ => 10,
-        };
-        let mut out = vec![CODEC_BROTLI];
-        {
-            let tracked = TrackedVecWriter {
-                buf: &mut out,
-                written: &written,
-            };
-            let mut writer = brotli::CompressorWriter::new(tracked, 65536, quality, 22);
-            for chunk in data.chunks(CHUNK_SIZE) {
-                if !wait_if_paused() || cancel_check() {
-                    return Err("Job cancelled by user".to_string());
-                }
-                writer
-                    .write_all(chunk)
-                    .map_err(|e| format!("Brotli compression write failed: {}", e))?;
-                on_chunk(
-                    chunk.len(),
-                    written.load(std::sync::atomic::Ordering::Relaxed),
-                );
+                .write_all(chunk)
+                .map_err(|e| format!("Zstd compression write failed: {}", e))?;
+            consumed += chunk.len();
+            let w = written.load(std::sync::atomic::Ordering::Relaxed);
+            on_chunk(chunk.len(), w);
+            if data.len() >= EARLY_ABORT_MIN_BYTES
+                && consumed >= EARLY_ABORT_CHECK_BYTES
+                && w > consumed.saturating_add(consumed / 100)
+            {
+                let raw = raw_payload_block(data);
+                on_chunk(data.len().saturating_sub(consumed), raw.len());
+                return Ok(raw);
             }
-            writer
-                .flush()
-                .map_err(|e| format!("Brotli compression flush failed: {}", e))?;
         }
-        if out.len() >= data.len() + 1 {
-            return Ok(raw_payload_block(data));
-        }
-        Ok(out)
+        encoder
+            .finish()
+            .map_err(|e| format!("Zstd compression finish failed: {}", e))?;
     }
+    if out.len() >= data.len() + 1 {
+        return Ok(raw_payload_block(data));
+    }
+    Ok(out)
 }
 
 pub fn compress_payload_with_progress<F>(
@@ -502,6 +549,15 @@ pub fn decompress_payload(encoded: &[u8]) -> Result<Vec<u8>, String> {
             decoder
                 .read_to_end(&mut out)
                 .map_err(|e| format!("Brotli decompression failed: {}", e))?;
+            Ok(out)
+        }
+        CODEC_ZSTD => {
+            let mut decoder = zstd::stream::Decoder::new(&encoded[1..])
+                .map_err(|e| format!("Zstd decoder initialization failed: {}", e))?;
+            let mut out = Vec::new();
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|e| format!("Zstd decompression failed: {}", e))?;
             Ok(out)
         }
         other => Err(format!("Unknown compression codec byte: {}", other)),
@@ -1048,8 +1104,8 @@ impl Drop for ParallelBudgetPermit {
 impl ParallelByteBudget {
     /// Creates a new in-flight memory budget scaled to CPU concurrency.
     pub fn new(worker_count: usize) -> Arc<Self> {
-        let max_bytes = ((worker_count as u64) * 24 * 1024 * 1024)
-            .clamp(128 * 1024 * 1024, 512 * 1024 * 1024);
+        let max_bytes = ((worker_count as u64) * 32 * 1024 * 1024)
+            .clamp(192 * 1024 * 1024, 768 * 1024 * 1024);
         let max_slots = (worker_count.saturating_mul(2).max(4)).min(48);
         Arc::new(Self {
             max_bytes,
@@ -1465,16 +1521,32 @@ mod tests {
     #[test]
     fn flate2_and_brotli_roundtrip() {
         let sample = b"CloneBox test payload repeated! ".repeat(200);
-        let c_flate = compress_payload(&sample, 6).expect("flate2 compress");
-        assert_eq!(c_flate[0], CODEC_FLATE2);
-        assert_eq!(decompress_payload(&c_flate).expect("flate2 decompress"), sample);
 
-        let c_brotli = compress_payload(&sample, 15).expect("brotli compress");
-        assert_eq!(c_brotli[0], CODEC_BROTLI);
-        assert_eq!(
-            decompress_payload(&c_brotli).expect("brotli decompress"),
-            sample
-        );
+        // New primary codec: Zstd (CODEC_ZSTD = 3)
+        let c_zstd_6 = compress_payload(&sample, 6).expect("zstd L6 compress");
+        assert_eq!(c_zstd_6[0], CODEC_ZSTD);
+        assert_eq!(decompress_payload(&c_zstd_6).expect("zstd L6 decompress"), sample);
+
+        let c_zstd_15 = compress_payload(&sample, 15).expect("zstd L15 compress");
+        assert_eq!(c_zstd_15[0], CODEC_ZSTD);
+        assert_eq!(decompress_payload(&c_zstd_15).expect("zstd L15 decompress"), sample);
+
+        // Backward compatibility: legacy CODEC_FLATE2 (via SIMD zlib-rs) & CODEC_BROTLI decode
+        let mut legacy_flate = vec![CODEC_FLATE2];
+        {
+            let mut enc = flate2::write::ZlibEncoder::new(&mut legacy_flate, flate2::Compression::default());
+            enc.write_all(&sample).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(decompress_payload(&legacy_flate).expect("legacy flate2 decode"), sample);
+
+        let mut legacy_brotli = vec![CODEC_BROTLI];
+        {
+            let mut enc = brotli::CompressorWriter::new(&mut legacy_brotli, 4096, 4, 20);
+            enc.write_all(&sample).unwrap();
+            enc.flush().unwrap();
+        }
+        assert_eq!(decompress_payload(&legacy_brotli).expect("legacy brotli decode"), sample);
 
         // High-entropy random-like buffer must fast-skip into CODEC_RAW without expanding
         let mut rng_buf = Vec::with_capacity(300 * 1024);
@@ -1738,7 +1810,7 @@ mod tests {
             |_, _| {},
         )
         .expect("smart probe");
-        assert_eq!(smart[0], CODEC_FLATE2);
+        assert_eq!(smart[0], CODEC_ZSTD);
         assert!(smart.len() < repeated_pak.len() / 4);
         assert_eq!(decompress_payload(&smart).unwrap(), repeated_pak);
 

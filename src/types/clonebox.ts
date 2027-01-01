@@ -840,6 +840,8 @@ export interface VaultPackageSummary {
   isStandaloneSfx?: boolean;
   oversizeSfx?: boolean;
   isInstallerFolder?: boolean;
+  iconBase64?: string;
+  appIcons?: (string | null)[];
 }
 
 export type ActivityAction =

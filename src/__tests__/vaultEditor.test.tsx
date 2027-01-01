@@ -805,4 +805,25 @@ describe('Phase 5: Incremental Package Editor UI in Vault', () => {
       expect(pickerImgs.length).toBeGreaterThanOrEqual(2);
     });
   });
+
+  it('renders embedded package and app chip icons directly on Vault cards', async () => {
+    const samplePng = 'data:image/png;base64,iVBORw0KGgo=';
+    const api = vi.mocked(cloneboxApi);
+    api.listVaultPackages.mockResolvedValue([
+      {
+        ...SAMPLE_PACKAGES[0],
+        iconBase64: samplePng,
+        appIcons: [samplePng, null],
+      },
+    ]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = mountEl(<VaultPage />, qc);
+    await waitForCondition(() => {
+      const imgs = Array.from(container.querySelectorAll('img'));
+      expect(imgs.some((img) => img.getAttribute('alt') === 'DevBundle')).toBe(true);
+      expect(imgs.filter((img) => img.getAttribute('src') === samplePng).length).toBeGreaterThanOrEqual(2);
+    });
+  });
 });

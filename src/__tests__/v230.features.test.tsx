@@ -100,7 +100,7 @@ describe('v2.3.0 compression policy, estimator, and multi-pack queue', () => {
       compressionPolicy: 'force_compress_all',
     });
 
-    expect(fast.selected.codecLabel).toBe('Deflate');
+    expect(fast.selected.codecLabel).toBe('Zstd');
     expect(force.selected.estimatedOutputBytes).toBeLessThan(fast.selected.estimatedOutputBytes);
     expect(force.selected.estimatedMinBytes).toBeLessThanOrEqual(force.selected.estimatedOutputBytes);
     expect(force.selected.estimatedMaxBytes).toBeGreaterThanOrEqual(force.selected.estimatedOutputBytes);
@@ -213,7 +213,7 @@ describe('v2.3.0 compression policy, estimator, and multi-pack queue', () => {
       cb.click();
     });
     expect(onPolicy).toHaveBeenCalledWith('force_compress_all');
-    expect(container.textContent).toContain('Deflate');
+    expect(container.textContent).toContain('Zstd');
     expect(container.textContent).toContain('D:');
   });
 

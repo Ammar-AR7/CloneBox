@@ -1145,6 +1145,10 @@ pub struct VaultPackageSummary {
     pub oversize_sfx: bool,
     #[serde(default)]
     pub is_installer_folder: bool,
+    #[serde(default)]
+    pub icon_base64: Option<String>,
+    #[serde(default)]
+    pub app_icons: Vec<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -550,11 +550,8 @@ fn get_or_run_cpu_benchmark() -> &'static CpuCompressionBenchmark {
 }
 
 fn codec_label_for_level(level: u32) -> String {
-    if level <= 9 {
-        "Deflate".to_string()
-    } else {
-        "Brotli".to_string()
-    }
+    let _ = level;
+    "Zstd".to_string()
 }
 
 #[derive(Clone, Copy)]
@@ -1005,11 +1002,11 @@ fn estimate_tier_for_level(
         CompressionPolicy::ForceCompressAll => 0.72,
     };
     let io_cap_mbps = if lvl <= 5 {
-        520.0
+        1200.0
     } else if lvl <= 12 {
-        360.0
+        850.0
     } else {
-        220.0
+        450.0
     };
     let mut throughput_mbps = (single_core_mbps * parallel_scale * policy_speed_mult)
         .min(io_cap_mbps)

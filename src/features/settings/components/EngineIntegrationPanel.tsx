@@ -650,13 +650,13 @@ export const EngineIntegrationPanel: React.FC = () => {
               <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--color-primary,#00A0FF)]" />
               <span>
                 {isRtl
-                  ? 'مستوى الضغط الافتراضي: Deflate (1–9) / Brotli (10–19)'
-                  : 'Default Compression Level: Deflate (1–9) / Brotli (10–19)'}
+                  ? 'مستوى ضغط Zstd الافتراضي (1–19)'
+                  : 'Default Zstd Compression Level (1–19)'}
               </span>
             </label>
             <div className="flex items-center gap-2">
               <Badge variant="primary" className="tabular-nums">
-                {draft.defaultCompressionLevel <= 9 ? 'Deflate' : 'Brotli'} L{draft.defaultCompressionLevel}
+                Zstd L{draft.defaultCompressionLevel}
               </Badge>
               <Badge variant="neutral">{compressionHint}</Badge>
             </div>

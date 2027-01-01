@@ -682,6 +682,9 @@ where
                         );
                         if ent.likely_incompressible {
                             Some(true)
+                        } else if ent.entropy_bits_per_byte < 6.60 {
+                            // Definitely compressible — skip redundant CPU slice probe!
+                            Some(false)
                         } else {
                             None
                         }
@@ -2908,7 +2911,7 @@ pub(crate) fn pack_bundle_with_control_and_limits(
                 e
             )
         })?;
-        let mut buf_writer = BufWriter::with_capacity(1024 * 1024, file);
+        let mut buf_writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
 
         let base_offset = if let Some(ref prepared_stub) = prepared_stub_opt {
             sfx::copy_stub_to_writer(prepared_stub.path(), &mut buf_writer, cancel_flag)?
@@ -3180,7 +3183,7 @@ pub(crate) fn pack_bundle_with_control_and_limits(
                         .map_err(|e| format!("Failed to seek payload start: {}", e))?;
                     let dst_file = File::create(&cbx_tmp)
                         .map_err(|e| format!("Failed to create .clonebox output: {}", e))?;
-                    let mut dst_writer = BufWriter::with_capacity(1024 * 1024, dst_file);
+                    let mut dst_writer = BufWriter::with_capacity(4 * 1024 * 1024, dst_file);
                     let mut buf = vec![0u8; 1024 * 1024];
                     loop {
                         let n = src_file
@@ -3648,7 +3651,7 @@ pub(crate) fn convert_package_to_installer_folder_with_stub(
                 e
             )
         })?;
-        let mut writer = BufWriter::with_capacity(1024 * 1024, out_file);
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
         let mut buf = vec![0u8; 1024 * 1024];
         let mut copied = 0u64;
         let mut last_emit = Instant::now();

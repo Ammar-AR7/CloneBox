@@ -14,6 +14,7 @@ import type { SupportedLanguage } from '@/core/store/useUIStore';
 import type { PackageInspection, PackageLayerType } from '@/types/clonebox';
 import { getTranslations } from '@/core/i18n/translations';
 import { BidiBytes, BidiRatio, BidiValue } from '@/shared/utils/format';
+import { normalizeIconSrc } from '@/features/explorer/utils';
 import { formatDateTime, vaultTexts } from '../vaultI18n';
 
 interface InspectModalProps {
@@ -126,12 +127,29 @@ export const InspectModal: React.FC<InspectModalProps> = ({
                   {txt.apps} ({manifest.apps.length})
                 </p>
                 <div className="flex flex-wrap gap-1.5">
-                  {manifest.apps.map((app) => (
-                    <Badge key={app.id} variant="neutral">
-                      {app.name}
-                      {app.version ? ` v${app.version}` : ''}
-                    </Badge>
-                  ))}
+                  {manifest.apps.map((app) => {
+                    const iconSrc = normalizeIconSrc(app.iconBase64);
+                    return (
+                      <Badge key={app.id} variant="neutral" className="inline-flex items-center gap-1.5">
+                        {iconSrc && (
+                          <img
+                            src={iconSrc}
+                            alt=""
+                            loading="lazy"
+                            decoding="async"
+                            className="w-3.5 h-3.5 object-contain rounded-sm shrink-0"
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                            }}
+                          />
+                        )}
+                        <span>
+                          {app.name}
+                          {app.version ? ` v${app.version}` : ''}
+                        </span>
+                      </Badge>
+                    );
+                  })}
                 </div>
               </div>
             </>

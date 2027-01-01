@@ -186,7 +186,7 @@ export function buildFallbackCompressionEstimate(params: {
       savingsPercent,
       estimatedSeconds,
       throughputMbps: Number(effectiveMbps.toFixed(1)),
-      codecLabel: clampedLevel <= 9 ? 'Deflate' : 'Brotli',
+      codecLabel: 'Zstd',
     };
   };
 
@@ -627,7 +627,7 @@ export function getPackCopy(lang: SupportedLanguage) {
       packageName: isAr ? 'اسم الحزمة' : 'Package Name',
       outputPath: isAr ? 'مسار حفظ الحزمة' : 'Output File Path',
       browseSave: isAr ? 'اختيار المسار' : 'Choose Path',
-      compressionTitle: isAr ? 'محرك الضغط (Deflate / Brotli) والسياسة' : 'Compression Engine (Deflate / Brotli) & Policy',
+      compressionTitle: isAr ? 'ضغط Zstd (الأسرع والأقوى) والسياسة' : 'Zstd Compression Engine & Policy',
       securityTitle: isAr ? 'التشفير والحماية (AES-256-GCM + Argon2id)' : 'Encryption (AES-256-GCM + Argon2id)',
       enableEncryption: isAr ? 'تشفير الحزمة بكلمة مرور' : 'Encrypt package with password',
       enableEncryptionDesc: isAr

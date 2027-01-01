@@ -37,6 +37,7 @@ import type {
   VerifyPackageResult,
 } from '@/types/clonebox';
 import { BidiBytes } from '@/shared/utils/format';
+import { normalizeIconSrc } from '@/features/explorer/utils';
 import {
   formatDateTime,
   isPasswordErrorMessage,
@@ -56,6 +57,51 @@ type PendingPasswordAction =
   | { kind: 'edit'; pkg: VaultPackageSummary };
 
 const RESTORE_HANDOFF_KEY = 'clonebox:restore-handoff';
+
+const VaultPackageIcon: React.FC<{
+  iconBase64?: string | null;
+  name: string;
+  sizeClass?: string;
+  roundedClass?: string;
+  fallbackIconClass?: string;
+}> = ({
+  iconBase64,
+  name,
+  sizeClass = 'w-11 h-11',
+  roundedClass = 'rounded-2xl',
+  fallbackIconClass = 'w-5 h-5',
+}) => {
+  const [failed, setFailed] = useState(false);
+  const src = normalizeIconSrc(iconBase64 ?? undefined);
+  React.useEffect(() => {
+    setFailed(false);
+  }, [src]);
+
+  if (!src || failed) {
+    return (
+      <div
+        className={`${sizeClass} ${roundedClass} bg-[#00A0FF]/12 border border-[#00A0FF]/25 flex items-center justify-center text-[var(--color-primary,#00A0FF)] shrink-0`}
+      >
+        <FileArchive className={fallbackIconClass} />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`${sizeClass} ${roundedClass} bg-[var(--surface-card,#FFFFFF)] border border-[var(--surface-border,#DDE7F3)] flex items-center justify-center overflow-hidden p-1 shrink-0 shadow-xs`}
+    >
+      <img
+        src={src}
+        alt={name}
+        loading="lazy"
+        decoding="async"
+        className="w-full h-full object-contain"
+        onError={() => setFailed(true)}
+      />
+    </div>
+  );
+};
 
 export const VaultPage: React.FC = () => {
   const language = useUIStore((s) => s.language);
@@ -590,9 +636,10 @@ export const VaultPage: React.FC = () => {
                 {/* Top Row: Name, Badges, Size & Timestamp */}
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="flex items-start gap-3 min-w-0 flex-1">
-                    <div className="w-11 h-11 rounded-2xl bg-[#00A0FF]/12 border border-[#00A0FF]/25 flex items-center justify-center text-[var(--color-primary,#00A0FF)] shrink-0">
-                      <FileArchive className="w-5 h-5" />
-                    </div>
+                    <VaultPackageIcon
+                      iconBase64={pkg.iconBase64}
+                      name={pkg.packageName}
+                    />
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <h2 className="text-sm sm:text-base font-extrabold text-[var(--color-title,#0E284D)] truncate">
@@ -659,14 +706,29 @@ export const VaultPage: React.FC = () => {
                     <Box className="w-3 h-3" />
                     {pkg.appCount} {txt.card.apps}
                   </Badge>
-                  {pkg.appNames.map((name, idx) => (
-                    <span
-                      key={`${pkg.path}-app-${idx}`}
-                      className="px-2.5 py-0.5 rounded-lg text-[11px] font-semibold border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/80 dark:bg-slate-900/50 text-[var(--color-title,#0E284D)]"
-                    >
-                      {name}
-                    </span>
-                  ))}
+                  {pkg.appNames.map((name, idx) => {
+                    const chipIconSrc = normalizeIconSrc(pkg.appIcons?.[idx] ?? undefined);
+                    return (
+                      <span
+                        key={`${pkg.path}-app-${idx}`}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11px] font-semibold border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/80 dark:bg-slate-900/50 text-[var(--color-title,#0E284D)]"
+                      >
+                        {chipIconSrc && (
+                          <img
+                            src={chipIconSrc}
+                            alt=""
+                            loading="lazy"
+                            decoding="async"
+                            className="w-3.5 h-3.5 object-contain rounded-sm shrink-0"
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                            }}
+                          />
+                        )}
+                        <span>{name}</span>
+                      </span>
+                    );
+                  })}
                 </div>
 
                 {/* Action Toolbar */}
