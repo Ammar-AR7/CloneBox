@@ -2034,7 +2034,7 @@ fn emit_restore_progress(
             eta_seconds,
             done: false,
             cancelled: false,
-            error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+            error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
         },
     );
 }
@@ -3144,7 +3144,7 @@ pub fn restore_bundle_with_options(
                     eta_seconds: None,
                     done: true,
                     cancelled,
-                    error: Some(err_msg.clone()), paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+                    error: Some(err_msg.clone()), paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
                 },
             );
         }
@@ -3296,7 +3296,7 @@ pub fn restore_bundle_with_options(
                 eta_seconds: Some(0),
                 done: true,
                 cancelled: false,
-                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
             },
         );
     }

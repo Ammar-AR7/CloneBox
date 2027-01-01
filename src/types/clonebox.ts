@@ -285,6 +285,24 @@ export interface CustomAppProbeResult {
   previewFootprint: AppFootprint;
 }
 
+export type DroppedPathKind =
+  | 'clonebox_package'
+  | 'clonebox_installer_folder'
+  | 'app_source'
+  | 'extra_folder'
+  | 'unsupported';
+
+export interface DroppedPathClassification {
+  originalPath: string;
+  kind: DroppedPathKind;
+  resolvedPath: string;
+  vaultDirToRegister?: string;
+  existingAppId?: string;
+  existingAppName?: string;
+  probeResult?: CustomAppProbeResult;
+  reason?: string;
+}
+
 export interface AppFootprintOverride {
   memoryPathEdits: Record<string, string>;
   customPaths: CustomLayerPath[];
@@ -942,6 +960,7 @@ export interface JobProgressEvent {
   allocatedWorkers?: number;
   computeBackend?: string;
   compressionPolicy?: string;
+  compressionLevel?: number;
   packageName?: string;
 }
 

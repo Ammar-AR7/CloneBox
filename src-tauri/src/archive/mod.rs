@@ -16,7 +16,7 @@ use crate::models::{
     ResourcePlanReport, RestoreConfig, RestoreResult, VerifyPackageResult,
 };
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use editor::edit_package_bundle_sync;
@@ -142,6 +142,7 @@ pub async fn pack_bundle(
             reserved_est,
             config.max_workers,
         )?;
+        ctrl.set_compression(Some(config.compression_level), Some(config.compression_policy));
         let _guard = JobGuard {
             jobs: jobs_cloned.clone(),
             job_id: job_id_cloned.clone(),
@@ -377,6 +378,16 @@ pub fn set_job_priority(
 }
 
 #[tauri::command]
+pub fn set_job_compression(
+    jobs: tauri::State<'_, JobRegistry>,
+    job_id: String,
+    compression_level: Option<i32>,
+    compression_policy: Option<CompressionPolicy>,
+) -> Result<bool, String> {
+    Ok(jobs.set_compression(&job_id, compression_level, compression_policy))
+}
+
+#[tauri::command]
 pub fn detect_compute_backends() -> ComputeBackendStatus {
     compute::detect_compute_backends()
 }
@@ -503,8 +514,7 @@ fn build_benchmark_sample(size: usize) -> Vec<u8> {
 fn get_or_run_cpu_benchmark() -> &'static CpuCompressionBenchmark {
     CPU_BENCHMARK_CACHE.get_or_init(|| {
         let (cpu_name, logical_cores, cpu_mhz) = detect_cpu_hardware();
-        let sample = build_benchmark_sample(160 * 1024);
-        let ultra_slice = &sample[..64 * 1024];
+        let sample = build_benchmark_sample(256 * 1024);
 
         let t0 = Instant::now();
         let fast_ok = format::compress_payload(&sample, 3).is_ok();
@@ -515,26 +525,25 @@ fn get_or_run_cpu_benchmark() -> &'static CpuCompressionBenchmark {
         let bal_secs = t1.elapsed().as_secs_f64().max(0.0002);
 
         let t2 = Instant::now();
-        let ultra_ok = format::compress_payload(ultra_slice, 17).is_ok();
+        let ultra_ok = format::compress_payload(&sample, 17).is_ok();
         let ultra_secs = t2.elapsed().as_secs_f64().max(0.0002);
 
         let sample_mb = sample.len() as f64 / (1024.0 * 1024.0);
-        let ultra_mb = ultra_slice.len() as f64 / (1024.0 * 1024.0);
 
         let fast_1c = if fast_ok {
-            (sample_mb / fast_secs).clamp(4.0, 260.0)
+            (sample_mb / fast_secs).clamp(8.0, 600.0)
         } else {
-            32.0
+            120.0
         };
         let bal_1c = if bal_ok {
-            (sample_mb / bal_secs).clamp(2.0, fast_1c * 0.85)
+            (sample_mb / bal_secs).clamp(4.0, fast_1c * 0.90)
         } else {
-            (fast_1c * 0.45).max(2.0)
+            (fast_1c * 0.45).max(8.0)
         };
         let ultra_1c = if ultra_ok {
-            (ultra_mb / ultra_secs).clamp(0.4, bal_1c * 0.65)
+            (sample_mb / ultra_secs).clamp(1.0, bal_1c * 0.80)
         } else {
-            (bal_1c * 0.25).max(0.5)
+            (bal_1c * 0.30).max(2.0)
         };
 
         CpuCompressionBenchmark {
@@ -550,8 +559,11 @@ fn get_or_run_cpu_benchmark() -> &'static CpuCompressionBenchmark {
 }
 
 fn codec_label_for_level(level: u32) -> String {
-    let _ = level;
-    "Zstd".to_string()
+    if level >= 13 {
+        "Zstd + LDM".to_string()
+    } else {
+        "Zstd".to_string()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -638,6 +650,47 @@ struct SampledProfileData {
     bucket_samples: [Vec<(String, Vec<u8>)>; 4],
 }
 
+static ESTIMATE_SAMPLE_CACHE: OnceLock<Mutex<Option<(String, Instant, Arc<SampledProfileData>)>>> =
+    OnceLock::new();
+
+const ESTIMATE_CACHE_TTL: Duration = Duration::from_secs(90);
+
+fn build_estimate_cache_key(roots: &[std::path::PathBuf], exclusion_globs: &[String]) -> String {
+    let mut r: Vec<String> = roots
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase())
+        .collect();
+    r.sort();
+    r.dedup();
+    let mut g: Vec<String> = exclusion_globs
+        .iter()
+        .map(|s| s.trim().replace('\\', "/").to_ascii_lowercase())
+        .collect();
+    g.sort();
+    g.dedup();
+    format!("r:{}|g:{}", r.join(";"), g.join(";"))
+}
+
+fn get_or_collect_sampled_profile_data(
+    roots: &[std::path::PathBuf],
+    exclusion_globs: &[String],
+) -> Arc<SampledProfileData> {
+    let key = build_estimate_cache_key(roots, exclusion_globs);
+    let cache = ESTIMATE_SAMPLE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref cached_key, ts, ref data)) = *guard {
+            if cached_key == &key && ts.elapsed() < ESTIMATE_CACHE_TTL {
+                return Arc::clone(data);
+            }
+        }
+    }
+    let collected = Arc::new(collect_sampled_profile_data(roots, exclusion_globs));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, Instant::now(), Arc::clone(&collected)));
+    }
+    collected
+}
+
 fn open_sample_file_shared(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     #[cfg(target_os = "windows")]
     {
@@ -655,12 +708,14 @@ fn open_sample_file_shared(path: &std::path::Path) -> std::io::Result<std::fs::F
 
 fn read_representative_slices(path: &std::path::Path, file_len: u64) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    const SLICE_LEN: usize = 32 * 1024;
+    // 5 x 64 KiB = 320 KiB (>= 256 KiB probe & GPU entropy threshold so the
+    // estimator triggers the exact same skip/incompressibility logic as real packing).
+    const SLICE_LEN: usize = 64 * 1024;
     let mut file = open_sample_file_shared(path).ok()?;
     if file_len == 0 {
         return None;
     }
-    if file_len <= (SLICE_LEN * 3) as u64 {
+    if file_len <= (SLICE_LEN * 5) as u64 {
         let mut buf = Vec::with_capacity(file_len as usize);
         file.take(file_len).read_to_end(&mut buf).ok()?;
         return if buf.is_empty() { None } else { Some(buf) };
@@ -696,10 +751,13 @@ fn collect_sampled_profile_data(
     roots: &[std::path::PathBuf],
     exclusion_globs: &[String],
 ) -> SampledProfileData {
-    const MAX_SCAN_ENTRIES: usize = 6000;
-    const MAX_SCAN_TIME: Duration = Duration::from_millis(650);
-    const MAX_FILES_PER_BUCKET: usize = 10;
-    const MAX_TOTAL_SAMPLE_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_SCAN_ENTRIES: usize = 40_000;
+    const MAX_SCAN_TIME: Duration = Duration::from_millis(1_200);
+    const MAX_FILES_PER_BUCKET: usize = 24;
+    const MAX_LARGEST_PER_BUCKET: usize = 16;
+    const MAX_CANDIDATES_PER_BUCKET: usize = 96;
+    const MAX_TOTAL_SAMPLE_BYTES: u64 = 8 * 1024 * 1024;
+    const SOLID_CHUNK_MAX_BYTES: usize = 4 * 1024 * 1024;
 
     let compiled: Vec<glob::Pattern> = exclusion_globs
         .iter()
@@ -710,13 +768,20 @@ fn collect_sampled_profile_data(
     let mut bucket_candidates: [Vec<(u64, std::path::PathBuf)>; 4] = Default::default();
     let started = Instant::now();
     let mut scanned = 0usize;
+    let mut seen_roots = HashSet::new();
 
     for root in roots {
         if !root.exists() || started.elapsed() >= MAX_SCAN_TIME || scanned >= MAX_SCAN_ENTRIES {
             continue;
         }
+        let norm_root = root.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if !seen_roots.insert(norm_root) {
+            continue;
+        }
+
         let push_file = |p: &std::path::Path,
                          len: u64,
+                         seen_idx: usize,
                          bb: &mut [u64; 4],
                          bc: &mut [Vec<(u64, std::path::PathBuf)>; 4]| {
             if len == 0 {
@@ -728,16 +793,20 @@ fn collect_sampled_profile_data(
             }
             let idx = SampleBucket::from_path(p).index();
             bb[idx] = bb[idx].saturating_add(len);
-            if bc[idx].len() < MAX_FILES_PER_BUCKET * 3 {
+            if bc[idx].len() < MAX_CANDIDATES_PER_BUCKET {
                 bc[idx].push((len, p.to_path_buf()));
-            } else if let Some(min_pos) = bc[idx]
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (sz, _))| *sz)
-                .map(|(i, _)| i)
-            {
-                if len > bc[idx][min_pos].0 {
-                    bc[idx][min_pos] = (len, p.to_path_buf());
+            } else {
+                // Size-biased replacement: keep large assets (.pak/.bin/.dll/.asar)
+                // while periodically sampling later files across the directory tree.
+                if let Some(min_pos) = bc[idx]
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (sz, _))| *sz)
+                    .map(|(i, _)| i)
+                {
+                    if len > bc[idx][min_pos].0 || (seen_idx & 0x1F) == 0 {
+                        bc[idx][min_pos] = (len, p.to_path_buf());
+                    }
                 }
             }
         };
@@ -745,7 +814,7 @@ fn collect_sampled_profile_data(
         if root.is_file() {
             if let Ok(md) = std::fs::symlink_metadata(root) {
                 scanned += 1;
-                push_file(root, md.len(), &mut bucket_bytes, &mut bucket_candidates);
+                push_file(root, md.len(), scanned, &mut bucket_bytes, &mut bucket_candidates);
             }
         } else {
             for entry in walkdir::WalkDir::new(root)
@@ -761,7 +830,13 @@ fn collect_sampled_profile_data(
                     continue;
                 }
                 if let Ok(md) = entry.metadata() {
-                    push_file(entry.path(), md.len(), &mut bucket_bytes, &mut bucket_candidates);
+                    push_file(
+                        entry.path(),
+                        md.len(),
+                        scanned,
+                        &mut bucket_bytes,
+                        &mut bucket_candidates,
+                    );
                 }
             }
         }
@@ -774,29 +849,69 @@ fn collect_sampled_profile_data(
     for idx in 0..4 {
         let mut cands = std::mem::take(&mut bucket_candidates[idx]);
         cands.sort_by(|a, b| b.0.cmp(&a.0));
-        // Spread across largest + median + smaller files
-        let pick_count = cands.len().min(MAX_FILES_PER_BUCKET);
-        let step = if pick_count > 1 {
-            (cands.len() - 1) as f64 / (pick_count - 1) as f64
-        } else {
-            0.0
-        };
-        let mut seen_i = HashSet::new();
-        for k in 0..pick_count {
+
+        // Size-stratified selection: take top-16 largest + up to 8 spread across the rest
+        let mut picked_indices: Vec<usize> = Vec::with_capacity(MAX_FILES_PER_BUCKET);
+        let top_n = cands.len().min(MAX_LARGEST_PER_BUCKET);
+        for i in 0..top_n {
+            picked_indices.push(i);
+        }
+        if cands.len() > top_n {
+            let rem_slots = MAX_FILES_PER_BUCKET - top_n;
+            let rem_len = cands.len() - top_n;
+            let take_rem = rem_len.min(rem_slots);
+            let step = if take_rem > 1 {
+                (rem_len - 1) as f64 / (take_rem - 1) as f64
+            } else {
+                0.0
+            };
+            let mut seen_i = HashSet::new();
+            for k in 0..take_rem {
+                let off = ((k as f64 * step).round() as usize).min(rem_len - 1);
+                if seen_i.insert(off) {
+                    picked_indices.push(top_n + off);
+                }
+            }
+        }
+
+        let mut solid_buf: Vec<u8> = Vec::new();
+        let mut solid_hint = String::new();
+
+        for pos in picked_indices {
             if sampled_bytes >= MAX_TOTAL_SAMPLE_BYTES {
                 break;
             }
-            let pos = (k as f64 * step).round() as usize;
-            let pos = pos.min(cands.len() - 1);
-            if !seen_i.insert(pos) {
-                continue;
-            }
             let (len, ref p) = cands[pos];
-            if let Some(buf) = read_representative_slices(p, len) {
-                sampled_bytes = sampled_bytes.saturating_add(buf.len() as u64);
-                sampled_files += 1;
-                bucket_samples[idx].push((p.to_string_lossy().to_string(), buf));
+            let Some(buf) = read_representative_slices(p, len) else {
+                continue;
+            };
+            sampled_bytes = sampled_bytes.saturating_add(buf.len() as u64);
+            sampled_files += 1;
+            let hint = p.to_string_lossy().to_string();
+
+            // Keep CompressedExt files separate so fast_skip/smart_probe_all extension
+            // logic mirrors real packing; also isolate high-entropy `Other` files >= 256 KiB.
+            // Concatenate compressible/mixed buckets into solid-like chunks (up to 4 MiB)
+            // so Zstd + LDM achieves ratios representative of real 16 MiB CBXE blocks.
+            let keep_separate = idx == 0
+                || (idx == 3
+                    && buf.len() >= compute::GPU_HISTOGRAM_MIN_BYTES
+                    && format::is_likely_incompressible_smart(&buf));
+
+            if keep_separate {
+                bucket_samples[idx].push((hint, buf));
+            } else {
+                if !solid_buf.is_empty() && solid_buf.len() + buf.len() > SOLID_CHUNK_MAX_BYTES {
+                    bucket_samples[idx].push((std::mem::take(&mut solid_hint), std::mem::take(&mut solid_buf)));
+                }
+                if solid_hint.is_empty() {
+                    solid_hint = format!("solid_bucket_{}.bin", idx);
+                }
+                solid_buf.extend_from_slice(&buf);
             }
+        }
+        if !solid_buf.is_empty() {
+            bucket_samples[idx].push((solid_hint, solid_buf));
         }
     }
 
@@ -1059,7 +1174,7 @@ pub fn estimate_compression_profile_with_options_sync(
     let sfx = export_sfx.unwrap_or(false);
 
     let sampled = if !sample_roots.is_empty() && total_bytes > 0 {
-        Some(collect_sampled_profile_data(sample_roots, exclusion_globs))
+        Some(get_or_collect_sampled_profile_data(sample_roots, exclusion_globs))
     } else {
         None
     };
@@ -1086,6 +1201,8 @@ pub fn estimate_compression_profile_with_options_sync(
         (raw_r, raw_m, raw_c, total_bytes.saturating_sub(known))
     };
 
+    let sampled_ref = sampled.as_deref();
+    let clamped_level = level.clamp(1, 19);
     let (selected, incomp_share) = estimate_tier_for_level(
         bench,
         total_bytes,
@@ -1093,33 +1210,47 @@ pub fn estimate_compression_profile_with_options_sync(
         m_bytes,
         c_bytes,
         rem_bytes,
-        level,
+        clamped_level,
         encrypted,
         sfx,
         compression_policy,
-        sampled.as_ref(),
+        sampled_ref,
         compute_backend,
     );
-    let presets = [3u32, 9u32, 17u32]
-        .into_iter()
-        .map(|lvl| {
-            estimate_tier_for_level(
-                bench,
-                total_bytes,
-                r_bytes,
-                m_bytes,
-                c_bytes,
-                rem_bytes,
-                lvl,
-                encrypted,
-                sfx,
-                compression_policy,
-                sampled.as_ref(),
-                compute_backend,
-            )
-            .0
-        })
-        .collect();
+    let selected_clone = selected.clone();
+    let presets: Vec<CompressionTierEstimate> = std::thread::scope(|scope| {
+        let handles: Vec<_> = [3u32, 9u32, 17u32]
+            .into_iter()
+            .map(|lvl| {
+                let sel_ref = &selected_clone;
+                scope.spawn(move || {
+                    if lvl == clamped_level {
+                        sel_ref.clone()
+                    } else {
+                        estimate_tier_for_level(
+                            bench,
+                            total_bytes,
+                            r_bytes,
+                            m_bytes,
+                            c_bytes,
+                            rem_bytes,
+                            lvl,
+                            encrypted,
+                            sfx,
+                            compression_policy,
+                            sampled_ref,
+                            compute_backend,
+                        )
+                        .0
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("estimate preset thread panicked"))
+            .collect()
+    });
 
     let basis_sampled = sampled.as_ref().is_some_and(|s| s.basis_sampled);
     let sampled_files = sampled.as_ref().map(|s| s.sampled_files).unwrap_or(0);
@@ -1186,13 +1317,24 @@ pub async fn estimate_compression_profile(
     compute_backend: Option<ComputeBackend>,
     app_ids: Option<Vec<String>>,
     extra_paths: Option<Vec<String>>,
+    target_paths: Option<Vec<String>>,
     include_runtime: Option<bool>,
     include_cache: Option<bool>,
     exclusion_globs: Option<Vec<String>>,
 ) -> Result<CompressionEstimateReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut sample_roots: Vec<std::path::PathBuf> = Vec::new();
-        if let Some(ids) = app_ids.filter(|v| !v.is_empty()) {
+        // When the UI passes exact target_paths (reflecting layer toggles, selected
+        // memory subkeys, footprint overrides & extra paths), walk them directly
+        // without re-running app discovery with default flags.
+        if let Some(exact) = target_paths.filter(|v| !v.is_empty()) {
+            for p_str in exact {
+                let p = std::path::PathBuf::from(p_str.trim());
+                if p.exists() {
+                    sample_roots.push(p);
+                }
+            }
+        } else if let Some(ids) = app_ids.filter(|v| !v.is_empty()) {
             let inc_rt = include_runtime.unwrap_or(true);
             let inc_cache = include_cache.unwrap_or(true);
             for fp in inspect_app_footprint_sync(&ids) {
@@ -1222,10 +1364,19 @@ pub async fn estimate_compression_profile(
                 }
             }
         }
-        if let Some(extras) = extra_paths {
+        if sample_roots.is_empty() {
+            if let Some(extras) = extra_paths {
+                for e in extras {
+                    let p = std::path::PathBuf::from(e.trim());
+                    if p.exists() {
+                        sample_roots.push(p);
+                    }
+                }
+            }
+        } else if let Some(extras) = extra_paths {
             for e in extras {
                 let p = std::path::PathBuf::from(e.trim());
-                if p.exists() {
+                if p.exists() && !sample_roots.contains(&p) {
                     sample_roots.push(p);
                 }
             }
@@ -4431,5 +4582,161 @@ mod tests {
         );
         assert!(force.selected.estimated_min_bytes <= force.selected.estimated_output_bytes);
         assert!(force.selected.estimated_max_bytes >= force.selected.estimated_output_bytes);
+    }
+
+    #[test]
+    fn mixed_live_switched_blocks_archive_roundtrip() {
+        let g = TempDirGuard::new("live_switch_blocks");
+        let archive_path = g.0.join("mixed.clonebox");
+        let reg = JobRegistry::new();
+        let ctrl = reg
+            .register_with_options("pack-mix", "pack", JobPriority::Normal, None, 0, None)
+            .expect("register");
+
+        let payloads: Vec<(String, Vec<u8>, i32, CompressionPolicy)> = vec![
+            (
+                "block_ultra".to_string(),
+                b"CloneBox ultra block content! ".repeat(8192),
+                17,
+                CompressionPolicy::ForceCompressAll,
+            ),
+            (
+                "block_fast".to_string(),
+                b"CloneBox fast switched content! ".repeat(8192),
+                3,
+                CompressionPolicy::FastSkip,
+            ),
+            (
+                "block_balanced".to_string(),
+                b"CloneBox balanced block content! ".repeat(8192),
+                9,
+                CompressionPolicy::SmartProbeAll,
+            ),
+        ];
+
+        let file = fs::File::create(&archive_path).unwrap();
+        let mut writer = format::StreamingArchiveWriter::begin(file, 0, false, None).unwrap();
+        for (key, data, lvl, pol) in &payloads {
+            reg.set_compression("pack-mix", Some(*lvl), Some(*pol));
+            let active_lvl = ctrl.compression_level();
+            let active_pol = ctrl.compression_policy();
+            assert_eq!(active_lvl, *lvl);
+            assert_eq!(active_pol, *pol);
+            let comp = format::compress_payload_with_policy_and_progress(
+                data,
+                Some(key),
+                active_lvl,
+                active_pol,
+                None,
+                &|| false,
+                &|| true,
+                |_, _| {},
+            )
+            .expect("compress block");
+            let sha = format::sha256_hex(data);
+            writer
+                .write_prepared_block(&format::PreparedBlock {
+                    key: key.clone(),
+                    app_id: "test-app".to_string(),
+                    layer: "runtime".to_string(),
+                    subkey: None,
+                    uncompressed_size: data.len() as u64,
+                    sha256_hex: sha,
+                    encrypted: false,
+                    nonce_id: None,
+                    payload_on_disk: comp,
+                })
+                .expect("write block");
+        }
+        let (_, _) = writer.finish().expect("finish archive");
+        reg.finish("pack-mix");
+
+        // Verify & decompress every block cleanly despite mixed Zstd levels/LDM/policies
+        let mut reader = fs::File::open(&archive_path).unwrap();
+        let (header, index) = format::read_archive_metadata(&mut reader).unwrap();
+        assert!(!header.is_encrypted());
+        assert_eq!(index.blocks.len(), payloads.len());
+        for (block_idx, (block_meta, (_, expected, _, _))) in
+            index.blocks.iter().zip(payloads.iter()).enumerate()
+        {
+            let decomp =
+                format::read_block_verified(&mut reader, &header, block_idx, block_meta, None)
+                    .unwrap();
+            assert_eq!(&decomp, expected);
+            assert_eq!(format::sha256_hex(&decomp), block_meta.blake3);
+        }
+    }
+
+    #[test]
+    fn sampled_estimator_matches_actual_packed_size() {
+        let g = TempDirGuard::new("estimator_accuracy");
+        // Mix of ~512 KiB compressible JSON + ~512 KiB high-entropy random data (~1 MiB total)
+        let json_path = g.0.join("config.json");
+        let mut json_buf = Vec::with_capacity(512 * 1024);
+        let line = b"{\"module\":\"clonebox\",\"enabled\":true,\"path\":\"C:\\\\Apps\\\\Demo\\\\bin\\\\app.dll\"}\n";
+        while json_buf.len() < 512 * 1024 {
+            let take = (512 * 1024 - json_buf.len()).min(line.len());
+            json_buf.extend_from_slice(&line[..take]);
+        }
+        fs::write(&json_path, &json_buf).unwrap();
+
+        let bin_path = g.0.join("random.bin");
+        let mut rng_buf = Vec::with_capacity(512 * 1024);
+        let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..(512 * 1024) {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng_buf.push((s >> 32) as u8);
+        }
+        fs::write(&bin_path, &rng_buf).unwrap();
+
+        let total_bytes = (json_buf.len() + rng_buf.len()) as u64;
+        let roots = vec![g.0.clone()];
+        let est = estimate_compression_profile_with_options_sync(
+            total_bytes,
+            Some(total_bytes),
+            Some(0),
+            Some(0),
+            9,
+            false,
+            Some(false),
+            CompressionPolicy::SmartProbeAll,
+            ComputeBackend::Cpu,
+            &roots,
+            &[],
+        );
+        assert_eq!(est.basis, "sampled");
+
+        let c_json = format::compress_payload_with_policy_and_progress(
+            &json_buf,
+            Some("config.json"),
+            9,
+            CompressionPolicy::SmartProbeAll,
+            None,
+            &|| false,
+            &|| true,
+            |_, _| {},
+        )
+        .unwrap();
+        let c_bin = format::compress_payload_with_policy_and_progress(
+            &rng_buf,
+            Some("random.bin"),
+            9,
+            CompressionPolicy::SmartProbeAll,
+            None,
+            &|| false,
+            &|| true,
+            |_, _| {},
+        )
+        .unwrap();
+        let actual_total = (c_json.len() + c_bin.len()) as f64;
+        let predicted = est.selected.estimated_output_bytes as f64;
+        let rel_err = ((predicted - actual_total).abs()) / actual_total;
+        assert!(
+            rel_err <= 0.25,
+            "Estimator predicted {} vs actual {} (rel_err={:.1}% > 25%)",
+            predicted,
+            actual_total,
+            rel_err * 100.0
+        );
     }
 }

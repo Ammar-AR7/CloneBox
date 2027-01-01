@@ -3044,7 +3044,7 @@ fn is_helper_or_installer_exe(exe_path: &Path) -> bool {
         || fname.starts_with("battleye")
 }
 
-fn resolve_install_root_from_exe(exe_path: &Path) -> PathBuf {
+pub(crate) fn resolve_install_root_from_exe(exe_path: &Path) -> PathBuf {
     let parent = exe_path
         .parent()
         .map(Path::to_path_buf)

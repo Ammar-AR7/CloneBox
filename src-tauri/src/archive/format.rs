@@ -408,6 +408,46 @@ where
     )
 }
 
+/// Maps CloneBox UI compression levels `1..=19` to calibrated `libzstd` settings:
+/// - Fast (`1..=5`): Zstd `1..=3` (no LDM, ~300–600 MB/s per core)
+/// - Balanced (`6..=12`): Zstd `5..=9` + 8 MiB window + LDM for payloads >= 512 KiB
+/// - Ultra (`13..=19`): Zstd `10..=14` + Long Distance Matching + 16–32 MiB window
+///   (dramatically faster than raw `btultra2` L17–19 while achieving stronger ratios
+///   on apps, dev stacks, Electron bundles, and duplicate game assets).
+/// All frames decompress natively with zero decoder changes (windowLog <= 25 < default max 27).
+pub fn configure_zstd_encoder<'a, W: Write>(
+    writer: W,
+    ui_level: i32,
+    raw_len: usize,
+) -> Result<zstd::stream::Encoder<'a, W>, String> {
+    let lvl = ui_level.clamp(1, 19);
+    let (zstd_lvl, use_ldm, window_log) = match lvl {
+        1 => (1, false, None),
+        2..=3 => (2, false, None),
+        4..=5 => (3, false, None),
+        6..=7 => (5, raw_len >= 512 * 1024, Some(23u32)),
+        8..=9 => (6, raw_len >= 512 * 1024, Some(23u32)),
+        10..=11 => (8, raw_len >= 512 * 1024, Some(23u32)),
+        12 => (9, raw_len >= 512 * 1024, Some(23u32)),
+        13..=14 => (10, true, Some(24u32)),
+        15..=16 => (11, true, Some(24u32)),
+        17 => (12, true, Some(25u32)),
+        18 => (13, true, Some(25u32)),
+        _ => (14, true, Some(25u32)),
+    };
+
+    let mut encoder = zstd::stream::Encoder::new(writer, zstd_lvl)
+        .map_err(|e| format!("Zstd encoder initialization failed: {}", e))?;
+    let _ = encoder.set_pledged_src_size(Some(raw_len as u64));
+    if use_ldm {
+        let _ = encoder.long_distance_matching(true);
+    }
+    if let Some(wlog) = window_log {
+        let _ = encoder.window_log(wlog);
+    }
+    Ok(encoder)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compress_payload_with_policy_and_progress<F>(
     data: &[u8],
@@ -461,10 +501,9 @@ where
 
     let written = std::sync::atomic::AtomicUsize::new(1);
 
-    // All new packing uses libzstd (CODEC_ZSTD = 3): vastly faster AND stronger ratio than
-    // Deflate/Brotli, with ~1-2 GB/s decompression. Older CODEC_FLATE2 / CODEC_BROTLI archives
-    // remain 100% readable via `decompress_payload`.
-    let zstd_lvl = lvl.clamp(1, 19);
+    // All new packing uses calibrated libzstd (CODEC_ZSTD = 3) with LDM + larger windows
+    // on Balanced/Ultra tiers. Older CODEC_FLATE2 / CODEC_BROTLI archives remain 100%
+    // readable via `decompress_payload`.
     let mut out = Vec::with_capacity(1 + (data.len() / 2).max(64));
     out.push(CODEC_ZSTD);
     let mut consumed = 0usize;
@@ -473,8 +512,7 @@ where
             buf: &mut out,
             written: &written,
         };
-        let mut encoder = zstd::stream::Encoder::new(tracked, zstd_lvl)
-            .map_err(|e| format!("Zstd encoder initialization failed: {}", e))?;
+        let mut encoder = configure_zstd_encoder(tracked, lvl, data.len())?;
         for chunk in data.chunks(chunk_size) {
             if !wait_if_paused() || cancel_check() {
                 return Err("Job cancelled by user".to_string());
@@ -1834,5 +1872,69 @@ mod tests {
         .expect("force compress random");
         assert_eq!(forced_raw[0], CODEC_RAW);
         assert_eq!(decompress_payload(&forced_raw).unwrap(), rng);
+    }
+
+    #[test]
+    fn zstd_ldm_ultra_beats_fast_and_roundtrips() {
+        // Build a ~4 MiB buffer with two identical 768 KiB pseudo-random blocks separated
+        // by a 2.5 MiB gap (> Fast L3's default 2 MiB window, well inside Ultra+LDM's 32 MiB
+        // window) — simulates duplicated assets across files inside a 16 MiB CBXE solid block.
+        let mut base = Vec::with_capacity(768 * 1024);
+        let mut s: u64 = 0xCAFE_BABE_1234_5678;
+        for i in 0..(768 * 1024) {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            base.push(((s >> 33) as u8) ^ ((i & 0x0F) as u8));
+        }
+        let mut gap = Vec::with_capacity(2560 * 1024);
+        let mut g_state: u64 = 0xDEAD_BEEF_9988_7766;
+        for i in 0..(2560 * 1024) {
+            g_state = g_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            // Moderately compressible structured gap so early-abort doesn't trigger
+            if (i & 3) == 0 {
+                gap.push((g_state >> 33) as u8);
+            } else {
+                gap.push(((g_state >> 33) as u8) & 0x0F);
+            }
+        }
+        let mut payload = Vec::with_capacity(base.len() * 2 + gap.len());
+        payload.extend_from_slice(&base);
+        payload.extend_from_slice(&gap);
+        payload.extend_from_slice(&base);
+
+        let fast = compress_payload_with_policy_and_progress(
+            &payload,
+            Some("bundle/assets.bin"),
+            3,
+            CompressionPolicy::ForceCompressAll,
+            None,
+            &|| false,
+            &|| true,
+            |_, _| {},
+        )
+        .expect("compress fast L3");
+        let ultra = compress_payload_with_policy_and_progress(
+            &payload,
+            Some("bundle/assets.bin"),
+            17,
+            CompressionPolicy::ForceCompressAll,
+            None,
+            &|| false,
+            &|| true,
+            |_, _| {},
+        )
+        .expect("compress ultra L17 + LDM");
+
+        assert_eq!(fast[0], CODEC_ZSTD);
+        assert_eq!(ultra[0], CODEC_ZSTD);
+        assert_eq!(decompress_payload(&fast).unwrap(), payload);
+        assert_eq!(decompress_payload(&ultra).unwrap(), payload);
+        assert!(
+            ultra.len() < fast.len(),
+            "Expected Zstd Ultra+LDM ({} bytes) to beat Fast L3 ({} bytes) on long-distance repeats",
+            ultra.len(),
+            fast.len()
+        );
     }
 }

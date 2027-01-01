@@ -217,8 +217,10 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
       computeBackend,
       sampleAppIds.join(','),
       sampleExtraPaths.join('|'),
+      targetPathsForGuard.join('|'),
       includeRuntime,
       includeCache,
+      exclusionGlobs.join('|'),
     ],
     queryFn: () =>
       cloneboxApi.estimateCompressionProfile({
@@ -233,6 +235,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
         computeBackend,
         ...(sampleAppIds.length > 0 ? { appIds: sampleAppIds } : {}),
         ...(sampleExtraPaths.length > 0 ? { extraPaths: sampleExtraPaths } : {}),
+        ...(targetPathsForGuard.length > 0 ? { targetPaths: targetPathsForGuard } : {}),
         includeRuntime,
         includeCache,
         exclusionGlobs,

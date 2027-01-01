@@ -26,6 +26,7 @@ import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { Button, Modal, ProgressBar } from '@/shared/ui';
 import { BidiRatio, BidiSpeed } from '@/shared/utils/format';
 import { TourContainer, useTourStore } from '@/features/tour';
+import { GlobalDropController } from './GlobalDropController';
 
 interface NavItem {
   to: '/' | '/pack' | '/restore' | '/vault' | '/mover' | '/settings';
@@ -616,6 +617,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       </div>
 
       <TourContainer />
+      <GlobalDropController />
 
       {/* Active Job UAC Elevation Guard Modal */}
       <Modal

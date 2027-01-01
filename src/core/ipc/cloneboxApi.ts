@@ -19,6 +19,7 @@ import type {
   CustomDevStack,
   DevStack,
   DriveInfo,
+  DroppedPathClassification,
   EditPackageConfig,
   EditPackageResult,
   EnvBackupSnapshot,
@@ -155,6 +156,9 @@ export const cloneboxApi = {
   measurePathSize: (params: { path: string }): Promise<number> =>
     safeInvoke<number>('measure_path_size', params),
 
+  classifyDroppedPaths: (params: { paths: string[] }): Promise<DroppedPathClassification[]> =>
+    safeInvoke<DroppedPathClassification[]>('classify_dropped_paths', params),
+
   // Packaging & Verification
   packBundle: (params: { config: PackConfig }): Promise<PackResult> =>
     safeInvoke<PackResult>('pack_bundle', params),
@@ -171,6 +175,7 @@ export const cloneboxApi = {
     computeBackend?: ComputeBackend;
     appIds?: string[];
     extraPaths?: string[];
+    targetPaths?: string[];
     includeRuntime?: boolean;
     includeCache?: boolean;
     exclusionGlobs?: string[];
@@ -220,6 +225,13 @@ export const cloneboxApi = {
   setJobPriority: (params: { jobId: string; priority: JobPriority }): Promise<boolean> =>
     safeInvoke<boolean>('set_job_priority', params),
 
+  setJobCompression: (params: {
+    jobId: string;
+    compressionLevel?: number;
+    compressionPolicy?: CompressionPolicy;
+  }): Promise<boolean> =>
+    safeInvoke<boolean>('set_job_compression', params),
+
   detectComputeBackends: (): Promise<ComputeBackendStatus> =>
     safeInvoke<ComputeBackendStatus>('detect_compute_backends'),
 
@@ -262,6 +274,9 @@ export const cloneboxApi = {
 
   saveAppSettings: (params: { settings: AppSettings }): Promise<AppSettings> =>
     safeInvoke<AppSettings>('save_app_settings', params),
+
+  registerVaultDir: (params: { dirPath: string }): Promise<AppSettings> =>
+    safeInvoke<AppSettings>('register_vault_dir', { dirPath: params.dirPath }),
 
   getSystemDrives: (): Promise<DriveInfo[]> =>
     safeInvoke<DriveInfo[]>('get_system_drives'),

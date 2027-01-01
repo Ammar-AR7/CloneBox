@@ -23,13 +23,19 @@ import {
   Square,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import { Badge, Button, Card, ProgressBar } from '@/shared/ui';
 import { cloneboxApi } from '@/core/ipc/cloneboxApi';
 import { useUIStore } from '@/core/store/useUIStore';
 import { type PackJobSession, useJobStore } from '@/core/store/useJobStore';
 import { BidiBytes, BidiDuration, BidiRatio, BidiSpeed, BidiValue } from '@/shared/utils/format';
-import type { JobPriority, JobProgressEvent, PackResult } from '@/types/clonebox';
+import type {
+  CompressionPolicy,
+  JobPriority,
+  JobProgressEvent,
+  PackResult,
+} from '@/types/clonebox';
 import { formatDigitalClock, getPackCopy } from './utils';
 
 interface StepProgressProps {
@@ -172,6 +178,7 @@ const PackJobCard: React.FC<PackJobCardProps> = ({
   const [cancelling, setCancelling] = useState(false);
   const [togglingPause, setTogglingPause] = useState(false);
   const [updatingPriority, setUpdatingPriority] = useState(false);
+  const [updatingCompression, setUpdatingCompression] = useState(false);
   const [showSkippedFiles, setShowSkippedFiles] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const fallbackStartRef = useRef<number | null>(null);
@@ -191,6 +198,22 @@ const PackJobCard: React.FC<PackJobCardProps> = ({
   const isPaused = Boolean(session.paused || liveProgress?.paused);
   const effectivePriority: JobPriority =
     session.priority ?? liveProgress?.priority ?? 'normal';
+  const effectiveCompressionLevel: number =
+    session.compressionLevel ?? liveProgress?.compressionLevel ?? 9;
+  const rawLivePolicy = liveProgress?.compressionPolicy;
+  const effectiveCompressionPolicy: CompressionPolicy =
+    session.compressionPolicy ??
+    (rawLivePolicy === 'fast_skip' ||
+    rawLivePolicy === 'smart_probe_all' ||
+    rawLivePolicy === 'force_compress_all'
+      ? rawLivePolicy
+      : 'smart_probe_all');
+  const activeTier: 'fast' | 'balanced' | 'ultra' =
+    effectiveCompressionLevel <= 5
+      ? 'fast'
+      : effectiveCompressionLevel <= 12
+        ? 'balanced'
+        : 'ultra';
   const allocatedWorkers = session.allocatedWorkers ?? liveProgress?.allocatedWorkers;
   const jobId = session.jobId && session.jobId !== 'single' ? session.jobId : liveProgress?.jobId;
 
@@ -272,6 +295,56 @@ const PackJobCard: React.FC<PackJobCardProps> = ({
       });
     } finally {
       setUpdatingPriority(false);
+    }
+  };
+
+  const handleChangeCompressionLevel = async (nextLevel: number, label: string) => {
+    if (!jobId) return;
+    setUpdatingCompression(true);
+    try {
+      await cloneboxApi.setJobCompression({ jobId, compressionLevel: nextLevel });
+      patchPackSession(jobId, { compressionLevel: nextLevel });
+      addToast({
+        title: isAr ? `تم التبديل مباشرة إلى ${label}` : `Switched live to ${label}`,
+        description: isAr
+          ? 'يسري على الكتل القادمة فوراً — الأرشيف يبقى سليماً 100%'
+          : 'Applies to upcoming blocks immediately — archive stays 100% valid',
+        variant: 'info',
+        durationMs: 3200,
+      });
+    } catch (err) {
+      addToast({
+        title: isAr ? 'تعذر تبديل مستوى الضغط' : 'Compression switch failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setUpdatingCompression(false);
+    }
+  };
+
+  const handleChangeCompressionPolicy = async (nextPolicy: CompressionPolicy) => {
+    if (!jobId || nextPolicy === effectiveCompressionPolicy) return;
+    setUpdatingCompression(true);
+    try {
+      await cloneboxApi.setJobCompression({ jobId, compressionPolicy: nextPolicy });
+      patchPackSession(jobId, { compressionPolicy: nextPolicy });
+      addToast({
+        title: isAr ? 'تم تحديث سياسة الضغط مباشرة' : 'Compression policy updated live',
+        description: isAr
+          ? 'يسري على الكتل القادمة فوراً — الأرشيف يبقى سليماً 100%'
+          : 'Applies to upcoming blocks immediately — archive stays 100% valid',
+        variant: 'info',
+        durationMs: 3200,
+      });
+    } catch (err) {
+      addToast({
+        title: isAr ? 'تعذر تحديث سياسة الضغط' : 'Policy update failed',
+        description: err instanceof Error ? err.message : String(err),
+        variant: 'danger',
+      });
+    } finally {
+      setUpdatingCompression(false);
     }
   };
 
@@ -729,6 +802,65 @@ const PackJobCard: React.FC<PackJobCardProps> = ({
         size="lg"
         animated={isRunning && !isPaused}
       />
+
+      {jobId && (
+        <div
+          data-testid={`live-compression-switcher-${jobId}`}
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--surface-border,#DDE7F3)] bg-[var(--background,#F3F7FC)]/60 dark:bg-slate-900/40 px-3 py-2"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[var(--color-muted,#475E7A)]">
+              <Zap className="w-3.5 h-3.5 text-[var(--color-primary,#00A0FF)]" />
+              <span>{isAr ? 'تبديل الضغط مباشرة:' : 'Live compression:'}</span>
+            </span>
+            <div className="inline-flex items-center rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] p-0.5 gap-0.5">
+              {(
+                [
+                  { tier: 'fast', level: 3, label: isAr ? 'سريع (L3)' : 'Fast (L3)' },
+                  { tier: 'balanced', level: 9, label: isAr ? 'متوازن (L9)' : 'Balanced (L9)' },
+                  { tier: 'ultra', level: 17, label: isAr ? 'فائق (L17)' : 'Ultra (L17)' },
+                ] as const
+              ).map((preset) => {
+                const isActive = activeTier === preset.tier;
+                return (
+                  <button
+                    key={preset.tier}
+                    type="button"
+                    disabled={updatingCompression}
+                    aria-pressed={isActive}
+                    onClick={() => void handleChangeCompressionLevel(preset.level, preset.label)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors disabled:opacity-60 ${
+                      isActive
+                        ? 'bg-[var(--color-primary,#00A0FF)] text-white shadow-sm'
+                        : 'text-[var(--color-title,#0E284D)] hover:bg-slate-200/60 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            <select
+              aria-label={isAr ? 'سياسة الضغط المباشرة' : 'Live compression policy'}
+              value={effectiveCompressionPolicy}
+              disabled={updatingCompression}
+              onChange={(e) =>
+                void handleChangeCompressionPolicy(e.target.value as CompressionPolicy)
+              }
+              className="h-7 rounded-lg border border-[var(--surface-border,#DDE7F3)] bg-[var(--surface-card,#FFFFFF)] px-2 text-[11px] font-bold text-[var(--color-title,#0E284D)]"
+            >
+              <option value="fast_skip">{isAr ? 'تخطي سريع' : 'Fast Skip'}</option>
+              <option value="smart_probe_all">{isAr ? 'فحص ذكي' : 'Smart Probe'}</option>
+              <option value="force_compress_all">{isAr ? 'ضغط الكل' : 'Compress All'}</option>
+            </select>
+          </div>
+          <span className="text-[10px] font-medium text-[var(--color-muted,#475E7A)]">
+            {isAr
+              ? 'التبديل فوري للكتل القادمة — الأرشيف يبقى سليماً 100%'
+              : 'Applies immediately to upcoming blocks — archive stays 100% valid'}
+          </span>
+        </div>
+      )}
 
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <MetricBox

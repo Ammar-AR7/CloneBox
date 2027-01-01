@@ -41,6 +41,7 @@ export interface PackJobSession {
   priority?: JobPriority;
   allocatedWorkers?: number;
   compressionPolicy?: CompressionPolicy;
+  compressionLevel?: number;
   computeBackend?: ComputeBackend;
   progress?: JobProgressEvent | null;
   packageName: string;
@@ -95,6 +96,12 @@ export function isCloneBoxJobBusy(state: {
 
 let activeUacResumeProvider: (() => Partial<UacResumeState>) | null = null;
 
+export interface PendingPackDrop {
+  appIds: string[];
+  extraPaths: string[];
+  nonce: number;
+}
+
 interface JobState {
   activeJob: JobProgressEvent | null;
   activeJobs: Record<string, JobProgressEvent>;
@@ -102,6 +109,8 @@ interface JobState {
   jobStartedAtMs: Record<string, number>;
   toasts: ToastItem[];
   pendingPackagePath: string | null;
+  pendingPackDrop: PendingPackDrop | null;
+  pendingExplorerHighlightId: string | null;
   isAdmin: boolean;
   packSession: PackJobSession | null;
   packSessions: Record<string, PackJobSession>;
@@ -121,6 +130,8 @@ interface JobState {
   dismissToast: (id: string) => void;
   clearToasts: () => void;
   setPendingPackagePath: (path: string | null) => void;
+  setPendingPackDrop: (drop: PendingPackDrop | null) => void;
+  setPendingExplorerHighlightId: (id: string | null) => void;
   setIsAdmin: (isAdmin: boolean) => void;
   setPackSession: (session: PackJobSession | null) => void;
   upsertPackSession: (jobId: string, session: PackJobSession) => void;
@@ -148,6 +159,8 @@ export const useJobStore = create<JobState>((set) => ({
   jobStartedAtMs: {},
   toasts: [],
   pendingPackagePath: null,
+  pendingPackDrop: null,
+  pendingExplorerHighlightId: null,
   isAdmin: false,
   packSession: null,
   packSessions: {},
@@ -209,6 +222,14 @@ export const useJobStore = create<JobState>((set) => ({
             ...(event.allocatedWorkers !== undefined
               ? { allocatedWorkers: event.allocatedWorkers }
               : {}),
+            ...(event.compressionLevel !== undefined
+              ? { compressionLevel: event.compressionLevel }
+              : {}),
+            ...(event.compressionPolicy === 'fast_skip' ||
+            event.compressionPolicy === 'smart_probe_all' ||
+            event.compressionPolicy === 'force_compress_all'
+              ? { compressionPolicy: event.compressionPolicy }
+              : {}),
             ...(event.cancelled && !existing.result
               ? { inProgress: false, paused: false }
               : {}),
@@ -261,6 +282,11 @@ export const useJobStore = create<JobState>((set) => ({
   clearToasts: () => set({ toasts: [] }),
 
   setPendingPackagePath: (pendingPackagePath) => set({ pendingPackagePath }),
+
+  setPendingPackDrop: (pendingPackDrop) => set({ pendingPackDrop }),
+
+  setPendingExplorerHighlightId: (pendingExplorerHighlightId) =>
+    set({ pendingExplorerHighlightId }),
 
   setIsAdmin: (isAdmin) => set({ isAdmin }),
 

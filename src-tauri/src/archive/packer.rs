@@ -348,7 +348,11 @@ impl<'a> StreamingProgressCtx<'a> {
                 priority: self.job_ctrl.map(|c| c.priority()),
                 allocated_workers: self.job_ctrl.map(|c| c.allocated_workers()),
                 compute_backend: self.compute_backend.clone(),
-                compression_policy: self.compression_policy.clone(),
+                compression_policy: self
+                    .job_ctrl
+                    .map(|c| c.compression_policy().as_str().to_string())
+                    .or_else(|| self.compression_policy.clone()),
+                compression_level: self.job_ctrl.map(|c| c.compression_level()),
                 package_name: self.package_name.clone(),
             },
         );
@@ -672,7 +676,14 @@ where
                     let sha_hex = format::sha256_hex(&task.raw_payload);
                     let mut reported_comp: usize = 0;
 
-                    let gpu_hint = if compression_policy != CompressionPolicy::ForceCompressAll
+                    let active_level = job_ctrl
+                        .map(|c| c.compression_level())
+                        .unwrap_or(compression_level);
+                    let active_policy = job_ctrl
+                        .map(|c| c.compression_policy())
+                        .unwrap_or(compression_policy);
+
+                    let gpu_hint = if active_policy != CompressionPolicy::ForceCompressAll
                         && compute_backend != ComputeBackend::Cpu
                         && task.raw_payload.len() >= compute::GPU_HISTOGRAM_MIN_BYTES
                     {
@@ -695,8 +706,8 @@ where
                     let comp_res = format::compress_payload_with_policy_and_progress(
                         &task.raw_payload,
                         task.path_hint.as_deref(),
-                        compression_level,
-                        compression_policy,
+                        active_level,
+                        active_policy,
                         gpu_hint,
                         &|| {
                             af.load(Ordering::SeqCst)
@@ -2771,6 +2782,7 @@ pub(crate) fn pack_bundle_with_control_and_limits(
                     allocated_workers: job_ctrl.map(|c| c.allocated_workers()),
                     compute_backend: Some(backend_label.clone()),
                     compression_policy: Some(config.compression_policy.as_str().to_string()),
+                    compression_level: Some(config.compression_level.clamp(1, 19)),
                     package_name: Some(config.package_name.clone()),
                 },
             );
@@ -2827,6 +2839,12 @@ pub(crate) fn pack_bundle_with_control_and_limits(
                 allocated_workers: job_ctrl.map(|c| c.allocated_workers()),
                 compute_backend: Some(backend_label.clone()),
                 compression_policy: Some(config.compression_policy.as_str().to_string()),
+                compression_level: Some(
+                    job_ctrl
+                        .map(|c| c.compression_level())
+                        .unwrap_or(config.compression_level)
+                        .clamp(1, 19),
+                ),
                 package_name: Some(config.package_name.clone()),
             },
         );
@@ -3256,7 +3274,17 @@ pub(crate) fn pack_bundle_with_control_and_limits(
                         priority: job_ctrl.map(|c| c.priority()),
                         allocated_workers: job_ctrl.map(|c| c.allocated_workers()),
                         compute_backend: Some(backend_label.clone()),
-                        compression_policy: Some(config.compression_policy.as_str().to_string()),
+                        compression_policy: Some(
+                            job_ctrl
+                                .map(|c| c.compression_policy().as_str().to_string())
+                                .unwrap_or_else(|| config.compression_policy.as_str().to_string()),
+                        ),
+                        compression_level: Some(
+                            job_ctrl
+                                .map(|c| c.compression_level())
+                                .unwrap_or(config.compression_level)
+                                .clamp(1, 19),
+                        ),
                         package_name: Some(config.package_name.clone()),
                     },
                 );
@@ -3342,7 +3370,7 @@ pub(crate) fn pack_bundle_with_control_and_limits(
                             eta_seconds: Some(1),
                             done: false,
                             cancelled: false,
-                            error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+                            error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
                         },
                     );
                 }
@@ -3437,7 +3465,7 @@ pub(crate) fn pack_bundle_with_control_and_limits(
                                 eta_seconds: Some(1),
                                 done: false,
                                 cancelled: false,
-                                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+                                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
                             },
                         );
                     }
@@ -3485,7 +3513,7 @@ pub(crate) fn pack_bundle_with_control_and_limits(
                 eta_seconds: Some(0),
                 done: true,
                 cancelled: false,
-                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
             },
         );
     }
@@ -3704,7 +3732,7 @@ pub(crate) fn convert_package_to_installer_folder_with_stub(
                             eta_seconds,
                             done: false,
                             cancelled: false,
-                            error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+                            error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
                         },
                     );
                 }
@@ -3768,7 +3796,7 @@ pub(crate) fn convert_package_to_installer_folder_with_stub(
                 eta_seconds: Some(0),
                 done: true,
                 cancelled: false,
-                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
             },
         );
     }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use tauri::Emitter;
 
@@ -23,6 +23,22 @@ impl CompressionPolicy {
             CompressionPolicy::FastSkip => "fast_skip",
             CompressionPolicy::SmartProbeAll => "smart_probe_all",
             CompressionPolicy::ForceCompressAll => "force_compress_all",
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            CompressionPolicy::FastSkip => 0,
+            CompressionPolicy::SmartProbeAll => 1,
+            CompressionPolicy::ForceCompressAll => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => CompressionPolicy::FastSkip,
+            2 => CompressionPolicy::ForceCompressAll,
+            _ => CompressionPolicy::SmartProbeAll,
         }
     }
 }
@@ -1151,6 +1167,34 @@ pub struct VaultPackageSummary {
     pub app_icons: Vec<Option<String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DroppedPathKind {
+    CloneboxPackage,
+    CloneboxInstallerFolder,
+    AppSource,
+    ExtraFolder,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedPathClassification {
+    pub original_path: String,
+    pub kind: DroppedPathKind,
+    pub resolved_path: String,
+    #[serde(default)]
+    pub vault_dir_to_register: Option<String>,
+    #[serde(default)]
+    pub existing_app_id: Option<String>,
+    #[serde(default)]
+    pub existing_app_name: Option<String>,
+    #[serde(default)]
+    pub probe_result: Option<CustomAppProbeResult>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityLogEntry {
@@ -1282,6 +1326,8 @@ pub struct JobProgressEvent {
     pub compute_backend: Option<String>,
     #[serde(default)]
     pub compression_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression_level: Option<i32>,
     #[serde(default)]
     pub package_name: Option<String>,
 }
@@ -1334,6 +1380,8 @@ pub struct JobControl {
     pause_state: Arc<(Mutex<bool>, Condvar)>,
     pub priority: Arc<AtomicU8>,
     pub allocated_workers: Arc<AtomicUsize>,
+    pub compression_level: Arc<AtomicI32>,
+    pub compression_policy: Arc<AtomicU8>,
     pub max_workers_cap: Option<usize>,
     pub output_path: Option<String>,
     pub output_drive: Option<String>,
@@ -1355,6 +1403,25 @@ impl JobControl {
 
     pub fn allocated_workers(&self) -> usize {
         self.allocated_workers.load(Ordering::Relaxed).max(1)
+    }
+
+    pub fn compression_level(&self) -> i32 {
+        self.compression_level.load(Ordering::Relaxed).clamp(1, 19)
+    }
+
+    pub fn compression_policy(&self) -> CompressionPolicy {
+        CompressionPolicy::from_u8(self.compression_policy.load(Ordering::Relaxed))
+    }
+
+    pub fn set_compression(&self, level: Option<i32>, policy: Option<CompressionPolicy>) {
+        if let Some(lvl) = level {
+            self.compression_level
+                .store(lvl.clamp(1, 19), Ordering::Release);
+        }
+        if let Some(pol) = policy {
+            self.compression_policy
+                .store(pol.as_u8(), Ordering::Release);
+        }
     }
 
     /// Blocks with zero CPU usage while the job is paused; returns `false` if cancelled.
@@ -1517,6 +1584,8 @@ impl JobRegistry {
             pause_state: Arc::new((Mutex::new(false), Condvar::new())),
             priority: Arc::new(AtomicU8::new(priority.as_u8())),
             allocated_workers: Arc::new(AtomicUsize::new(1)),
+            compression_level: Arc::new(AtomicI32::new(9)),
+            compression_policy: Arc::new(AtomicU8::new(CompressionPolicy::SmartProbeAll.as_u8())),
             max_workers_cap: max_workers_cap.filter(|&c| c > 0),
             output_drive: output_path.as_deref().and_then(extract_drive_prefix),
             output_path,
@@ -1578,6 +1647,21 @@ impl JobRegistry {
         if let Some(ctrl) = guard.get(job_id) {
             ctrl.priority.store(priority.as_u8(), Ordering::SeqCst);
             Self::rebalance_locked(&mut guard);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_compression(
+        &self,
+        job_id: &str,
+        level: Option<i32>,
+        policy: Option<CompressionPolicy>,
+    ) -> bool {
+        let guard = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctrl) = guard.get(job_id) {
+            ctrl.set_compression(level, policy);
             true
         } else {
             false
@@ -1757,5 +1841,37 @@ mod tests {
         reg.finish("pack-1");
         reg.finish("pack-2");
         assert_eq!(reg.active_count(), 0);
+    }
+
+    #[test]
+    fn job_registry_set_compression_updates_atomically_and_clamps() {
+        let reg = JobRegistry::new();
+        let ctrl = reg
+            .register_with_options(
+                "pack-live-comp",
+                "pack",
+                JobPriority::Normal,
+                None,
+                0,
+                None,
+            )
+            .expect("register job");
+        assert_eq!(ctrl.compression_level(), 9);
+        assert_eq!(ctrl.compression_policy(), CompressionPolicy::SmartProbeAll);
+
+        assert!(reg.set_compression("pack-live-comp", Some(99), Some(CompressionPolicy::FastSkip)));
+        assert_eq!(ctrl.compression_level(), 19);
+        assert_eq!(ctrl.compression_policy(), CompressionPolicy::FastSkip);
+
+        assert!(reg.set_compression("pack-live-comp", Some(0), None));
+        assert_eq!(ctrl.compression_level(), 1);
+        assert_eq!(ctrl.compression_policy(), CompressionPolicy::FastSkip);
+
+        assert!(reg.set_compression("pack-live-comp", None, Some(CompressionPolicy::ForceCompressAll)));
+        assert_eq!(ctrl.compression_level(), 1);
+        assert_eq!(ctrl.compression_policy(), CompressionPolicy::ForceCompressAll);
+
+        assert!(!reg.set_compression("missing-job", Some(3), Some(CompressionPolicy::FastSkip)));
+        reg.finish("pack-live-comp");
     }
 }

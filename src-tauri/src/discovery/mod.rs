@@ -9,7 +9,8 @@ pub mod store_apps;
 
 use crate::models::{
     AppCategory, AppFootprint, AppFootprintOverride, CatalogScanMeta, CatalogScanResult,
-    CustomAppEntry, CustomAppProbeResult, CustomDevStack, DevStack, InstalledApp,
+    CustomAppEntry, CustomAppProbeResult, CustomDevStack, DevStack, DroppedPathClassification,
+    DroppedPathKind, InstalledApp,
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -737,6 +738,281 @@ pub async fn save_app_path_override(
     .map_err(|e| format!("Failed to save app path override: {}", e))?
 }
 
+fn normalize_cmp_path(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').replace('/', "\\");
+    while s.ends_with('\\') && s.len() > 3 {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+fn find_matching_existing_app<'a>(
+    candidate_path: &Path,
+    existing_apps: &'a [InstalledApp],
+) -> Option<&'a InstalledApp> {
+    let raw_norm = normalize_cmp_path(&candidate_path.to_string_lossy());
+    let root_norm = if candidate_path.is_file() {
+        normalize_cmp_path(
+            &footprint::resolve_install_root_from_exe(candidate_path).to_string_lossy(),
+        )
+    } else {
+        raw_norm.clone()
+    };
+
+    if raw_norm.is_empty() && root_norm.is_empty() {
+        return None;
+    }
+
+    existing_apps.iter().find(|app| {
+        if let Some(ref exe) = app.executable_path {
+            let exe_norm = normalize_cmp_path(exe);
+            if !exe_norm.is_empty() && exe_norm == raw_norm {
+                return true;
+            }
+        }
+        let loc_norm = normalize_cmp_path(&app.install_location);
+        !loc_norm.is_empty() && (loc_norm == raw_norm || loc_norm == root_norm)
+    })
+}
+
+fn is_valid_clonebox_archive_file(path: &Path) -> bool {
+    let Ok((mut reader, _, _)) = crate::archive::sfx::open_package_reader(path) else {
+        return false;
+    };
+    crate::archive::format::read_archive_metadata(&mut reader).is_ok()
+}
+
+/// Classifies a single dropped path without copying any file contents.
+/// Checks CloneBox packages/SFX/installer folders first (header/trailer only),
+/// then checks existing Explorer catalog matches, then runs footprint probing.
+pub fn classify_dropped_path_sync(
+    raw_path: &str,
+    existing_apps: &[InstalledApp],
+) -> DroppedPathClassification {
+    let trimmed = raw_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return DroppedPathClassification {
+            original_path: raw_path.to_string(),
+            kind: DroppedPathKind::Unsupported,
+            resolved_path: String::new(),
+            vault_dir_to_register: None,
+            existing_app_id: None,
+            existing_app_name: None,
+            probe_result: None,
+            reason: Some("Path is empty.".to_string()),
+        };
+    }
+
+    let path = Path::new(trimmed);
+    if !path.exists() {
+        return DroppedPathClassification {
+            original_path: trimmed.to_string(),
+            kind: DroppedPathKind::Unsupported,
+            resolved_path: trimmed.to_string(),
+            vault_dir_to_register: None,
+            existing_app_id: None,
+            existing_app_name: None,
+            probe_result: None,
+            reason: Some(format!("Path does not exist: {}", trimmed)),
+        };
+    }
+
+    // Priority 1: CloneBox package / standalone SFX / companion Setup.exe / installer folder
+    if path.is_file() {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if ext == "clonebox" {
+            if is_valid_clonebox_archive_file(path) {
+                let vault_dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_string_lossy().to_string());
+                return DroppedPathClassification {
+                    original_path: trimmed.to_string(),
+                    kind: DroppedPathKind::CloneboxPackage,
+                    resolved_path: path.to_string_lossy().to_string(),
+                    vault_dir_to_register: vault_dir,
+                    existing_app_id: None,
+                    existing_app_name: None,
+                    probe_result: None,
+                    reason: None,
+                };
+            }
+            return DroppedPathClassification {
+                original_path: trimmed.to_string(),
+                kind: DroppedPathKind::Unsupported,
+                resolved_path: trimmed.to_string(),
+                vault_dir_to_register: None,
+                existing_app_id: None,
+                existing_app_name: None,
+                probe_result: None,
+                reason: Some("Invalid or corrupted .clonebox archive header.".to_string()),
+            };
+        }
+
+        if ext == "exe" {
+            if crate::archive::sfx::is_sfx_executable(path) {
+                let vault_dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_string_lossy().to_string());
+                return DroppedPathClassification {
+                    original_path: trimmed.to_string(),
+                    kind: DroppedPathKind::CloneboxPackage,
+                    resolved_path: path.to_string_lossy().to_string(),
+                    vault_dir_to_register: vault_dir,
+                    existing_app_id: None,
+                    existing_app_name: None,
+                    probe_result: None,
+                    reason: None,
+                };
+            }
+            if let Some(companion) = crate::archive::sfx::find_companion_clonebox(path) {
+                if is_valid_clonebox_archive_file(&companion) {
+                    let vault_dir = companion
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_string_lossy().to_string());
+                    return DroppedPathClassification {
+                        original_path: trimmed.to_string(),
+                        kind: DroppedPathKind::CloneboxPackage,
+                        resolved_path: companion.to_string_lossy().to_string(),
+                        vault_dir_to_register: vault_dir,
+                        existing_app_id: None,
+                        existing_app_name: None,
+                        probe_result: None,
+                        reason: None,
+                    };
+                }
+            }
+        }
+    } else if path.is_dir() {
+        let mut found_cbx = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                let cand = entry.path();
+                if cand.is_file()
+                    && cand
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("clonebox"))
+                    && is_valid_clonebox_archive_file(&cand)
+                {
+                    found_cbx.push(cand);
+                }
+            }
+        }
+        if !found_cbx.is_empty() {
+            found_cbx.sort();
+            return DroppedPathClassification {
+                original_path: trimmed.to_string(),
+                kind: DroppedPathKind::CloneboxInstallerFolder,
+                resolved_path: found_cbx[0].to_string_lossy().to_string(),
+                vault_dir_to_register: Some(path.to_string_lossy().to_string()),
+                existing_app_id: None,
+                existing_app_name: None,
+                probe_result: None,
+                reason: None,
+            };
+        }
+    }
+
+    // Priority 2: Match existing Explorer catalog entry directly
+    if let Some(existing) = find_matching_existing_app(path, existing_apps) {
+        return DroppedPathClassification {
+            original_path: trimmed.to_string(),
+            kind: DroppedPathKind::AppSource,
+            resolved_path: trimmed.to_string(),
+            vault_dir_to_register: None,
+            existing_app_id: Some(existing.id.clone()),
+            existing_app_name: Some(existing.name.clone()),
+            probe_result: None,
+            reason: None,
+        };
+    }
+
+    // Priority 3: Run footprint probe for .exe or app/game folder
+    match footprint::probe_custom_app_source_sync(trimmed) {
+        Ok(probe) => {
+            let probe_loc = Path::new(&probe.suggested_app.install_location);
+            let matched = find_matching_existing_app(probe_loc, existing_apps);
+            DroppedPathClassification {
+                original_path: trimmed.to_string(),
+                kind: DroppedPathKind::AppSource,
+                resolved_path: probe.suggested_app.install_location.clone(),
+                vault_dir_to_register: None,
+                existing_app_id: matched.map(|a| a.id.clone()),
+                existing_app_name: matched.map(|a| a.name.clone()),
+                probe_result: if matched.is_some() { None } else { Some(probe) },
+                reason: None,
+            }
+        }
+        Err(err) => {
+            if path.is_dir() {
+                DroppedPathClassification {
+                    original_path: trimmed.to_string(),
+                    kind: DroppedPathKind::ExtraFolder,
+                    resolved_path: trimmed.to_string(),
+                    vault_dir_to_register: None,
+                    existing_app_id: None,
+                    existing_app_name: None,
+                    probe_result: None,
+                    reason: Some(err),
+                }
+            } else {
+                DroppedPathClassification {
+                    original_path: trimmed.to_string(),
+                    kind: DroppedPathKind::Unsupported,
+                    resolved_path: trimmed.to_string(),
+                    vault_dir_to_register: None,
+                    existing_app_id: None,
+                    existing_app_name: None,
+                    probe_result: None,
+                    reason: Some(err),
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn classify_dropped_paths(
+    paths: Vec<String>,
+) -> Result<Vec<DroppedPathClassification>, String> {
+    const MAX_DROPPED_PATHS: usize = 10;
+    let mut seen = HashSet::new();
+    let mut capped = Vec::new();
+    for raw in paths {
+        let trimmed = raw.trim().trim_matches('"').to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(normalize_cmp_path(&trimmed)) {
+            capped.push(trimmed);
+            if capped.len() >= MAX_DROPPED_PATHS {
+                break;
+            }
+        }
+    }
+    if capped.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let existing_apps = scan_installed_apps_sync();
+        Ok(capped
+            .iter()
+            .map(|p| classify_dropped_path_sync(p, &existing_apps))
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("Failed to classify dropped paths: {}", e))?
+}
+
 #[tauri::command]
 pub async fn measure_path_size(path: String) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -763,5 +1039,149 @@ mod tests {
             assert!(second.meta.from_cache);
             assert_eq!(first.apps.len(), second.apps.len());
         }
+    }
+
+    #[test]
+    fn classify_dropped_path_handles_packages_apps_existing_folders_and_missing() {
+        let root = std::env::temp_dir().join(format!("cbx_drop_test_{}", uuid::Uuid::new_v4()));
+        let inst_folder = root.join("MyInstaller");
+        let app_folder = root.join("MyPortableApp");
+        let plain_folder = root.join("PlainData");
+        let payload_src = root.join("payload_src");
+        std::fs::create_dir_all(&inst_folder).unwrap();
+        std::fs::create_dir_all(&app_folder).unwrap();
+        std::fs::create_dir_all(&plain_folder).unwrap();
+        std::fs::create_dir_all(&payload_src).unwrap();
+
+        // Create a real minimal .clonebox inside inst_folder
+        std::fs::write(payload_src.join("data.txt"), b"hello drop").unwrap();
+        let pkg_path = inst_folder.join("MyInstaller.clonebox");
+        let fp = AppFootprint {
+            app_id: "drop_demo".to_string(),
+            app_name: "Drop Demo".to_string(),
+            version: Some("1.0.0".to_string()),
+            icon_base64: None,
+            install_location: Some(payload_src.to_string_lossy().to_string()),
+            runtime_size_bytes: 10,
+            memory_items: Vec::new(),
+            cache_paths: Vec::new(),
+            registry_keys: Vec::new(),
+            shortcuts: Vec::new(),
+            env_vars: Vec::new(),
+            linked_app_ids: Vec::new(),
+            total_size_bytes: 10,
+            relocation_items: Vec::new(),
+            portability: None,
+        };
+        let cfg = crate::models::PackConfig {
+            package_name: "MyInstaller".to_string(),
+            output_path: pkg_path.to_string_lossy().to_string(),
+            app_ids: vec!["drop_demo".to_string()],
+            extra_paths: Vec::new(),
+            extra_registry_keys: Vec::new(),
+            extra_env_vars: Vec::new(),
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 3,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: Vec::new(),
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            turbo_mode: false,
+            create_system_restore_point: false,
+            sfx_icon_base64: None,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
+            compression_policy: crate::models::CompressionPolicy::FastSkip,
+            compute_backend: crate::models::ComputeBackend::Cpu,
+            priority: crate::models::JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
+        };
+        crate::archive::pack_bundle_sync(&cfg, &[fp], None, None).expect("pack drop test bundle");
+
+        // Companion Setup.exe next to .clonebox
+        let setup_exe = inst_folder.join("MyInstaller-Setup.exe");
+        std::fs::write(&setup_exe, b"MZ-setup-stub").unwrap();
+
+        // Synthetic portable app folder containing an .exe
+        let app_exe = app_folder.join("Tool.exe");
+        std::fs::write(&app_exe, b"MZ-fake-app").unwrap();
+
+        // Plain data folder with no .exe
+        std::fs::write(plain_folder.join("notes.txt"), b"just text").unwrap();
+
+        // 1) .clonebox file
+        let c1 = classify_dropped_path_sync(&pkg_path.to_string_lossy(), &[]);
+        assert_eq!(c1.kind, DroppedPathKind::CloneboxPackage);
+        assert_eq!(c1.resolved_path, pkg_path.to_string_lossy());
+        assert_eq!(
+            c1.vault_dir_to_register.as_deref(),
+            Some(inst_folder.to_string_lossy().as_ref())
+        );
+
+        // 2) Companion Setup.exe resolves to .clonebox
+        let c2 = classify_dropped_path_sync(&setup_exe.to_string_lossy(), &[]);
+        assert_eq!(c2.kind, DroppedPathKind::CloneboxPackage);
+        assert_eq!(c2.resolved_path, pkg_path.to_string_lossy());
+
+        // 3) Installer folder registers folder itself
+        let c3 = classify_dropped_path_sync(&inst_folder.to_string_lossy(), &[]);
+        assert_eq!(c3.kind, DroppedPathKind::CloneboxInstallerFolder);
+        assert_eq!(c3.resolved_path, pkg_path.to_string_lossy());
+        assert_eq!(
+            c3.vault_dir_to_register.as_deref(),
+            Some(inst_folder.to_string_lossy().as_ref())
+        );
+
+        // 4) New portable app folder probes cleanly
+        let c4 = classify_dropped_path_sync(&app_folder.to_string_lossy(), &[]);
+        assert_eq!(c4.kind, DroppedPathKind::AppSource);
+        assert!(c4.probe_result.is_some());
+        assert!(c4.existing_app_id.is_none());
+
+        // 5) Existing catalog app matches without re-probing
+        let existing_app = InstalledApp {
+            id: "existing_tool".to_string(),
+            name: "Existing Tool".to_string(),
+            version: "1.0".to_string(),
+            publisher: "Acme".to_string(),
+            install_location: app_folder.to_string_lossy().to_string(),
+            display_icon: app_exe.to_string_lossy().to_string(),
+            icon_base64: None,
+            uninstall_string: None,
+            estimated_size_bytes: 11,
+            install_date: None,
+            category: AppCategory::Portable,
+            registry_key: None,
+            linked_app_ids: Vec::new(),
+            recipe_id: None,
+            app_group: "apps".to_string(),
+            is_running: false,
+            is_custom: true,
+            executable_path: Some(app_exe.to_string_lossy().to_string()),
+            protection: None,
+            browser_family: None,
+        };
+        let c5 = classify_dropped_path_sync(&app_exe.to_string_lossy(), &[existing_app]);
+        assert_eq!(c5.kind, DroppedPathKind::AppSource);
+        assert_eq!(c5.existing_app_id.as_deref(), Some("existing_tool"));
+        assert!(c5.probe_result.is_none());
+
+        // 6) Plain folder without .exe -> ExtraFolder
+        let c6 = classify_dropped_path_sync(&plain_folder.to_string_lossy(), &[]);
+        assert_eq!(c6.kind, DroppedPathKind::ExtraFolder);
+
+        // 7) Non-existent path -> Unsupported
+        let missing = root.join("does_not_exist.exe");
+        let c7 = classify_dropped_path_sync(&missing.to_string_lossy(), &[]);
+        assert_eq!(c7.kind, DroppedPathKind::Unsupported);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

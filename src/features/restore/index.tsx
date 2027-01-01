@@ -563,9 +563,9 @@ export const RestoreWizardView: React.FC<RestoreWizardViewProps> = ({
     loadAndInspectPackage,
   ]);
 
-  // Listen to Tauri native drag-drop events when available
+  // Listen to Tauri native drag-drop events in standalone SFX mode (normal app uses GlobalDropController)
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || !standaloneSfxMode) return;
     let unlisten: (() => void) | undefined;
     let active = true;
 

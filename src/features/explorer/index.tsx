@@ -67,6 +67,8 @@ export const ExplorerPage: React.FC = () => {
 
   const pendingUacResume = useJobStore((s) => s.pendingUacResume);
   const setPendingUacResume = useJobStore((s) => s.setPendingUacResume);
+  const pendingExplorerHighlightId = useJobStore((s) => s.pendingExplorerHighlightId);
+  const setPendingExplorerHighlightId = useJobStore((s) => s.setPendingExplorerHighlightId);
   const [activeTab, setActiveTab] = useState<ExplorerTab>('apps');
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
@@ -91,6 +93,19 @@ export const ExplorerPage: React.FC = () => {
     setSortOption(resume.sortOption ?? 'size_desc');
     setSelectedIds(new Set(resume.selectedIds ?? []));
   }, [pendingUacResume, setPendingUacResume]);
+
+  // Select/highlight newly dropped app in Explorer
+  useEffect(() => {
+    if (!pendingExplorerHighlightId) return;
+    const id = pendingExplorerHighlightId;
+    setPendingExplorerHighlightId?.(null);
+    setActiveTab('apps');
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, [pendingExplorerHighlightId, setPendingExplorerHighlightId]);
 
   // Register live Explorer state so top-bar Admin elevation preserves tabs, filters & selection
   useEffect(() => {

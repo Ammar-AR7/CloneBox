@@ -689,6 +689,46 @@ pub async fn get_app_settings(_app: tauri::AppHandle) -> Result<AppSettings, Str
         .map_err(|e| format!("Failed to load app settings: {}", e))
 }
 
+pub fn register_vault_dir_in_settings_path(
+    dir_path: &str,
+    settings_path: &Path,
+) -> Result<AppSettings, String> {
+    let trimmed = dir_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err("Vault directory path cannot be empty.".to_string());
+    }
+    let dir = Path::new(trimmed);
+    if !dir.is_dir() {
+        return Err(format!("Vault directory does not exist: {}", trimmed));
+    }
+
+    let mut settings = load_settings_from_path(settings_path);
+    let target_key = normalize_path_key(dir);
+    let primary_key = normalize_path_key(Path::new(&settings.vault_dir));
+    let already_exists = target_key == primary_key
+        || settings
+            .extra_vault_dirs
+            .iter()
+            .any(|d| normalize_path_key(Path::new(d)) == target_key);
+    if !already_exists {
+        settings.extra_vault_dirs.push(trimmed.to_string());
+        return save_settings_to_path(&settings, settings_path);
+    }
+    Ok(settings)
+}
+
+pub fn register_vault_dir_sync(dir_path: &str) -> Result<AppSettings, String> {
+    let settings_path = get_settings_path_in_dir(&get_clonebox_data_dir());
+    register_vault_dir_in_settings_path(dir_path, &settings_path)
+}
+
+#[tauri::command]
+pub async fn register_vault_dir(dir_path: String) -> Result<AppSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || register_vault_dir_sync(&dir_path))
+        .await
+        .map_err(|e| format!("Failed to register vault directory: {}", e))?
+}
+
 #[tauri::command]
 pub async fn save_app_settings(
     _app: tauri::AppHandle,
@@ -1093,6 +1133,45 @@ mod tests {
         assert!(summaries[0].has_sfx_sibling);
         assert!(!summaries[0].is_standalone_sfx);
         assert!(!summaries[0].oversize_sfx);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn register_vault_dir_deduplicates_primary_and_extra_dirs() {
+        let root = make_temp_dir("register_vault_dir");
+        let primary = root.join("PrimaryVault");
+        let extra = root.join("ExtraVault");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        let settings_path = root.join("settings.json");
+
+        let mut initial = AppSettings::default();
+        initial.vault_dir = primary.to_string_lossy().to_string();
+        initial.extra_vault_dirs.clear();
+        save_settings_to_path(&initial, &settings_path).expect("save initial");
+
+        // Registering primary vault should not duplicate it into extra_vault_dirs
+        let s1 = register_vault_dir_in_settings_path(&primary.to_string_lossy(), &settings_path)
+            .expect("register primary");
+        assert!(s1.extra_vault_dirs.is_empty());
+
+        // Registering extra vault twice (different case/slash) keeps exactly one entry
+        let s2 = register_vault_dir_in_settings_path(&extra.to_string_lossy(), &settings_path)
+            .expect("register extra 1");
+        assert_eq!(s2.extra_vault_dirs.len(), 1);
+
+        let extra_alt = format!("{}/", extra.to_string_lossy().replace('\\', "/").to_uppercase());
+        let s3 = register_vault_dir_in_settings_path(&extra_alt, &settings_path)
+            .expect("register extra 2");
+        assert_eq!(s3.extra_vault_dirs.len(), 1);
+
+        // Non-existent dir is rejected
+        assert!(register_vault_dir_in_settings_path(
+            &root.join("missing").to_string_lossy(),
+            &settings_path
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

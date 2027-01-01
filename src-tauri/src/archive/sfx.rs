@@ -489,7 +489,7 @@ pub fn export_sfx_exe_with_stub_and_icon(
                         eta_seconds: None,
                         done: false,
                         cancelled: false,
-                        error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+                        error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
                     },
                 );
             }
@@ -524,7 +524,7 @@ pub fn export_sfx_exe_with_stub_and_icon(
                     eta_seconds: None,
                     done: true,
                     cancelled,
-                    error: Some(err.clone()), paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+                    error: Some(err.clone()), paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
                 },
             );
         }
@@ -561,7 +561,7 @@ pub fn export_sfx_exe_with_stub_and_icon(
                 eta_seconds: Some(0),
                 done: true,
                 cancelled: false,
-                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, package_name: None,
+                error: None, paused: false, priority: None, allocated_workers: None, compute_backend: None, compression_policy: None, compression_level: None, package_name: None,
             },
         );
     }

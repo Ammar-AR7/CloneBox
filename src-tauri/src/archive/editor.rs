@@ -124,6 +124,7 @@ fn emit_edit_progress(
             allocated_workers: None,
             compute_backend: None,
             compression_policy: None,
+            compression_level: None,
             package_name: None,
         },
     );

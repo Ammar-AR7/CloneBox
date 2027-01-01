@@ -72,6 +72,8 @@ export const PackPage: React.FC = () => {
 
   const pendingUacResume = useJobStore((s) => s.pendingUacResume);
   const setPendingUacResume = useJobStore((s) => s.setPendingUacResume);
+  const pendingPackDrop = useJobStore((s) => s.pendingPackDrop);
+  const setPendingPackDrop = useJobStore((s) => s.setPendingPackDrop);
 
   const [initialHandoff] = useState(() => peekPackHandoff());
 
@@ -928,6 +930,7 @@ export const PackPage: React.FC = () => {
       paused: false,
       priority: jobPriority,
       compressionPolicy,
+      compressionLevel,
       computeBackend,
       packageName: config.packageName,
       outputPath: config.outputPath,
@@ -969,6 +972,7 @@ export const PackPage: React.FC = () => {
           paused: false,
           priority: jobPriority,
           compressionPolicy,
+          compressionLevel,
           computeBackend,
           packageName: config.packageName,
           outputPath: res.packagePath || config.outputPath,
@@ -1001,6 +1005,7 @@ export const PackPage: React.FC = () => {
           paused: false,
           priority: jobPriority,
           compressionPolicy,
+          compressionLevel,
           computeBackend,
           packageName: config.packageName,
           outputPath: config.outputPath,
@@ -1053,6 +1058,40 @@ export const PackPage: React.FC = () => {
     setCurrentStep(1);
     setHandoffMode('full');
   };
+
+  // Consume drag-and-drop apps/folders routed into Pack Wizard (including parallel pack when on Step 4)
+  useEffect(() => {
+    if (!pendingPackDrop) return;
+    const drop = pendingPackDrop;
+    setPendingPackDrop?.(null);
+    if (drop.appIds.length === 0 && drop.extraPaths.length === 0) return;
+
+    if (currentStep === 4) {
+      userStartedNewParallelWizardRef.current = true;
+      userEditedNameRef.current = false;
+      userEditedPathRef.current = false;
+      setSelectedAppIds(Array.from(new Set(drop.appIds)));
+      setExtraPaths(Array.from(new Set(drop.extraPaths)));
+      setExtraRegistryKeys([]);
+      setExtraEnvVars([]);
+      setSelectedMemorySubkeys({});
+      setAppLayerSelections({});
+      setLocalProgress(null);
+      setPackageName('clonebox-bundle');
+      setOutputPath(
+        vaultDir ? joinWindowsPath(vaultDir, 'clonebox-bundle.clonebox') : 'clonebox-bundle.clonebox'
+      );
+      setCurrentStep(1);
+      setHandoffMode('full');
+    } else {
+      if (drop.appIds.length > 0) {
+        setSelectedAppIds((prev) => Array.from(new Set([...prev, ...drop.appIds])));
+      }
+      if (drop.extraPaths.length > 0) {
+        setExtraPaths((prev) => Array.from(new Set([...prev, ...drop.extraPaths])));
+      }
+    }
+  }, [pendingPackDrop, setPendingPackDrop, currentStep, vaultDir]);
 
   return (
     <div className="space-y-4 pb-8 min-w-0">
