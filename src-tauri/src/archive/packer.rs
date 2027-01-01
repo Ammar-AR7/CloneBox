@@ -15,7 +15,7 @@ use crate::discovery::registry::{export_registry_subtree, read_env_vars, Registr
 use crate::models::{
     emit_job_progress, AppFootprint, CompressionPolicy, ComputeBackend, EnvVarEntry, HeavyDirInfo,
     JobControl, JobProgressEvent, MemorySubItem, PackConfig, PackOutputMode, PackResult,
-    PackageAppSummary, PackageManifest, ShortcutEntry,
+    PackageAppSummary, PackageManifest, PostPackCleanupMode, PostPackCleanupReport, ShortcutEntry,
 };
 use glob::Pattern;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1076,7 +1076,13 @@ pub fn estimate_required_pack_output_bytes(
             .max(1024.0) as u64
     };
     let overhead = (est_payload / 100).clamp(64 * 1024, 4 * 1024 * 1024);
-    let archive_est = est_payload.saturating_add(overhead);
+    let archive_est = if estimated_raw_bytes > 0 {
+        est_payload
+            .saturating_add(overhead)
+            .min(estimated_raw_bytes.max(64 * 1024))
+    } else {
+        est_payload.saturating_add(overhead)
+    };
     match output_mode {
         PackOutputMode::CloneboxOnly => archive_est,
         PackOutputMode::ExeOnly | PackOutputMode::InstallerFolder => {
@@ -3522,6 +3528,20 @@ pub(crate) fn pack_bundle_with_control_and_limits(
         .into_inner()
         .unwrap_or_else(|p| p.into_inner());
 
+    let cleanup_report = if config.post_pack_cleanup_mode != PostPackCleanupMode::None {
+        Some(execute_verified_post_pack_cleanup(
+            config,
+            &effective_footprints,
+            &primary_package_path,
+            installer_dir_path.as_deref(),
+            &skipped_locked_files,
+            app,
+            job_id,
+        ))
+    } else {
+        None
+    };
+
     let _ = &installer_stem;
     Ok(PackResult {
         package_path: primary_package_path,
@@ -3537,7 +3557,435 @@ pub(crate) fn pack_bundle_with_control_and_limits(
         skipped_locked_files,
         installer_dir_path,
         oversize_sfx_rerouted,
+        cleanup_report,
     })
+}
+
+fn norm_cleanup_cmp(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn is_safe_cleanup_path(path: &Path, protected_outputs: &[PathBuf]) -> bool {
+    let raw = norm_cleanup_cmp(path);
+    if raw.len() <= 3 {
+        // Refuses drive roots like "c:" / "d:\"
+        return false;
+    }
+    // Never delete anything that equals or contains a newly produced archive/SFX/folder
+    for out in protected_outputs {
+        let out_norm = norm_cleanup_cmp(out);
+        if out_norm.is_empty() {
+            continue;
+        }
+        if raw == out_norm || out_norm.starts_with(&format!("{}\\", raw)) {
+            return false;
+        }
+    }
+    let blocked_exact: Vec<String> = [
+        std::env::var("SystemRoot").ok(),
+        std::env::var("WINDIR").ok(),
+        std::env::var("ProgramFiles").ok(),
+        std::env::var("ProgramFiles(x86)").ok(),
+        std::env::var("ProgramData").ok(),
+        std::env::var("USERPROFILE").ok(),
+        std::env::var("APPDATA").ok(),
+        std::env::var("LOCALAPPDATA").ok(),
+        std::env::var("TEMP").ok(),
+        std::env::var("TMP").ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|v| v.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase())
+    .collect();
+    if blocked_exact.iter().any(|b| !b.is_empty() && raw == *b) {
+        return false;
+    }
+    // Refuse top-level system directories (e.g., C:\Windows, C:\Users, C:\Program Files)
+    if let Some(rest) = raw.get(3..) {
+        let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return false;
+        }
+        let first = parts[0];
+        if parts.len() == 1
+            && matches!(
+                first,
+                "windows"
+                    | "users"
+                    | "program files"
+                    | "program files (x86)"
+                    | "programdata"
+                    | "system volume information"
+                    | "$recycle.bin"
+            )
+        {
+            return false;
+        }
+        if first == "windows" {
+            return false;
+        }
+    }
+    true
+}
+
+fn compute_cleanup_path_bytes(path: &Path) -> u64 {
+    let Ok(md) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if md.file_type().is_file() {
+        return md.len();
+    }
+    if md.file_type().is_symlink() {
+        return 0;
+    }
+    let mut total = 0u64;
+    for entry in walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if entry.file_type().is_file() {
+            if let Ok(m) = entry.metadata() {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+fn is_safe_cleanup_registry_key(raw_key: &str) -> bool {
+    let k = raw_key
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_uppercase();
+    let (hive, rest) = if let Some(r) = k.strip_prefix("HKEY_CURRENT_USER\\").or_else(|| k.strip_prefix("HKCU\\")) {
+        ("HKCU", r)
+    } else if let Some(r) = k.strip_prefix("HKEY_LOCAL_MACHINE\\").or_else(|| k.strip_prefix("HKLM\\")) {
+        ("HKLM", r)
+    } else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    // Never remove broad OS/Microsoft/Uninstall container keys
+    let joined = parts.join("\\");
+    if hive == "HKLM"
+        && (joined.starts_with("SYSTEM\\")
+            || joined.starts_with("HARDWARE\\")
+            || joined.starts_with("SECURITY\\")
+            || joined.starts_with("SAM\\")
+            || joined == "SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\UNINSTALL"
+            || joined == "SOFTWARE\\WOW6432NODE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\UNINSTALL")
+    {
+        return false;
+    }
+    if joined.starts_with("SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\RUN") {
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn delete_registry_key_tree_safe(raw_key: &str) -> Result<bool, String> {
+    use winreg::enums::*;
+    use winreg::RegKey;
+    let trimmed = raw_key.trim().replace('/', "\\");
+    let (root, sub) = if let Some(r) = trimmed
+        .strip_prefix("HKEY_CURRENT_USER\\")
+        .or_else(|| trimmed.strip_prefix("HKCU\\"))
+    {
+        (RegKey::predef(HKEY_CURRENT_USER), r)
+    } else if let Some(r) = trimmed
+        .strip_prefix("HKEY_LOCAL_MACHINE\\")
+        .or_else(|| trimmed.strip_prefix("HKLM\\"))
+    {
+        (RegKey::predef(HKEY_LOCAL_MACHINE), r)
+    } else {
+        return Err("Unsupported registry hive".to_string());
+    };
+    match root.delete_subkey_all(sub) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn delete_registry_key_tree_safe(_raw_key: &str) -> Result<bool, String> {
+    Ok(false)
+}
+
+fn execute_verified_post_pack_cleanup(
+    config: &PackConfig,
+    footprints: &[AppFootprint],
+    primary_package_path: &str,
+    installer_dir_path: Option<&str>,
+    skipped_locked_files: &[String],
+    app: Option<&tauri::AppHandle>,
+    job_id: &str,
+) -> PostPackCleanupReport {
+    let mode = config.post_pack_cleanup_mode;
+    let mut report = PostPackCleanupReport {
+        mode,
+        ..Default::default()
+    };
+
+    // Gate 1: Never delete source if any file was locked/skipped during packing
+    if !skipped_locked_files.is_empty() {
+        report.error = Some(format!(
+            "Source cleanup aborted: {} file(s) were locked/skipped during packing.",
+            skipped_locked_files.len()
+        ));
+        return report;
+    }
+
+    // Gate 2: Full BLAKE3 integrity verification of the produced archive/SFX
+    if let Some(handle) = app {
+        emit_job_progress(
+            handle,
+            JobProgressEvent {
+                job_id: job_id.to_string(),
+                job_type: "pack".to_string(),
+                stage: "Verifying archive integrity (BLAKE3) before source cleanup".to_string(),
+                current_block: None,
+                current_item: Some(primary_package_path.to_string()),
+                percent: 98.0,
+                processed_bytes: 0,
+                compressed_bytes: None,
+                total_bytes: 0,
+                speed_mbps: 0.0,
+                compression_ratio: None,
+                eta_seconds: None,
+                done: false,
+                cancelled: false,
+                error: None,
+                paused: false,
+                priority: None,
+                allocated_workers: None,
+                compute_backend: None,
+                compression_policy: None,
+                compression_level: None,
+                package_name: Some(config.package_name.clone()),
+            },
+        );
+    }
+
+    match super::verifier::verify_package_integrity_sync(
+        primary_package_path,
+        config.password.as_deref(),
+        None,
+        None,
+    ) {
+        Ok(res) if res.valid => {
+            report.verified_before_delete = true;
+        }
+        Ok(res) => {
+            report.error = Some(format!(
+                "Source cleanup aborted: archive integrity verification failed ({} corrupted block(s)).",
+                res.failed_blocks.len()
+            ));
+            return report;
+        }
+        Err(e) => {
+            report.error = Some(format!(
+                "Source cleanup aborted: archive verification error ({}).",
+                e
+            ));
+            return report;
+        }
+    }
+
+    // Gate 3: Scoped & protected deletion
+    if let Some(handle) = app {
+        emit_job_progress(
+            handle,
+            JobProgressEvent {
+                job_id: job_id.to_string(),
+                job_type: "pack".to_string(),
+                stage: "Cleaning up original source files".to_string(),
+                current_block: None,
+                current_item: None,
+                percent: 99.0,
+                processed_bytes: 0,
+                compressed_bytes: None,
+                total_bytes: 0,
+                speed_mbps: 0.0,
+                compression_ratio: None,
+                eta_seconds: None,
+                done: false,
+                cancelled: false,
+                error: None,
+                paused: false,
+                priority: None,
+                allocated_workers: None,
+                compute_backend: None,
+                compression_policy: None,
+                compression_level: None,
+                package_name: Some(config.package_name.clone()),
+            },
+        );
+    }
+
+    let mut protected_outputs: Vec<PathBuf> = vec![PathBuf::from(primary_package_path)];
+    if let Some(dir) = installer_dir_path {
+        protected_outputs.push(PathBuf::from(dir));
+    }
+    protected_outputs.push(PathBuf::from(&config.output_path));
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut reg_candidates: Vec<String> = Vec::new();
+
+    for fp in footprints {
+        let (app_inc_rt, app_inc_cache, app_inc_reg, _, selected_subs) =
+            resolve_pack_app_layers(config, &fp.app_id);
+
+        match mode {
+            PostPackCleanupMode::None => {}
+            PostPackCleanupMode::RuntimeOnly => {
+                if app_inc_rt {
+                    if let Some(ref loc) = fp.install_location {
+                        if !loc.trim().is_empty() {
+                            candidates.push(PathBuf::from(loc));
+                        }
+                    }
+                }
+            }
+            PostPackCleanupMode::PackedOnly => {
+                if app_inc_rt {
+                    if let Some(ref loc) = fp.install_location {
+                        if !loc.trim().is_empty() {
+                            candidates.push(PathBuf::from(loc));
+                        }
+                    }
+                }
+                for mem in &fp.memory_items {
+                    let included = match selected_subs {
+                        Some(list) => list.iter().any(|s| s == &mem.subkey),
+                        None => mem.selected_by_default,
+                    };
+                    if included && !mem.path.trim().is_empty() {
+                        candidates.push(PathBuf::from(&mem.path));
+                    }
+                }
+                if app_inc_cache {
+                    for c in &fp.cache_paths {
+                        if !c.path.trim().is_empty() {
+                            candidates.push(PathBuf::from(&c.path));
+                        }
+                    }
+                }
+            }
+            PostPackCleanupMode::FullPurge => {
+                if let Some(ref loc) = fp.install_location {
+                    if !loc.trim().is_empty() {
+                        candidates.push(PathBuf::from(loc));
+                    }
+                }
+                for mem in &fp.memory_items {
+                    if !mem.path.trim().is_empty() {
+                        candidates.push(PathBuf::from(&mem.path));
+                    }
+                }
+                for c in &fp.cache_paths {
+                    if !c.path.trim().is_empty() {
+                        candidates.push(PathBuf::from(&c.path));
+                    }
+                }
+                if app_inc_reg {
+                    for rk in &fp.registry_keys {
+                        reg_candidates.push(format!("{}\\{}", rk.hive, rk.key_path));
+                    }
+                }
+            }
+        }
+    }
+
+    if matches!(
+        mode,
+        PostPackCleanupMode::PackedOnly | PostPackCleanupMode::FullPurge
+    ) {
+        for extra in &config.extra_paths {
+            if !extra.trim().is_empty() {
+                candidates.push(PathBuf::from(extra));
+            }
+        }
+    }
+    if mode == PostPackCleanupMode::FullPurge {
+        for rk in &config.extra_registry_keys {
+            reg_candidates.push(rk.clone());
+        }
+    }
+
+    // Deduplicate paths (normalized case-insensitive)
+    let mut seen_paths = HashSet::new();
+    let mut unique_paths = Vec::new();
+    for p in candidates {
+        let key = norm_cleanup_cmp(&p);
+        if !key.is_empty() && seen_paths.insert(key) {
+            unique_paths.push(p);
+        }
+    }
+
+    for p in unique_paths {
+        if !p.exists() {
+            continue;
+        }
+        if !is_safe_cleanup_path(&p, &protected_outputs) {
+            report
+                .skipped_or_protected
+                .push(format!("{} (protected)", p.display()));
+            continue;
+        }
+        let est_bytes = compute_cleanup_path_bytes(&p);
+        let del_res = if p.is_dir() {
+            fs::remove_dir_all(&p)
+        } else {
+            fs::remove_file(&p)
+        };
+        match del_res {
+            Ok(()) => {
+                report.freed_bytes = report.freed_bytes.saturating_add(est_bytes);
+                report.deleted_paths.push(p.to_string_lossy().to_string());
+            }
+            Err(e) => {
+                report
+                    .skipped_or_protected
+                    .push(format!("{} ({})", p.display(), e));
+            }
+        }
+    }
+
+    if mode == PostPackCleanupMode::FullPurge {
+        let mut seen_rk = HashSet::new();
+        for rk in reg_candidates {
+            let norm = rk.trim().to_ascii_uppercase();
+            if norm.is_empty() || !seen_rk.insert(norm) {
+                continue;
+            }
+            if !is_safe_cleanup_registry_key(&rk) {
+                report
+                    .skipped_or_protected
+                    .push(format!("{} (protected registry key)", rk));
+                continue;
+            }
+            match delete_registry_key_tree_safe(&rk) {
+                Ok(true) => report.deleted_registry_keys.push(rk),
+                Ok(false) => {}
+                Err(e) => report
+                    .skipped_or_protected
+                    .push(format!("{} ({})", rk, e)),
+            }
+        }
+    }
+
+    report.executed = true;
+    report
 }
 
 pub fn convert_package_to_installer_folder_with_job(
@@ -3815,6 +4263,7 @@ pub(crate) fn convert_package_to_installer_folder_with_stub(
         skipped_locked_files: Vec::new(),
         installer_dir_path: Some(folder_dir.to_string_lossy().to_string()),
         oversize_sfx_rerouted,
+        cleanup_report: None,
     })
 }
 
@@ -4007,6 +4456,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: PostPackCleanupMode::None,
         };
 
         let res = pack_bundle_with_limits(

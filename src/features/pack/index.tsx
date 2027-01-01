@@ -26,6 +26,7 @@ import type {
   PackConfig,
   PackOutputMode,
   PackResult,
+  PostPackCleanupMode,
 } from '@/types/clonebox';
 import { StepComponents } from './StepComponents';
 import { StepLayers } from './StepLayers';
@@ -167,6 +168,7 @@ export const PackPage: React.FC = () => {
   const [packageName, setPackageName] = useState<string>('clonebox-bundle');
   const [outputPath, setOutputPath] = useState<string>('clonebox-bundle.clonebox');
   const [compressionLevel, setCompressionLevel] = useState<number>(9);
+  const [postPackCleanupMode, setPostPackCleanupMode] = useState<PostPackCleanupMode>('none');
   const [turboMode, setTurboMode] = useState<boolean>(true);
   const [compressionPolicy, setCompressionPolicy] = useState<CompressionPolicy>('smart_probe_all');
   const [computeBackend, setComputeBackend] = useState<ComputeBackend>('hybrid');
@@ -783,6 +785,7 @@ export const PackPage: React.FC = () => {
       computePackRequiredOutputBytes({
         estimatedArchiveBytes: estimatedArchiveOutputBytes,
         outputMode,
+        uncompressedTotalBytes: uncompressedBreakdown.totalBytes,
       }),
     [estimatedArchiveOutputBytes, outputMode]
   );
@@ -912,6 +915,7 @@ export const PackPage: React.FC = () => {
       jobId: generatedJobId,
       createSystemRestorePoint,
       backupEnvBeforePack,
+      postPackCleanupMode,
       ...(Object.values(browserPasswordCsvPaths).some((v) => v.trim())
         ? {
             browserPasswordCsvPaths: Object.fromEntries(
@@ -1042,6 +1046,7 @@ export const PackPage: React.FC = () => {
     setExtraEnvVars([]);
     setSelectedMemorySubkeys({});
     setAppLayerSelections({});
+    setPostPackCleanupMode('none');
     setLocalProgress(null);
     setPackageName('clonebox-bundle');
     setOutputPath(
@@ -1055,8 +1060,25 @@ export const PackPage: React.FC = () => {
     userStartedNewParallelWizardRef.current = false;
     setPackSession?.(null);
     setLocalProgress(null);
+    setPostPackCleanupMode('none');
     setCurrentStep(1);
     setHandoffMode('full');
+  };
+
+  const handleDismissSession = (jobId: string) => {
+    removePackSession?.(jobId);
+    const st = useJobStore.getState();
+    const remaining = Object.keys(st.packSessions).length;
+    if (remaining === 0) {
+      userStartedNewParallelWizardRef.current = false;
+      setPackSession?.(null);
+      setLocalProgress(null);
+      setPostPackCleanupMode('none');
+      if (st.activeJob?.jobType === 'pack' && st.activeJob.jobId === jobId) {
+        st.clearActiveJob();
+      }
+      setCurrentStep(1);
+    }
   };
 
   // Consume drag-and-drop apps/folders routed into Pack Wizard (including parallel pack when on Step 4)
@@ -1335,6 +1357,8 @@ export const PackPage: React.FC = () => {
           onToggleCreateSystemRestorePoint={setCreateSystemRestorePoint}
           backupEnvBeforePack={backupEnvBeforePack}
           onToggleBackupEnvBeforePack={setBackupEnvBeforePack}
+          postPackCleanupMode={postPackCleanupMode}
+          onChangePostPackCleanupMode={setPostPackCleanupMode}
         />
       )}
 
@@ -1355,7 +1379,7 @@ export const PackPage: React.FC = () => {
           }}
           onResetWizard={handleResetWizard}
           onStartNewParallelPack={handleStartNewParallelPack}
-          onDismissSession={(jobId) => removePackSession?.(jobId)}
+          onDismissSession={handleDismissSession}
         />
       )}
 

@@ -922,6 +922,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
 
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
@@ -1017,6 +1018,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
 
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
@@ -1122,6 +1124,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         crate::archive::pack_bundle_sync(&pack_cfg, &[footprint], None, None)
             .expect("pack inside subfolder");

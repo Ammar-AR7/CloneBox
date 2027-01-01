@@ -229,16 +229,30 @@ export function applyOutputExtensionForMode(rawPath: string, mode: PackOutputMod
 export function computePackRequiredOutputBytes(params: {
   estimatedArchiveBytes: number;
   outputMode: PackOutputMode;
+  uncompressedTotalBytes?: number;
 }): number {
-  const archive = Math.max(0, params.estimatedArchiveBytes || 0);
+  const rawArchive = Math.max(0, params.estimatedArchiveBytes || 0);
+  const rawCap =
+    params.uncompressedTotalBytes !== undefined && params.uncompressedTotalBytes > 0
+      ? params.uncompressedTotalBytes
+      : undefined;
+  const archive = rawCap !== undefined ? Math.min(rawArchive, rawCap) : rawArchive;
   const hasStub =
     params.outputMode === 'exe_only' ||
     params.outputMode === 'both' ||
     params.outputMode === 'installer_folder';
   const stubBytes = hasStub ? 7 * 1024 * 1024 : 0;
-  const singleOutput = archive + stubBytes;
-  const multiplied = params.outputMode === 'both' ? singleOutput * 2 : singleOutput;
-  return Math.round(multiplied * 1.05);
+  // Realistic small container framing margin (~0.5%, capped at 4 MiB)
+  const margin = archive > 0 ? Math.min(4 * 1024 * 1024, Math.round(archive * 0.005)) : 0;
+
+  if (params.outputMode === 'clonebox_only') {
+    const req = archive + margin;
+    return rawCap !== undefined ? Math.min(req, rawCap) : req;
+  }
+  if (params.outputMode === 'both') {
+    return archive * 2 + stubBytes + margin;
+  }
+  return archive + stubBytes + margin;
 }
 
 export function matchDriveForPath(

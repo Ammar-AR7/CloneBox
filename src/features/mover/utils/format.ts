@@ -41,16 +41,53 @@ export function extractDriveLetter(winPath: string): string {
   return match ? match[1].toUpperCase() : '';
 }
 
-export function extractFolderName(winPath: string): string {
+const GENERIC_LEAF_NAMES = new Set([
+  'application',
+  'app',
+  'bin',
+  'current',
+  'dist',
+  'release',
+  'program',
+  'files',
+  'x64',
+  'win64',
+]);
+
+function sanitizeFolderSegment(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/[. ]+$/g, '')
+    .trim();
+}
+
+export function extractFolderName(winPath: string, preferredLabel?: string): string {
+  if (preferredLabel) {
+    const cleanPreferred = sanitizeFolderSegment(preferredLabel);
+    if (cleanPreferred) return cleanPreferred;
+  }
   const cleaned = winPath.trim().replace(/[\\/]+$/, '');
   if (!cleaned) return 'MovedApp';
   const parts = cleaned.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || 'MovedApp';
+  const leaf = parts[parts.length - 1] || 'MovedApp';
+  if (parts.length >= 2 && GENERIC_LEAF_NAMES.has(leaf.toLowerCase())) {
+    const parent = sanitizeFolderSegment(parts[parts.length - 2]);
+    if (parent && !parent.endsWith(':')) {
+      return `${parent}_${leaf}`;
+    }
+  }
+  return leaf;
 }
 
-export function normalizeTargetSuggestion(sourcePath: string, driveLetter: string): string {
+export function normalizeTargetSuggestion(
+  sourcePath: string,
+  driveLetter: string,
+  preferredLabel?: string
+): string {
   const cleanDrive = driveLetter.replace(/[\\/]+$/, '').toUpperCase();
-  const folder = extractFolderName(sourcePath);
+  const folder = extractFolderName(sourcePath, preferredLabel);
   return `${cleanDrive}\\CloneBoxMoved\\${folder}`;
 }
 

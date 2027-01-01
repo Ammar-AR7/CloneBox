@@ -1129,6 +1129,18 @@ fn move_local_app_sync_inner(
         return Err("Source path and target path must both be provided.".to_string());
     }
 
+    // Refuse Microsoft Store / MSIX WindowsApps packages upfront (TrustedInstaller ACLs).
+    let src_lower = normalize_win_path(&src_clean);
+    if src_lower.contains(r"\program files\windowsapps")
+        || src_lower.ends_with(r"\windowsapps")
+        || src_lower.contains(r"\windowsapps\")
+    {
+        return Err(format!(
+            "[WINDOWS_APPS_PROTECTED] Cannot relocate Microsoft Store / MSIX package '{}' via NTFS Junction because WindowsApps uses TrustedInstaller ACLs.",
+            src_clean
+        ));
+    }
+
     let src_path = Path::new(&src_clean);
     let dst_path = Path::new(&dst_clean);
 
@@ -1201,6 +1213,88 @@ fn move_local_app_sync_inner(
                 "Target directory '{}' already exists and is not empty.",
                 dst_clean
             ));
+        }
+    }
+
+    // 0. Zero-waste preflight checks (NTFS filesystem, HKLM admin, parent/target write ACL)
+    if config.strategy == MoveStrategy::Junction {
+        if let Some(src_drv) = crate::models::extract_drive_prefix(&src_clean) {
+            if let Ok(drives) = crate::desktop::get_system_drives() {
+                if let Some(info) = drives
+                    .iter()
+                    .find(|d| d.letter.to_ascii_uppercase().starts_with(&src_drv))
+                {
+                    if !info.file_system.is_empty()
+                        && !info.file_system.eq_ignore_ascii_case("NTFS")
+                    {
+                        return Err(format!(
+                            "[NTFS_REQUIRED] Source drive '{}' uses '{}' filesystem. NTFS Junction requires an NTFS drive.",
+                            src_drv, info.file_system
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if config.strategy == MoveStrategy::Remap && !crate::desktop::is_running_as_admin() {
+        let needs_hklm = config.registry_keys.iter().any(|k| {
+            let up = k.trim().to_ascii_uppercase();
+            up.starts_with("HKLM\\") || up.starts_with("HKEY_LOCAL_MACHINE\\")
+        });
+        if needs_hklm {
+            return Err(
+                "[ADMIN_REQUIRED] Updating HKLM registry keys requires Administrator privileges. Restart CloneBox as Administrator before moving."
+                    .to_string(),
+            );
+        }
+    }
+
+    let probe_dir_writable = |dir: &Path| -> Result<(), std::io::Error> {
+        let probe = dir.join(format!(".clonebox_perm_probe_{}", uuid::Uuid::new_v4()));
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
+        drop(f);
+        let _ = fs::remove_file(&probe);
+        Ok(())
+    };
+
+    if let Some(src_parent) = src_path.parent() {
+        if src_parent.exists() {
+            if let Err(e) = probe_dir_writable(src_parent) {
+                if is_permission_denied_io(&e) {
+                    return Err(format!(
+                        "[ADMIN_REQUIRED] No write permission in source parent folder '{}' ({}). Restart CloneBox as Administrator before moving.",
+                        src_parent.display(),
+                        e
+                    ));
+                }
+            }
+        }
+    }
+    if dst_path.exists() {
+        if let Err(e) = probe_dir_writable(dst_path) {
+            if is_permission_denied_io(&e) {
+                return Err(format!(
+                    "[ADMIN_REQUIRED] No write permission in target folder '{}' ({}). Choose another target or restart CloneBox as Administrator.",
+                    dst_path.display(),
+                    e
+                ));
+            }
+        }
+    } else if let Some(dst_parent) = dst_path.parent() {
+        if dst_parent.exists() {
+            if let Err(e) = probe_dir_writable(dst_parent) {
+                if is_permission_denied_io(&e) {
+                    return Err(format!(
+                        "[ADMIN_REQUIRED] No write permission in target parent folder '{}' ({}). Choose another target or restart CloneBox as Administrator.",
+                        dst_parent.display(),
+                        e
+                    ));
+                }
+            }
         }
     }
 
@@ -1505,13 +1599,38 @@ fn move_local_app_sync_inner(
     let bak_path = PathBuf::from(format!("{}.clonebox_bak_{}", src_clean, ts_ms));
     if let Err(e) = fs::rename(src_path, &bak_path) {
         let _ = remove_path_robust(dst_path);
-        let err_msg = format_io_err(
-            &format!(
-                "Failed to rename source folder '{}' to backup before linking",
-                src_clean
-            ),
-            e,
-        );
+        let err_msg = if e.raw_os_error() == Some(32)
+            || (crate::desktop::is_running_as_admin() && is_permission_denied_io(&e))
+        {
+            let lock_hint = check_locking_processes_sync(&[src_clean.clone()])
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    v.iter()
+                        .map(|p| format!("{} (PID {})", p.name, p.pid))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                });
+            if let Some(procs) = lock_hint {
+                format!(
+                    "[LOCKED_BY_PROCESS] Failed to rename source folder '{}' because active process(es) are holding it open: {} ({})",
+                    src_clean, procs, e
+                )
+            } else {
+                format!(
+                    "[LOCKED_BY_PROCESS] Failed to rename source folder '{}' ({}). A background process, service, or shell window may be holding an open handle to this folder.",
+                    src_clean, e
+                )
+            }
+        } else {
+            format_io_err(
+                &format!(
+                    "Failed to rename source folder '{}' to backup before linking",
+                    src_clean
+                ),
+                e,
+            )
+        };
         let duration_ms = started.elapsed().as_millis() as u64;
         emit_move_progress(
             app,
@@ -2008,6 +2127,7 @@ fn create_purge_backup_archive(
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+        post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
     };
 
     let res = crate::archive::packer::pack_bundle_with_options(
@@ -3173,5 +3293,89 @@ mod tests {
         let (msi, msi_args) = split_uninstall_command("msiexec.exe /X{1234-5678}");
         assert_eq!(msi, "msiexec.exe");
         assert_eq!(msi_args, "/X{1234-5678}");
+    }
+
+    #[test]
+    fn move_refuses_windowsapps_and_nested_or_nonempty_targets() {
+        let winapps_cfg = MoveLocalConfig {
+            app_id: Some("store-app".to_string()),
+            source_path: r"C:\Program Files\WindowsApps\ExampleApp_1.0.0_x64__abc".to_string(),
+            target_path: r"D:\CloneBoxMoved\ExampleApp".to_string(),
+            strategy: MoveStrategy::Junction,
+            registry_keys: Vec::new(),
+            env_var_names: Vec::new(),
+        };
+        let err = move_local_app_sync(&winapps_cfg, None, None)
+            .expect_err("WindowsApps must be refused upfront");
+        assert!(err.contains("[WINDOWS_APPS_PROTECTED]"), "got: {}", err);
+
+        let root = make_temp_dir("mover_guards");
+        let src = root.join("src_app");
+        let nested = src.join("sub");
+        let nonempty = root.join("nonempty_dst");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&nonempty).unwrap();
+        fs::write(src.join("a.bin"), b"abc").unwrap();
+        fs::write(nonempty.join("existing.txt"), b"keep").unwrap();
+
+        let nested_cfg = MoveLocalConfig {
+            app_id: None,
+            source_path: src.to_string_lossy().to_string(),
+            target_path: nested.to_string_lossy().to_string(),
+            strategy: MoveStrategy::Junction,
+            registry_keys: Vec::new(),
+            env_var_names: Vec::new(),
+        };
+        assert!(move_local_app_sync(&nested_cfg, None, None).is_err());
+
+        let nonempty_cfg = MoveLocalConfig {
+            app_id: None,
+            source_path: src.to_string_lossy().to_string(),
+            target_path: nonempty.to_string_lossy().to_string(),
+            strategy: MoveStrategy::Junction,
+            registry_keys: Vec::new(),
+            env_var_names: Vec::new(),
+        };
+        assert!(move_local_app_sync(&nonempty_cfg, None, None)
+            .unwrap_err()
+            .to_ascii_lowercase()
+            .contains("not empty"));
+
+        let _ = remove_path_robust(&root);
+    }
+
+    #[test]
+    fn move_preflight_probe_allows_writable_temp_and_cleans_probe_file() {
+        let root = make_temp_dir("mover_probe_clean");
+        let src = root.join("app_src");
+        let dst = root.join("app_dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("ok.txt"), b"hello").unwrap();
+
+        let cfg = MoveLocalConfig {
+            app_id: None,
+            source_path: src.to_string_lossy().to_string(),
+            target_path: dst.to_string_lossy().to_string(),
+            strategy: MoveStrategy::Remap,
+            registry_keys: Vec::new(),
+            env_var_names: Vec::new(),
+        };
+        let res = move_local_app_sync(&cfg, None, None).expect("move should succeed");
+        assert!(res.success);
+
+        let leftovers: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with(".clonebox_perm_probe_") {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover probe files: {:?}", leftovers);
+        let _ = remove_path_robust(&root);
     }
 }

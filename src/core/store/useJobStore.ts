@@ -38,6 +38,8 @@ export interface PackJobSession {
   jobId?: string;
   inProgress: boolean;
   paused?: boolean;
+  pausedAtMs?: number;
+  accumulatedPausedMs?: number;
   priority?: JobPriority;
   allocatedWorkers?: number;
   compressionPolicy?: CompressionPolicy;
@@ -214,10 +216,24 @@ export const useJobStore = create<JobState>((set) => ({
       if (event.jobType === 'pack' || event.jobType === 'sfx') {
         const existing = nextPackSessions[targetPackId];
         if (existing) {
+          const nextPaused =
+            event.paused !== undefined ? event.paused : existing.paused;
+          let pausedAtMs = existing.pausedAtMs;
+          let accumulatedPausedMs = existing.accumulatedPausedMs ?? 0;
+          if (event.paused === true && !existing.paused) {
+            pausedAtMs = existing.pausedAtMs ?? Date.now();
+          } else if (event.paused === false && existing.paused) {
+            if (existing.pausedAtMs !== undefined) {
+              accumulatedPausedMs += Math.max(0, Date.now() - existing.pausedAtMs);
+            }
+            pausedAtMs = undefined;
+          }
           nextPackSessions[targetPackId] = {
             ...existing,
             progress: event,
-            ...(event.paused !== undefined ? { paused: event.paused } : {}),
+            ...(nextPaused !== undefined ? { paused: nextPaused } : {}),
+            pausedAtMs,
+            accumulatedPausedMs,
             ...(event.priority ? { priority: event.priority } : {}),
             ...(event.allocatedWorkers !== undefined
               ? { allocatedWorkers: event.allocatedWorkers }
@@ -338,7 +354,26 @@ export const useJobStore = create<JobState>((set) => ({
     set((state) => {
       const existing = state.packSessions[jobId];
       if (!existing) return state;
-      const updated: PackJobSession = { ...existing, ...patch, jobId };
+      let pausedAtMs = patch.pausedAtMs !== undefined ? patch.pausedAtMs : existing.pausedAtMs;
+      let accumulatedPausedMs =
+        patch.accumulatedPausedMs !== undefined
+          ? patch.accumulatedPausedMs
+          : existing.accumulatedPausedMs ?? 0;
+      if (patch.paused === true && !existing.paused) {
+        pausedAtMs = patch.pausedAtMs ?? existing.pausedAtMs ?? Date.now();
+      } else if (patch.paused === false && existing.paused) {
+        if (existing.pausedAtMs !== undefined && patch.accumulatedPausedMs === undefined) {
+          accumulatedPausedMs += Math.max(0, Date.now() - existing.pausedAtMs);
+        }
+        pausedAtMs = undefined;
+      }
+      const updated: PackJobSession = {
+        ...existing,
+        ...patch,
+        pausedAtMs,
+        accumulatedPausedMs,
+        jobId,
+      };
       return {
         packSessions: { ...state.packSessions, [jobId]: updated },
         packSession: state.packSession?.jobId === jobId ? updated : state.packSession,
@@ -353,9 +388,11 @@ export const useJobStore = create<JobState>((set) => ({
       return {
         packSessions: next,
         packSession:
-          state.packSession?.jobId === jobId
-            ? remaining.find((s) => s.inProgress) ?? remaining[remaining.length - 1] ?? null
-            : state.packSession,
+          remaining.length === 0
+            ? null
+            : state.packSession?.jobId === jobId
+              ? remaining.find((s) => s.inProgress) ?? remaining[remaining.length - 1] ?? null
+              : state.packSession,
       };
     }),
 

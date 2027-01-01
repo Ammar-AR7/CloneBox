@@ -36,6 +36,7 @@ import type {
   JobPriority,
   LockingProcessInfo,
   PackOutputMode,
+  PostPackCleanupMode,
 } from '@/types/clonebox';
 import {
   buildFallbackCompressionEstimate,
@@ -96,6 +97,8 @@ interface StepSecurityProps {
   onToggleCreateSystemRestorePoint?: (enabled: boolean) => void;
   backupEnvBeforePack?: boolean;
   onToggleBackupEnvBeforePack?: (enabled: boolean) => void;
+  postPackCleanupMode?: PostPackCleanupMode;
+  onChangePostPackCleanupMode?: (mode: PostPackCleanupMode) => void;
 }
 
 export const StepSecurity: React.FC<StepSecurityProps> = ({
@@ -137,6 +140,8 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   onToggleCreateSystemRestorePoint,
   backupEnvBeforePack = false,
   onToggleBackupEnvBeforePack,
+  postPackCleanupMode = 'none',
+  onChangePostPackCleanupMode,
 }) => {
   const exportSfxExe = outputMode === 'exe_only' || outputMode === 'both';
   const hasCompanionStub = exportSfxExe || outputMode === 'installer_folder';
@@ -246,7 +251,21 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   });
 
   const estimate = estimateQuery.data ?? fallbackEstimate;
-  const isOversizeForExe = estimate.selected.estimatedOutputBytes > SFX_SAFE_CEILING_BYTES;
+  const clampToTotal = (v: number) => (totalBytes > 0 ? Math.min(v, totalBytes) : v);
+  const displayEstOutputBytes = clampToTotal(estimate.selected.estimatedOutputBytes);
+  const displayEstMinBytes =
+    estimate.selected.estimatedMinBytes !== undefined
+      ? clampToTotal(estimate.selected.estimatedMinBytes)
+      : undefined;
+  const displayEstMaxBytes =
+    estimate.selected.estimatedMaxBytes !== undefined
+      ? clampToTotal(estimate.selected.estimatedMaxBytes)
+      : undefined;
+  const displaySavingsPercent =
+    totalBytes > 0
+      ? Math.max(0, Math.min(99, Math.round((1 - displayEstOutputBytes / totalBytes) * 100)))
+      : estimate.selected.savingsPercent;
+  const isOversizeForExe = displayEstOutputBytes > SFX_SAFE_CEILING_BYTES;
   const showOversizeGuard =
     isOversizeForExe &&
     (exportSfxExe || (oversizeAutoSwitched && outputMode === 'installer_folder'));
@@ -270,10 +289,11 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
   const requiredOutputBytes = useMemo(
     () =>
       computePackRequiredOutputBytes({
-        estimatedArchiveBytes: estimate.selected.estimatedOutputBytes,
+        estimatedArchiveBytes: displayEstOutputBytes,
         outputMode,
+        uncompressedTotalBytes: totalBytes,
       }),
-    [estimate.selected.estimatedOutputBytes, outputMode]
+    [displayEstOutputBytes, outputMode, totalBytes]
   );
   const effectiveFreeBytes = matchedDrive
     ? Math.max(0, matchedDrive.freeBytes - reservedBytesOnDrive)
@@ -566,7 +586,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
               <span>{language === 'ar' ? 'سريع (3)' : 'Fast (3)'}</span>
               {fastPreset && (
                 <span className="text-[10px] font-normal opacity-90 tabular-nums inline-flex items-center gap-1">
-                  <BidiBytes bytes={fastPreset.estimatedOutputBytes} prefix="~" lang={language} />
+                  <BidiBytes bytes={clampToTotal(fastPreset.estimatedOutputBytes)} prefix="~" lang={language} />
                   <span>•</span>
                   <BidiDuration seconds={fastPreset.estimatedSeconds} prefix="~" lang={language} />
                 </span>
@@ -581,7 +601,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
               <span>{language === 'ar' ? 'متوازن (9)' : 'Balanced (9)'}</span>
               {balancedPreset && (
                 <span className="text-[10px] font-normal opacity-90 tabular-nums inline-flex items-center gap-1">
-                  <BidiBytes bytes={balancedPreset.estimatedOutputBytes} prefix="~" lang={language} />
+                  <BidiBytes bytes={clampToTotal(balancedPreset.estimatedOutputBytes)} prefix="~" lang={language} />
                   <span>•</span>
                   <BidiDuration seconds={balancedPreset.estimatedSeconds} prefix="~" lang={language} />
                 </span>
@@ -596,7 +616,7 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
               <span>{language === 'ar' ? 'فائق (17)' : 'Ultra (17)'}</span>
               {ultraPreset && (
                 <span className="text-[10px] font-normal opacity-90 tabular-nums inline-flex items-center gap-1">
-                  <BidiBytes bytes={ultraPreset.estimatedOutputBytes} prefix="~" lang={language} />
+                  <BidiBytes bytes={clampToTotal(ultraPreset.estimatedOutputBytes)} prefix="~" lang={language} />
                   <span>•</span>
                   <BidiDuration seconds={ultraPreset.estimatedSeconds} prefix="~" lang={language} />
                 </span>
@@ -642,11 +662,11 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                     {language === 'ar' ? 'الحجم المتوقع بعد الضغط' : 'Est. Output Size'}
                   </p>
                   <p className="text-xs sm:text-sm font-extrabold tabular-nums text-[var(--color-title,#0E284D)] flex flex-wrap items-center gap-1.5">
-                    <BidiBytes bytes={estimate.selected.estimatedOutputBytes} lang={language} />
+                    <BidiBytes bytes={displayEstOutputBytes} lang={language} />
                     {totalBytes > 0 && (
                       <span className="text-[11px] font-semibold text-[var(--color-muted,#475E7A)] inline-flex items-center gap-1">
                         <BidiValue className="text-emerald-600 dark:text-emerald-400">
-                          {`(~${estimate.selected.savingsPercent}%)`}
+                          {`(~${displaySavingsPercent}%)`}
                         </BidiValue>
                       </span>
                     )}
@@ -659,13 +679,13 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
                     )}
                   </p>
                   {totalBytes > 0 &&
-                    estimate.selected.estimatedMinBytes !== undefined &&
-                    estimate.selected.estimatedMaxBytes !== undefined && (
+                    displayEstMinBytes !== undefined &&
+                    displayEstMaxBytes !== undefined && (
                       <p className="text-[10px] text-[var(--color-muted,#475E7A)] tabular-nums mt-0.5 flex flex-wrap items-center gap-1">
                         <span>{language === 'ar' ? 'النطاق الواقعي:' : 'Range:'}</span>
-                        <BidiBytes bytes={estimate.selected.estimatedMinBytes} lang={language} />
+                        <BidiBytes bytes={displayEstMinBytes} lang={language} />
                         <span>–</span>
-                        <BidiBytes bytes={estimate.selected.estimatedMaxBytes} lang={language} />
+                        <BidiBytes bytes={displayEstMaxBytes} lang={language} />
                       </p>
                     )}
                 </div>
@@ -1281,6 +1301,124 @@ export const StepSecurity: React.FC<StepSecurityProps> = ({
           </div>
         )}
       </Card>
+
+      {/* Verified Post-Pack Source Cleanup (Optional / Not Recommended) */}
+      {onChangePostPackCleanupMode && (
+        <Card
+          data-testid="post-pack-cleanup-card"
+          className={`p-4 sm:p-5 space-y-3 ${
+            postPackCleanupMode !== 'none' ? 'border-amber-500/45 bg-amber-500/[0.03]' : ''
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle
+                className={`w-4 h-4 ${
+                  postPackCleanupMode !== 'none'
+                    ? 'text-amber-500'
+                    : 'text-[var(--color-muted,#475E7A)]'
+                }`}
+              />
+              <h3 className="text-sm font-bold text-[var(--color-title,#0E284D)]">
+                {language === 'ar'
+                  ? 'حذف الأصل بعد التغليف (توفير المساحة)'
+                  : 'Delete Source After Packing (Save Space)'}
+              </h3>
+            </div>
+            <Badge variant="warning" className="text-[10px]">
+              {language === 'ar' ? 'غير منصوح به' : 'Not Recommended'}
+            </Badge>
+          </div>
+          <p className="text-xs text-[var(--color-muted,#475E7A)] leading-relaxed">
+            {language === 'ar'
+              ? 'خيار متقدم لتحرير المساحة بعد التغليف. لا يتم الحذف إلا كخطوة لاحقة بعد نجاح التغليف بدون ملفات مقفولة وبعد فحص سلامة الحزمة بالكامل عبر بصمة BLAKE3.'
+              : 'Advanced space-saving option. Deletion runs ONLY after packing finishes with zero skipped files AND full BLAKE3 archive integrity verification passes.'}
+          </p>
+
+          <div
+            className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+            role="radiogroup"
+            aria-label={language === 'ar' ? 'حذف الأصل بعد التغليف' : 'Post-pack source cleanup'}
+          >
+            {(
+              [
+                {
+                  id: 'none' as PostPackCleanupMode,
+                  title: language === 'ar' ? 'الاحتفاظ بكل شيء (الافتراضي)' : 'Keep Everything (Default)',
+                  desc:
+                    language === 'ar'
+                      ? 'لا يتم حذف أي ملف أصلي — الأكثر أماناً.'
+                      : 'No original files are touched — safest choice.',
+                },
+                {
+                  id: 'packed_only' as PostPackCleanupMode,
+                  title:
+                    language === 'ar' ? 'حذف العناصر المغلَّفة فقط' : 'Delete Packed Layers Only',
+                  desc:
+                    language === 'ar'
+                      ? 'يحذف الطبقات والمسارات التي دخلت داخل الحزمة فقط.'
+                      : 'Removes only the exact folders/layers included in the archive.',
+                },
+                {
+                  id: 'runtime_only' as PostPackCleanupMode,
+                  title:
+                    language === 'ar' ? 'حذف ملفات البرنامج فقط (Runtime)' : 'Delete Runtime Only',
+                  desc:
+                    language === 'ar'
+                      ? 'يحذف مجلد التثبيت الأساسي ويُبقي الذاكرة والحفظ والإعدادات.'
+                      : 'Removes main install folder while keeping saves/memory/config.',
+                },
+                {
+                  id: 'full_purge' as PostPackCleanupMode,
+                  title:
+                    language === 'ar' ? 'حذف كامل لجميع المتعلقات' : 'Full Source Purge',
+                  desc:
+                    language === 'ar'
+                      ? 'يحذف التثبيت والذاكرة والكاش ومفاتيح الريجستري الآمنة للبرنامج.'
+                      : 'Removes install, memory, cache, and safe app registry keys.',
+                },
+              ] as const
+            ).map((opt) => {
+              const active = postPackCleanupMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => onChangePostPackCleanupMode(opt.id)}
+                  className={`text-start rounded-xl border p-2.5 transition-all space-y-0.5 ${
+                    active
+                      ? opt.id === 'none'
+                        ? 'border-emerald-500/60 bg-emerald-500/10 ring-1 ring-emerald-500/50'
+                        : 'border-amber-500/60 bg-amber-500/10 ring-1 ring-amber-500/50'
+                      : 'border-[var(--surface-border,#DDE7F3)] hover:border-amber-500/40'
+                  }`}
+                >
+                  <p className="text-xs font-bold text-[var(--color-title,#0E284D)]">{opt.title}</p>
+                  <p className="text-[11px] text-[var(--color-muted,#475E7A)] leading-snug">
+                    {opt.desc}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          {postPackCleanupMode !== 'none' && (
+            <div
+              data-testid="post-pack-cleanup-warning"
+              className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 flex items-start gap-2 text-xs text-rose-800 dark:text-rose-200"
+            >
+              <ShieldAlert className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
+              <p className="leading-relaxed font-medium">
+                {language === 'ar'
+                  ? 'تحذير: سيُلغى الحذف تلقائياً إذا تخطى التغليف أي ملف مقفول أو إذا فشل فحص سلامة الأرشيف (BLAKE3). وتُحفظ ملفات الحزمة الجديدة ونظام التشغيل من الحذف دائماً.'
+                  : 'Warning: Deletion automatically aborts if any file was locked/skipped or if BLAKE3 integrity verification fails. The output archive and system folders are always protected.'}
+              </p>
+            </div>
+          )}
+        </Card>
+      )}
     </div>
   );
 };

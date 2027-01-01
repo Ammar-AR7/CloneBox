@@ -1534,6 +1534,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
 
         let pack_res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack succeeds");
@@ -1645,6 +1646,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).unwrap();
 
@@ -1731,6 +1733,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).unwrap();
 
@@ -1824,6 +1827,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[], None, None).unwrap();
 
@@ -1884,6 +1888,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[], None, None).unwrap();
 
@@ -2067,6 +2072,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
 
         let res = pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("exe-only pack succeeds");
@@ -2181,6 +2187,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack reloc bundle");
 
@@ -2326,6 +2333,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack fdm bundle");
 
@@ -2501,6 +2509,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
 
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack game with overrides");
@@ -2858,6 +2867,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack sg/docs bundle");
 
@@ -3219,6 +3229,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[fp1, fp2], None, None).expect("pack mixed bundle");
 
@@ -3452,6 +3463,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
 
         let res = packer::pack_bundle_with_options(
@@ -3644,6 +3656,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
 
         let err = packer::pack_bundle_with_options(
@@ -3739,6 +3752,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
 
         let pack_res = packer::pack_bundle_with_options(
@@ -3897,6 +3911,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack >16 MiB file");
 
@@ -4010,6 +4025,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[fp], None, None).expect("pack internal junction");
 
@@ -4161,6 +4177,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[fp_a, fp_b], None, None).expect("initial pack");
         let before_insp =
@@ -4411,6 +4428,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         pack_bundle_sync(&pack_cfg, &[fp_full.clone()], None, None).expect("initial pack");
 
@@ -4738,5 +4756,167 @@ mod tests {
             actual_total,
             rel_err * 100.0
         );
+    }
+
+    #[test]
+    fn post_pack_cleanup_packed_only_verifies_and_deletes_source() {
+        let g = TempDirGuard::new("cleanup_packed_only");
+        let rt_dir = g.0.join("src_app");
+        let mem_dir = g.0.join("src_mem");
+        let out_pkg = g.0.join("vault").join("clean_packed.clonebox");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::create_dir_all(out_pkg.parent().unwrap()).unwrap();
+
+        fs::write(rt_dir.join("app.exe"), b"RUNTIME_CLEANUP_TEST_BYTES").unwrap();
+        fs::write(mem_dir.join("save.dat"), b"MEMORY_CLEANUP_TEST_BYTES").unwrap();
+
+        let fp = AppFootprint {
+            app_id: "cleanup-test-1".to_string(),
+            app_name: "CleanupApp".to_string(),
+            version: Some("1.0.0".to_string()),
+            icon_base64: None,
+            install_location: Some(rt_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 26,
+            memory_items: vec![MemorySubItem {
+                subkey: "saves".to_string(),
+                label: "Saves".to_string(),
+                path: mem_dir.to_string_lossy().to_string(),
+                size_bytes: 25,
+                selected_by_default: true,
+                confidence: None,
+                reason: None,
+            }],
+            cache_paths: vec![],
+            registry_keys: vec![],
+            env_vars: vec![],
+            shortcuts: vec![],
+            linked_app_ids: vec![],
+            total_size_bytes: 51,
+            relocation_items: vec![],
+            portability: None,
+        };
+
+        let cfg = PackConfig {
+            package_name: "CleanupPacked".to_string(),
+            output_path: out_pkg.to_string_lossy().to_string(),
+            app_ids: vec![fp.app_id.clone()],
+            extra_paths: vec![],
+            extra_registry_keys: vec![],
+            extra_env_vars: vec![],
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 3,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: vec![],
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            turbo_mode: true,
+            create_system_restore_point: false,
+            sfx_icon_base64: None,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
+            compression_policy: CompressionPolicy::SmartProbeAll,
+            compute_backend: ComputeBackend::Cpu,
+            priority: JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::PackedOnly,
+        };
+
+        let res = pack_bundle_sync(&cfg, &[fp], None, None).expect("pack with packed_only cleanup");
+        let report = res.cleanup_report.expect("cleanup report present");
+        assert!(report.verified_before_delete);
+        assert!(report.executed);
+        assert!(report.freed_bytes > 0);
+        assert!(report.error.is_none());
+        assert!(!rt_dir.exists(), "runtime source should be deleted");
+        assert!(!mem_dir.exists(), "selected memory source should be deleted");
+        assert!(out_pkg.exists(), "produced .clonebox archive must remain intact");
+    }
+
+    #[test]
+    fn post_pack_cleanup_runtime_only_preserves_memory() {
+        let g = TempDirGuard::new("cleanup_runtime_only");
+        let rt_dir = g.0.join("src_rt");
+        let mem_dir = g.0.join("src_mem_keep");
+        let out_pkg = g.0.join("vault").join("clean_rt.clonebox");
+        fs::create_dir_all(&rt_dir).unwrap();
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::create_dir_all(out_pkg.parent().unwrap()).unwrap();
+
+        fs::write(rt_dir.join("bin.exe"), b"RUNTIME_ONLY_DELETE_ME").unwrap();
+        fs::write(mem_dir.join("profile.json"), b"{\"keep\":true}").unwrap();
+
+        let fp = AppFootprint {
+            app_id: "cleanup-rt-1".to_string(),
+            app_name: "CleanupRtApp".to_string(),
+            version: Some("1.0.0".to_string()),
+            icon_base64: None,
+            install_location: Some(rt_dir.to_string_lossy().to_string()),
+            runtime_size_bytes: 22,
+            memory_items: vec![MemorySubItem {
+                subkey: "profile".to_string(),
+                label: "Profile".to_string(),
+                path: mem_dir.to_string_lossy().to_string(),
+                size_bytes: 13,
+                selected_by_default: true,
+                confidence: None,
+                reason: None,
+            }],
+            cache_paths: vec![],
+            registry_keys: vec![],
+            env_vars: vec![],
+            shortcuts: vec![],
+            linked_app_ids: vec![],
+            total_size_bytes: 35,
+            relocation_items: vec![],
+            portability: None,
+        };
+
+        let cfg = PackConfig {
+            package_name: "CleanupRuntimeOnly".to_string(),
+            output_path: out_pkg.to_string_lossy().to_string(),
+            app_ids: vec![fp.app_id.clone()],
+            extra_paths: vec![],
+            extra_registry_keys: vec![],
+            extra_env_vars: vec![],
+            include_runtime: true,
+            selected_memory_subkeys: HashMap::new(),
+            include_cache: false,
+            include_linked_components: false,
+            compression_level: 3,
+            password: None,
+            export_sfx_exe: false,
+            output_mode: Some(crate::models::PackOutputMode::CloneboxOnly),
+            exclusion_globs: vec![],
+            include_runtime_snapshot: false,
+            footprint_overrides: HashMap::new(),
+            app_layer_selections: HashMap::new(),
+            turbo_mode: true,
+            create_system_restore_point: false,
+            sfx_icon_base64: None,
+            backup_env_before_pack: false,
+            browser_password_csv_paths: HashMap::new(),
+            compression_policy: CompressionPolicy::SmartProbeAll,
+            compute_backend: ComputeBackend::Cpu,
+            priority: JobPriority::Normal,
+            max_workers: None,
+            job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::RuntimeOnly,
+        };
+
+        let res = pack_bundle_sync(&cfg, &[fp], None, None).expect("pack with runtime_only cleanup");
+        let report = res.cleanup_report.expect("cleanup report present");
+        assert!(report.verified_before_delete);
+        assert!(report.executed);
+        assert!(!rt_dir.exists(), "runtime folder should be deleted");
+        assert!(mem_dir.exists(), "memory folder MUST be preserved in runtime_only mode");
+        assert!(out_pkg.exists(), "archive must remain intact");
     }
 }

@@ -73,7 +73,7 @@ export const StepProgress: React.FC<StepProgressProps> = ({
   const copy = getPackCopy(language);
 
   const sessionList: PackJobSession[] =
-    sessions && sessions.length > 0
+    sessions !== undefined
       ? sessions
       : [
           {
@@ -86,6 +86,25 @@ export const StepProgress: React.FC<StepProgressProps> = ({
             error: packError,
           },
         ];
+
+  if (sessionList.length === 0 && !isPacking && !packResult && !packError) {
+    return (
+      <Card
+        data-testid="pack-queue-empty"
+        className="p-6 text-center space-y-3"
+      >
+        <p className="text-sm font-bold text-[var(--color-title,#0E284D)]">
+          {language === 'ar'
+            ? 'لا توجد عمليات تغليف نشطة حالياً'
+            : 'No active pack jobs'}
+        </p>
+        <Button variant="primary" size="sm" onClick={onResetWizard}>
+          <Plus className="w-3.5 h-3.5" />
+          <span>{language === 'ar' ? 'بدء تغليف جديد' : 'Start New Pack'}</span>
+        </Button>
+      </Card>
+    );
+  }
 
   const activeCount = sessionList.filter((s) => s.inProgress).length;
 
@@ -182,6 +201,8 @@ const PackJobCard: React.FC<PackJobCardProps> = ({
   const [showSkippedFiles, setShowSkippedFiles] = useState(false);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const fallbackStartRef = useRef<number | null>(null);
+  const fallbackPausedAtRef = useRef<number | null>(null);
+  const fallbackAccumPausedRef = useRef<number>(0);
 
   const liveProgress = session.progress ?? null;
   const packResult = session.result;
@@ -190,7 +211,12 @@ const PackJobCard: React.FC<PackJobCardProps> = ({
   const isRunning =
     session.inProgress ||
     Boolean(
-      liveProgress &&
+      !packResult &&
+        !effectiveError &&
+        !isCancelled &&
+        liveProgress &&
+        liveProgress.jobType === 'pack' &&
+        liveProgress.jobId === session.jobId &&
         !liveProgress.done &&
         !liveProgress.cancelled &&
         !liveProgress.error
@@ -225,6 +251,8 @@ const PackJobCard: React.FC<PackJobCardProps> = ({
   useEffect(() => {
     if (!isRunning) {
       fallbackStartRef.current = null;
+      fallbackPausedAtRef.current = null;
+      fallbackAccumPausedRef.current = 0;
       setElapsedSeconds(0);
       return;
     }
@@ -232,12 +260,38 @@ const PackJobCard: React.FC<PackJobCardProps> = ({
     if (storeStartedAtMs === undefined && fallbackStartRef.current === null) {
       fallbackStartRef.current = originMs;
     }
-    setElapsedSeconds(Math.max(0, Math.floor((Date.now() - originMs) / 1000)));
+
+    const computeElapsed = (nowMs: number): number => {
+      const storeAccum = session.accumulatedPausedMs ?? 0;
+      const useFallbackPause =
+        session.pausedAtMs === undefined && session.accumulatedPausedMs === undefined;
+      const totalPaused = useFallbackPause ? fallbackAccumPausedRef.current : storeAccum;
+      const refNow = isPaused
+        ? (session.pausedAtMs ?? fallbackPausedAtRef.current ?? nowMs)
+        : nowMs;
+      return Math.max(0, Math.floor((refNow - originMs - totalPaused) / 1000));
+    };
+
+    if (isPaused) {
+      if (session.pausedAtMs === undefined && fallbackPausedAtRef.current === null) {
+        fallbackPausedAtRef.current = Date.now();
+      }
+      setElapsedSeconds(computeElapsed(Date.now()));
+      // Completely freeze timer while paused — do not start interval
+      return;
+    }
+
+    if (fallbackPausedAtRef.current !== null) {
+      fallbackAccumPausedRef.current += Math.max(0, Date.now() - fallbackPausedAtRef.current);
+      fallbackPausedAtRef.current = null;
+    }
+
+    setElapsedSeconds(computeElapsed(Date.now()));
     const id = window.setInterval(() => {
-      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - originMs) / 1000)));
+      setElapsedSeconds(computeElapsed(Date.now()));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [isRunning, storeStartedAtMs]);
+  }, [isRunning, isPaused, storeStartedAtMs, session.pausedAtMs, session.accumulatedPausedMs]);
 
   const isCancelling = cancelling || Boolean(jobId && cancellingJobId === jobId);
 
@@ -462,6 +516,72 @@ const PackJobCard: React.FC<PackJobCardProps> = ({
             value={<BidiDuration ms={packResult.durationMs} lang={language} />}
           />
         </div>
+
+        {packResult.cleanupReport && packResult.cleanupReport.mode !== 'none' && (
+          <div
+            data-testid="pack-cleanup-report-banner"
+            className={`rounded-xl border px-3.5 py-2.5 flex items-start gap-2.5 text-xs ${
+              packResult.cleanupReport.executed
+                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                : 'border-amber-500/45 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+            }`}
+          >
+            {packResult.cleanupReport.executed ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            )}
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="font-bold">
+                {packResult.cleanupReport.executed
+                  ? isAr
+                    ? 'تم التحقق من سلامة الحزمة (BLAKE3) وحذف الأصل بنجاح'
+                    : 'Archive verified (BLAKE3) & original source cleaned up'
+                  : isAr
+                    ? 'تم إلغاء حذف الأصل حفاظاً على ملفاتك'
+                    : 'Source cleanup aborted to protect your files'}
+              </p>
+              {packResult.cleanupReport.executed ? (
+                <p className="text-[11px] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span className="inline-flex items-center gap-1 font-semibold">
+                    <span>{isAr ? 'المساحة المحررة:' : 'Freed:'}</span>
+                    <BidiBytes bytes={packResult.cleanupReport.freedBytes} lang={language} />
+                  </span>
+                  <span>•</span>
+                  <span>
+                    {isAr
+                      ? `${packResult.cleanupReport.deletedPaths.length} مسار`
+                      : `${packResult.cleanupReport.deletedPaths.length} path(s)`}
+                  </span>
+                  {packResult.cleanupReport.deletedRegistryKeys.length > 0 && (
+                    <>
+                      <span>•</span>
+                      <span>
+                        {isAr
+                          ? `${packResult.cleanupReport.deletedRegistryKeys.length} مفتاح سجل`
+                          : `${packResult.cleanupReport.deletedRegistryKeys.length} registry key(s)`}
+                      </span>
+                    </>
+                  )}
+                  {packResult.cleanupReport.skippedOrProtected.length > 0 && (
+                    <>
+                      <span>•</span>
+                      <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                        {isAr
+                          ? `تم تخطي ${packResult.cleanupReport.skippedOrProtected.length} عنصر محمي/مقفول`
+                          : `${packResult.cleanupReport.skippedOrProtected.length} protected/locked skipped`}
+                      </span>
+                    </>
+                  )}
+                </p>
+              ) : (
+                <p className="text-[11px] leading-relaxed">
+                  {packResult.cleanupReport.error}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
 
         {packResult.oversizeSfxRerouted && (
           <div

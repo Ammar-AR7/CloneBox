@@ -1102,6 +1102,7 @@ mod tests {
             priority: crate::models::JobPriority::Normal,
             max_workers: None,
             job_id: None,
+            post_pack_cleanup_mode: crate::models::PostPackCleanupMode::None,
         };
         crate::archive::pack_bundle_sync(&cfg, &[fp], None, None).expect("pack drop test bundle");
 

@@ -178,12 +178,12 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
     return last === 'steamapps' || (last === 'common' && segs[segs.length - 2] === 'steamapps');
   };
 
-  const suggestTargetForSource = (src: string): string => {
+  const suggestTargetForSource = (src: string, preferredLabel?: string): string => {
     const srcDrive = extractDriveLetter(src);
     const otherDrive =
       drives.find((d) => !d.letter.toUpperCase().startsWith(srcDrive)) ?? drives[0];
     if (!otherDrive) return '';
-    return normalizeTargetSuggestion(src, otherDrive.letter);
+    return normalizeTargetSuggestion(src, otherDrive.letter, preferredLabel);
   };
 
   const toggleAppInQueue = async (app: InstalledApp) => {
@@ -201,7 +201,7 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
       id: app.id,
       label: app.name,
       sourcePath: app.installLocation,
-      targetPath: suggestTargetForSource(app.installLocation),
+      targetPath: suggestTargetForSource(app.installLocation, app.name),
       sizeBytes: app.estimatedSizeBytes || 0,
       iconBase64: app.iconBase64,
       strategy,
@@ -260,7 +260,7 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
         id: stack.id,
         label: `${stack.name} • ${dir.label}`,
         sourcePath: dir.path,
-        targetPath: suggestTargetForSource(dir.path),
+        targetPath: suggestTargetForSource(dir.path, `${stack.name} - ${dir.label}`),
         sizeBytes: dir.sizeBytes || 0,
         iconKey: stack.iconKey || stack.recipeId,
         strategy: itemStrategy,
@@ -297,7 +297,10 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
       prev.map((it) =>
         it.status === 'done'
           ? it
-          : { ...it, targetPath: normalizeTargetSuggestion(it.sourcePath, driveLetter) }
+          : {
+              ...it,
+              targetPath: normalizeTargetSuggestion(it.sourcePath, driveLetter, it.label),
+            }
       )
     );
   };
@@ -307,6 +310,25 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
       (it) => it.status === 'pending' || it.status === 'failed' || it.status === 'cancelled'
     );
     if (pending.length === 0 || isRunningQueue) return;
+
+    // Upfront UAC guard — avoid wasting disk I/O copying Program Files/HKLM apps without Admin
+    if (!isAdmin) {
+      const adminBlocked = pending.filter((it) =>
+        pathRequiresAdmin([it.sourcePath, it.targetPath], it.registryKeys)
+      );
+      if (adminBlocked.length > 0) {
+        addToast({
+          title: isRtl
+            ? 'يتطلب النقل صلاحيات المسؤول (UAC)'
+            : 'Administrator Privileges Required (UAC)',
+          description: isRtl
+            ? `العناصر التالية (${adminBlocked.map((a) => a.label).join('، ')}) تقع داخل Program Files أو النظام. أعد تشغيل CloneBox كمسؤول أولاً قبل النقل.`
+            : `These item(s) (${adminBlocked.map((a) => a.label).join(', ')}) reside in Program Files or protected system folders. Restart CloneBox as Administrator first.`,
+          variant: 'warning',
+        });
+        return;
+      }
+    }
 
     // Detect duplicate/nested target paths inside the batch queue before touching disk.
     const seenTargets = new Set<string>();
@@ -557,7 +579,7 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
     const srcDrive = extractDriveLetter(app.installLocation);
     const otherDrive = drives.find((d) => !d.letter.toUpperCase().startsWith(srcDrive));
     if (otherDrive && !targetPath.trim()) {
-      setTargetPath(normalizeTargetSuggestion(app.installLocation, otherDrive.letter));
+      setTargetPath(normalizeTargetSuggestion(app.installLocation, otherDrive.letter, app.name));
     }
 
     // Inspect footprint to enrich registry keys & env vars
@@ -610,7 +632,9 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
     const srcDrive = extractDriveLetter(dir.path);
     const otherDrive = drives.find((d) => !d.letter.toUpperCase().startsWith(srcDrive));
     if (otherDrive) {
-      setTargetPath(normalizeTargetSuggestion(dir.path, otherDrive.letter));
+      setTargetPath(
+        normalizeTargetSuggestion(dir.path, otherDrive.letter, `${stack.name} - ${dir.label}`)
+      );
     }
   };
 
@@ -660,9 +684,9 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
 
   // Running Process Guard
   const checkLocksMutation = useMutation({
-    mutationFn: async (pathToCheck: string) => {
+    mutationFn: async (pathsToCheck: string[]) => {
       const seq = ++lockCheckSeqRef.current;
-      const procs = await cloneboxApi.checkLockingProcesses({ paths: [pathToCheck] });
+      const procs = await cloneboxApi.checkLockingProcesses({ paths: pathsToCheck });
       return { seq, procs };
     },
     onSuccess: ({ seq, procs }) => {
@@ -706,10 +730,10 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
           : `Terminated ${killedPids.length} process(es).`,
         variant: 'success',
       });
-      if (sourcePath.trim()) {
+      if (lockCheckPaths.length > 0) {
         const seq = ++lockCheckSeqRef.current;
         const remaining = await cloneboxApi.checkLockingProcesses({
-          paths: [sourcePath.trim()],
+          paths: lockCheckPaths,
         });
         if (seq !== lockCheckSeqRef.current) return;
         setLockingProcesses(remaining);
@@ -831,10 +855,35 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
     return null;
   }, [sourcePath, targetPath, isRtl]);
 
-  const requiresAdmin = useMemo(
-    () => pathRequiresAdmin([sourcePath, targetPath], registryKeys),
-    [sourcePath, targetPath, registryKeys]
+  const pendingQueueItems = useMemo(
+    () =>
+      moveQueue.filter(
+        (it) => it.status === 'pending' || it.status === 'failed' || it.status === 'cancelled'
+      ),
+    [moveQueue]
   );
+  const hasQueuedItems = pendingQueueItems.length > 0;
+  const lockCheckPaths = useMemo(() => {
+    const set = new Set<string>();
+    for (const it of pendingQueueItems) {
+      if (it.sourcePath.trim()) set.add(it.sourcePath.trim());
+    }
+    if (sourcePath.trim()) set.add(sourcePath.trim());
+    return Array.from(set);
+  }, [pendingQueueItems, sourcePath]);
+
+  const requiresAdmin = useMemo(() => {
+    const allPaths = [
+      sourcePath,
+      targetPath,
+      ...pendingQueueItems.flatMap((it) => [it.sourcePath, it.targetPath]),
+    ];
+    const allRegs = [
+      ...registryKeys,
+      ...pendingQueueItems.flatMap((it) => it.registryKeys),
+    ];
+    return pathRequiresAdmin(allPaths, allRegs);
+  }, [sourcePath, targetPath, registryKeys, pendingQueueItems]);
 
   const canExecuteMove =
     Boolean(sourcePath.trim()) &&
@@ -846,7 +895,12 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
 
   const isMoveJobRunning =
     moveMutation.isPending ||
+    isRunningQueue ||
     (activeJob?.jobType === 'move' && !activeJob.done && !activeJob.cancelled);
+
+  const canRunBottomAction = hasQueuedItems
+    ? !isRunningQueue && !isMoveJobRunning
+    : canExecuteMove && !isMoveJobRunning;
 
   const handleAddRegistryKey = () => {
     const val = newRegKey.trim();
@@ -1350,7 +1404,29 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
                     </Button>
                   </div>
                   {item.error && (
-                    <p className="text-[11px] font-semibold text-rose-500">{item.error}</p>
+                    <div className="space-y-1.5 rounded-lg border border-rose-500/30 bg-rose-500/8 px-2.5 py-2">
+                      <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 break-words">
+                        {isAdminRequiredError(item.error)
+                          ? isRtl
+                            ? 'يتطلب نقل هذا المجلد صلاحيات المسؤول (UAC) لأن موقعه محمي داخل النظام.'
+                            : 'Moving this folder requires Administrator privileges (UAC).'
+                          : item.error}
+                      </p>
+                      {isAdminRequiredError(item.error) && !isAdmin && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          loading={isElevating}
+                          onClick={() => void handleRestartAsAdmin()}
+                          className="h-7 px-2.5 text-[11px] border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200 hover:bg-amber-500/25"
+                        >
+                          <ShieldCheck className="w-3 h-3" />
+                          <span>
+                            {isRtl ? 'إعادة التشغيل كمسؤول (UAC)' : 'Restart as Admin (UAC)'}
+                          </span>
+                        </Button>
+                      )}
+                    </div>
                   )}
                 </div>
               ))}
@@ -1502,7 +1578,16 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <button
             type="button"
-            onClick={() => setStrategy('junction')}
+            onClick={() => {
+              setStrategy('junction');
+              setMoveQueue((prev) =>
+                prev.map((it) =>
+                  it.status === 'pending' && it.kind === 'app'
+                    ? { ...it, strategy: 'junction' }
+                    : it
+                )
+              );
+            }}
             className={`text-start rounded-xl border p-3.5 transition-all space-y-1.5 ${
               strategy === 'junction'
                 ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/10 ring-2 ring-[#00A0FF]/20'
@@ -1529,7 +1614,16 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
 
           <button
             type="button"
-            onClick={() => setStrategy('remap')}
+            onClick={() => {
+              setStrategy('remap');
+              setMoveQueue((prev) =>
+                prev.map((it) =>
+                  it.status === 'pending' && it.kind === 'app'
+                    ? { ...it, strategy: 'remap' }
+                    : it
+                )
+              );
+            }}
             className={`text-start rounded-xl border p-3.5 transition-all space-y-1.5 ${
               strategy === 'remap'
                 ? 'border-[var(--color-primary,#00A0FF)] bg-[#00A0FF]/10 ring-2 ring-[#00A0FF]/20'
@@ -1685,9 +1779,9 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
             <Button
               variant="outline"
               size="sm"
-              disabled={!sourcePath.trim() || checkLocksMutation.isPending}
+              disabled={lockCheckPaths.length === 0 || checkLocksMutation.isPending}
               loading={checkLocksMutation.isPending}
-              onClick={() => checkLocksMutation.mutate(sourcePath.trim())}
+              onClick={() => checkLocksMutation.mutate(lockCheckPaths)}
             >
               <ShieldCheck className="w-4 h-4" />
               <span>{isRtl ? 'فحص العمليات المقفلة' : 'Check Locking Processes'}</span>
@@ -1696,12 +1790,27 @@ export const LocalMoverTab: React.FC<LocalMoverTabProps> = ({
             <Button
               variant="primary"
               size="md"
-              disabled={!canExecuteMove}
+              data-testid="mover-bottom-execute-btn"
+              disabled={!canRunBottomAction}
               loading={isMoveJobRunning}
-              onClick={() => moveMutation.mutate()}
+              onClick={() => {
+                if (hasQueuedItems) {
+                  void handleRunMoveQueue();
+                } else {
+                  moveMutation.mutate();
+                }
+              }}
             >
               {!isMoveJobRunning && <Play className="w-4 h-4" />}
-              <span>{isRtl ? 'بدء النقل الآن' : 'Execute Drive Move'}</span>
+              <span>
+                {hasQueuedItems
+                  ? isRtl
+                    ? `بدء النقل الآن (${pendingQueueItems.length})`
+                    : `Execute Move (${pendingQueueItems.length})`
+                  : isRtl
+                    ? 'بدء النقل الآن'
+                    : 'Execute Drive Move'}
+              </span>
             </Button>
           </div>
         </div>

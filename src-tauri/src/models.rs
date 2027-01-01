@@ -541,6 +541,38 @@ pub struct AppLayerSelection {
     pub selected_memory_subkeys: Option<Vec<String>>,
 }
 
+/// Controls optional verified deletion of original source files after packing succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PostPackCleanupMode {
+    /// Keep all original source files untouched (recommended default).
+    #[default]
+    None,
+    /// Delete only the exact layers/paths that were included in the package.
+    PackedOnly,
+    /// Delete only the main runtime/install folder(s), preserving memory/saves/cache.
+    RuntimeOnly,
+    /// Delete install folder, all detected memory/cache paths, and safe app registry keys.
+    FullPurge,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PostPackCleanupReport {
+    pub mode: PostPackCleanupMode,
+    pub verified_before_delete: bool,
+    pub executed: bool,
+    #[serde(default)]
+    pub deleted_paths: Vec<String>,
+    #[serde(default)]
+    pub deleted_registry_keys: Vec<String>,
+    pub freed_bytes: u64,
+    #[serde(default)]
+    pub skipped_or_protected: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackConfig {
@@ -585,6 +617,8 @@ pub struct PackConfig {
     pub max_workers: Option<usize>,
     #[serde(default)]
     pub job_id: Option<String>,
+    #[serde(default)]
+    pub post_pack_cleanup_mode: PostPackCleanupMode,
 }
 
 impl PackConfig {
@@ -620,6 +654,8 @@ pub struct PackResult {
     pub installer_dir_path: Option<String>,
     #[serde(default)]
     pub oversize_sfx_rerouted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_report: Option<PostPackCleanupReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -459,6 +459,19 @@ export interface ResourcePlanReport {
   jobs: JobResourceSnapshot[];
 }
 
+export type PostPackCleanupMode = 'none' | 'packed_only' | 'runtime_only' | 'full_purge';
+
+export interface PostPackCleanupReport {
+  mode: PostPackCleanupMode;
+  verifiedBeforeDelete: boolean;
+  executed: boolean;
+  deletedPaths: string[];
+  deletedRegistryKeys: string[];
+  freedBytes: number;
+  skippedOrProtected: string[];
+  error?: string;
+}
+
 export interface PackConfig {
   packageName: string;
   outputPath: string;
@@ -488,6 +501,7 @@ export interface PackConfig {
   priority?: JobPriority;
   maxWorkers?: number;
   jobId?: string;
+  postPackCleanupMode?: PostPackCleanupMode;
 }
 
 export interface PackResult {
@@ -504,6 +518,7 @@ export interface PackResult {
   durationMs: number;
   encrypted: boolean;
   skippedLockedFiles?: string[];
+  cleanupReport?: PostPackCleanupReport;
 }
 
 export type PackageLayerType =
